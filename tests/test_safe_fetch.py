@@ -432,3 +432,40 @@ def test_boot_check_errors_when_the_list_meets_a_live_posture():
     assert [f.id for f in found] == [W004_PROTOTYPE_FETCH_HOSTS]
     with _posture("live", []):
         assert check_safe_fetch_prototype_hosts() == []
+
+
+def test_host_header_carries_a_non_default_port():
+    """A signed URL (SigV4) signs host:port: a bare host on a non-default
+    port is a 403 from the object store, so the header must carry the port."""
+    import http.server
+    import ipaddress
+    import threading
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("Host"))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request)
+    thread.start()
+    try:
+        resp = safe_fetch._open(
+            "s3", ipaddress.ip_address("127.0.0.1"), port, "/b/k?sig=1",
+            timeout=5, accept="*/*", user_agent="t", tls=False,
+        )
+        assert resp.read() == b"ok"
+        resp.close()
+    finally:
+        thread.join(5)
+        server.server_close()
+    assert seen == [f"s3:{port}"]

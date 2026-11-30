@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.99.7] — 2026-11-30
+
+Patch. No migration.
+
+### Fixed — the guarded fetcher's Host header carries a non-default port
+
+- `stapel_core.net.fetch_bytes` sent `Host: <name>` without the port. A
+  presigned URL (SigV4) signs `host:port`, so every signed URL on a
+  non-default port came back 403 from the object store. The header now carries
+  the port unless it is the scheme's default (RFC 9110 §7.2); IPv6 literals are
+  bracketed.
+
 ## [0.99.6] — 2026-11-30
 
 Patch. No migration.

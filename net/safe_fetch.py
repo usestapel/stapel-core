@@ -238,13 +238,18 @@ def _open(
     a seam so tests can substitute the network.
     """
     raw = socket.create_connection((str(ip), port), timeout=timeout)
+    # The Host header carries the port unless it is the scheme's default
+    # (RFC 9110 §7.2). A signed URL (SigV4) signs host:port, so a bare host
+    # on a non-default port is a 403 from the object store.
+    name = f"[{host}]" if ":" in host else host
+    host_header = name if port == (443 if tls else 80) else f"{name}:{port}"
     if not tls:
         plain = http.client.HTTPConnection(host, port, timeout=timeout)
         plain.sock = raw
         plain.request(
             "GET",
             path or "/",
-            headers={"Host": host, "User-Agent": user_agent, "Accept": accept},
+            headers={"Host": host_header, "User-Agent": user_agent, "Accept": accept},
         )
         return plain.getresponse()
     try:
@@ -259,7 +264,7 @@ def _open(
     conn.request(
         "GET",
         path or "/",
-        headers={"Host": host, "User-Agent": user_agent, "Accept": accept},
+        headers={"Host": host_header, "User-Agent": user_agent, "Accept": accept},
     )
     return conn.getresponse()
 
