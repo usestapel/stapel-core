@@ -103,6 +103,12 @@ W001  a posture value that is not security-relevant differs, or a
 W002  a declared retired environment variable is set on this deployment and
       nothing reads it.
 W003  the ``prototype`` stage is declared and nothing prototypical is on.
+E004  ``STAPEL_SECURITY["SAFE_FETCH_PROTOTYPE_HOSTS"]`` is non-empty and the
+      stage is not ``prototype``: a local stack's plain-http, private-address
+      fetch allowance reached a deployment that has not declared itself a
+      prototype. The fetcher ignores the list there; this says so at boot.
+W004  the same list in the ``prototype`` stage, reported at every boot so the
+      relaxation is visible and cannot outlive the stage.
 
 What this does not catch
 ------------------------
@@ -141,6 +147,12 @@ E002_BAD_POSTURE_DECLARATION = "stapel_core.presets.E002"
 W001_POSTURE_VALUE_DIFFERS = "stapel_core.presets.W001"
 W002_RETIRED_ENV_SET = "stapel_core.presets.W002"
 W003_PROTOTYPE_STAGE_IDLE = "stapel_core.presets.W003"
+E004_PROTOTYPE_FETCH_HOSTS_NOT_PROTOTYPE = declare_security_critical(
+    "stapel_core.presets.E004",
+    "a plain-http, private-address fetch allowance on a deployment that has"
+    " not declared the prototype stage",
+)
+W004_PROTOTYPE_FETCH_HOSTS = "stapel_core.presets.W004"
 
 #: Admissible values of the ``stage`` option. ``live`` is the default for the
 #: same reason ``invite_only`` is: the relaxed one has to be chosen by name.
@@ -508,8 +520,16 @@ _STUB_CHANNEL_KEYS = (
 _STUB_EMAIL_BACKENDS = ("console", "locmem", "dummy", "filebased")
 
 
+def _prototype_fetch_hosts() -> list:
+    from stapel_core.security.conf import security_settings
+
+    return list(security_settings.SAFE_FETCH_PROTOTYPE_HOSTS or [])
+
+
 def _anything_is_stubbed() -> bool:
-    """Is any channel on this deployment a stub?"""
+    """Is any channel on this deployment a stub, or any fetch relaxed?"""
+    if _prototype_fetch_hosts():
+        return True
     for namespace, key in _STUB_CHANNEL_KEYS:
         value = _effective(namespace, key)
         if value is not _ABSENT and value:
@@ -546,6 +566,34 @@ def _idle_prototype_findings() -> list:
              "findings about stub channels into warnings, and one left "
              "behind will excuse the next mock switched on by accident.",
         id=W003_PROTOTYPE_STAGE_IDLE,
+    )]
+
+
+@checks.register("stapel_presets")
+def check_prototype_fetch_hosts(app_configs=None, **kwargs):
+    """E004/W004 — the fetch relaxation and the stage agree."""
+    hosts = _prototype_fetch_hosts()
+    if not hosts:
+        return []
+    declared = stage()
+    if declared == "prototype":
+        return [checks.Warning(
+            f"STAPEL_SECURITY['SAFE_FETCH_PROTOTYPE_HOSTS'] = {hosts!r}: the "
+            "guarded fetcher reaches these hosts over plain http and at "
+            f"private addresses. {PROTOTYPE_STAGE_NOTE}",
+            hint='Empty the list before flipping the posture to stage="live": '
+                 "a live deployment fetches its object store over https.",
+            id=W004_PROTOTYPE_FETCH_HOSTS,
+        )]
+    return [SecurityCriticalError(
+        f"STAPEL_SECURITY['SAFE_FETCH_PROTOTYPE_HOSTS'] = {hosts!r}, but the "
+        f"declared posture stage is {declared or 'not declared'}, not "
+        "prototype. The fetcher ignores the list here, so whatever it was "
+        "meant to reach is refused.",
+        hint="Remove the list from this deployment's settings (it belongs to "
+             "a local stack), or declare the posture with "
+             'stage="prototype" if this deployment really is one.',
+        id=E004_PROTOTYPE_FETCH_HOSTS_NOT_PROTOTYPE,
     )]
 
 
@@ -627,6 +675,9 @@ def check_posture_coherence(app_configs=None, **kwargs):
 
 
 __all__ = [
+    "E004_PROTOTYPE_FETCH_HOSTS_NOT_PROTOTYPE",
+    "W004_PROTOTYPE_FETCH_HOSTS",
+    "check_prototype_fetch_hosts",
     "E001_POSTURE_VALUE_OVERRIDDEN",
     "E002_BAD_POSTURE_DECLARATION",
     "W001_POSTURE_VALUE_DIFFERS",

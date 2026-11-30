@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.99.6] — 2026-11-30
+
+Patch. No migration.
+
+### Added — prototype hosts for the guarded fetcher
+
+- `STAPEL_SECURITY["SAFE_FETCH_PROTOTYPE_HOSTS"]`: exact host names
+  `stapel_core.net.fetch_bytes` may reach over plain http and at a private or
+  loopback address, so a local stack can fetch from its own object store
+  (`http://s3:8333`). A recording uploaded on a laptop could not be
+  transcribed there: the fetch was refused with `scheme_not_https`.
+- Honoured only while the posture stage is `"prototype"`. Link-local (cloud
+  metadata), multicast, reserved and unspecified addresses stay refused, and
+  every other guard is unchanged. A redirect off the listed host is judged
+  afresh.
+- `stapel_core.presets.E004` (security-critical): the list is non-empty and
+  the stage is not prototype. The fetcher ignores the list there.
+  `W004` reports the list at every boot in the prototype stage, and a
+  non-empty list counts as prototypical for `W003`.
+- Not an environment variable: the list is a settings value, like the stage
+  that gates it.
+
 ## [0.99.5] — 2026-11-20
 
 Patch. No migration.

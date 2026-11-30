@@ -110,6 +110,10 @@ LAZY_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     # the command runs.
     ("stapel_core.django.management.commands.stapel_preflight",
      "stapel_core.django.workspaces"),
+    # The guarded fetcher asks the declared posture stage per call: its
+    # prototype-host relaxation exists only where the deployment has said it
+    # is not launched, and the stage is owned by the Django layer's presets.
+    ("stapel_core.net.safe_fetch", "stapel_core.django.presets"),
 })
 
 

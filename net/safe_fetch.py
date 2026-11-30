@@ -45,6 +45,19 @@ What every hop is guarded against
   deadline covers the whole operation including every redirect hop.
 * **content-type allowlist** — optional, checked before the body is read.
 
+Prototype hosts
+---------------
+A local stack keeps its object store on the compose network: ``http://s3:8333``
+is plain http at a private address, and every guard above refuses it, so a
+recording uploaded on a laptop can never be transcribed there.
+``STAPEL_SECURITY["SAFE_FETCH_PROTOTYPE_HOSTS"]`` names such hosts exactly.
+For them, and only while the deployment's posture stage is ``"prototype"``,
+http is accepted and a private or loopback address is allowed; link-local
+(the cloud metadata endpoint), multicast, reserved and unspecified addresses
+stay refused. Every other guard is unchanged, and a redirect off the listed
+host is judged afresh. With any other stage the list is ignored here and
+reported as a SecurityCriticalError by ``stapel_core.presets.E004``.
+
 Failures raise :class:`SafeFetchError` with a stable machine-readable
 ``.code``. There is no path that returns a body for an address that was not
 validated: this never fails open.
@@ -140,7 +153,44 @@ def ip_is_forbidden(ip: ipaddress._BaseAddress) -> bool:
     )
 
 
-def _resolve_validated(host: str, port: int) -> ipaddress._BaseAddress:
+def _prototype_ip_is_forbidden(ip: ipaddress._BaseAddress) -> bool:
+    """The address check for a prototype host: private and loopback pass."""
+    if ip.version == 6:
+        mapped = (
+            getattr(ip, "ipv4_mapped", None)
+            or getattr(ip, "sixtofour", None)
+            or _nat64_embedded_ipv4(ip)
+        )
+        if mapped is not None:
+            ip = mapped
+    return ip.is_link_local or ip.is_multicast or ip.is_unspecified or (
+        ip.is_reserved and not ip.is_private
+    )
+
+
+def prototype_hosts() -> frozenset[str]:
+    """Hosts relaxed for this process: the setting, gated on the stage.
+
+    Empty outside Django, with no posture declared, or with any stage other
+    than ``"prototype"`` — the relaxation exists only where the deployment
+    has said on the record that it is not launched.
+    """
+    try:
+        from stapel_core.django.presets import stage
+
+        if stage() != "prototype":
+            return frozenset()
+        from stapel_core.security.conf import security_settings
+
+        hosts = security_settings.SAFE_FETCH_PROTOTYPE_HOSTS or []
+    except Exception:  # Django absent or settings not configured
+        return frozenset()
+    return frozenset(str(h).lower() for h in hosts)
+
+
+def _resolve_validated(
+    host: str, port: int, *, prototype: bool = False
+) -> ipaddress._BaseAddress:
     """Resolve *host*, validate every answer, return the address to pin to."""
     try:
         infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
@@ -158,7 +208,8 @@ def _resolve_validated(host: str, port: int) -> ipaddress._BaseAddress:
             ip = ipaddress.ip_address(info[4][0])
         except ValueError as exc:  # pragma: no cover - getaddrinfo returns literals
             raise SafeFetchError("dns_resolution_failed", str(exc)) from exc
-        if ip_is_forbidden(ip):
+        forbidden = _prototype_ip_is_forbidden(ip) if prototype else ip_is_forbidden(ip)
+        if forbidden:
             raise SafeFetchError(
                 "blocked_ip", f"{host!r} resolves to non-public address {ip}"
             )
@@ -177,6 +228,7 @@ def _open(
     timeout: float,
     accept: str,
     user_agent: str,
+    tls: bool = True,
 ) -> http.client.HTTPResponse:
     """Open one HTTPS request to the already-validated *ip*.
 
@@ -186,6 +238,15 @@ def _open(
     a seam so tests can substitute the network.
     """
     raw = socket.create_connection((str(ip), port), timeout=timeout)
+    if not tls:
+        plain = http.client.HTTPConnection(host, port, timeout=timeout)
+        plain.sock = raw
+        plain.request(
+            "GET",
+            path or "/",
+            headers={"Host": host, "User-Agent": user_agent, "Accept": accept},
+        )
+        return plain.getresponse()
     try:
         context = ssl.create_default_context()
         sock = context.wrap_socket(raw, server_hostname=host)
@@ -231,6 +292,7 @@ def fetch_bytes(
 
     started = time.monotonic()
     allowed_hosts_set = {h.lower() for h in allowed_hosts} if allowed_hosts else None
+    relaxed_hosts = prototype_hosts()
 
     def _remaining() -> float:
         left = total_deadline - (time.monotonic() - started)
@@ -245,18 +307,20 @@ def fetch_bytes(
 
     while True:
         parsed = urlsplit(current)
-        if parsed.scheme != "https":
+        host = parsed.hostname
+        prototype = bool(host) and host.lower() in relaxed_hosts
+        if parsed.scheme != "https" and not (prototype and parsed.scheme == "http"):
             raise SafeFetchError(
                 "scheme_not_https", f"refusing non-https scheme {parsed.scheme!r}"
             )
-        host = parsed.hostname
         if not host:
             raise SafeFetchError("no_host", "url has no host")
         if allowed_hosts_set is not None and host.lower() not in allowed_hosts_set:
             raise SafeFetchError("host_not_allowed", f"host {host!r} is not allowlisted")
-        port = parsed.port or 443
+        tls = parsed.scheme == "https"
+        port = parsed.port or (443 if tls else 80)
 
-        ip = _resolve_validated(host, port)
+        ip = _resolve_validated(host, port, prototype=prototype)
 
         path = parsed.path or "/"
         if parsed.query:
@@ -272,6 +336,7 @@ def fetch_bytes(
             timeout=min(timeout, _remaining()),
             accept=accept,
             user_agent=user_agent,
+            tls=tls,
         )
         try:
             status = resp.status
@@ -347,4 +412,5 @@ __all__ = [
     "SafeFetchResult",
     "fetch_bytes",
     "ip_is_forbidden",
+    "prototype_hosts",
 ]

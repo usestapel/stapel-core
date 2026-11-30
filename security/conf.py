@@ -17,12 +17,18 @@ security_settings = AppSettings(
         # Read through stapel_core.security.trusted_proxy_header(), which
         # falls back to the legacy STAPEL_NETINTEL key.
         "TRUSTED_PROXY_HEADER": None,
+        # Exact host names stapel_core.net.fetch_bytes may reach over plain
+        # http and at a private address — a local stack's own object store
+        # (``s3``, ``minio``). Honoured ONLY while the declared posture stage
+        # is "prototype"; with any other stage a non-empty list is a
+        # SecurityCriticalError at boot and the fetcher ignores it.
+        "SAFE_FETCH_PROTOTYPE_HOSTS": [],
     },
     # An entry in REVIEWED_AUTH_BACKENDS decides whether a credential is
     # checked at all, and TRUSTED_PROXY_HEADER decides which address every
     # IP-keyed limit believes: a stray same-named environment variable must
     # never be able to set either.
-    no_env=("REVIEWED_AUTH_BACKENDS", "TRUSTED_PROXY_HEADER"),
+    no_env=("REVIEWED_AUTH_BACKENDS", "TRUSTED_PROXY_HEADER", "SAFE_FETCH_PROTOTYPE_HOSTS"),
 )
 
 __all__ = ["security_settings"]

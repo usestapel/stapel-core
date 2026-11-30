@@ -350,3 +350,85 @@ def test_response_is_closed_on_failure(public_dns, monkeypatch):
     with pytest.raises(SafeFetchError):
         fetch_bytes("https://example.com/x", max_bytes=1024)
     assert response.closed is True
+
+
+# --------------------------------------------------------------------------- #
+# Prototype hosts: a local stack's own object store
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def compose_dns(monkeypatch):
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda host, port, **kw: _addrinfo("172.18.0.5", port)
+    )
+
+
+def _posture(stage: str, hosts):
+    from django.test import override_settings
+
+    from stapel_core.django.presets import private_space
+
+    preset = private_space(stage=stage)
+    return override_settings(
+        STAPEL_POSTURE=preset["STAPEL_POSTURE"],
+        STAPEL_SECURITY={"SAFE_FETCH_PROTOTYPE_HOSTS": hosts},
+    )
+
+
+def test_prototype_host_is_fetched_over_http_at_a_private_address(compose_dns, monkeypatch):
+    seen = []
+
+    def fake_open(host, ip, port, path, **kwargs):
+        seen.append((host, str(ip), port, kwargs.get("tls")))
+        return FakeResponse(body=b"audio")
+
+    monkeypatch.setattr(safe_fetch, "_open", fake_open)
+    with _posture("prototype", ["s3"]):
+        result = fetch_bytes("http://s3:8333/b/a.opus?sig=1", max_bytes=1024)
+    assert result.content == b"audio"
+    assert seen == [("s3", "172.18.0.5", 8333, False)]
+
+
+def test_prototype_hosts_are_ignored_on_a_live_posture(compose_dns):
+    with _posture("live", ["s3"]):
+        with pytest.raises(SafeFetchError) as exc:
+            fetch_bytes("http://s3:8333/a", max_bytes=1024)
+    assert exc.value.code == "scheme_not_https"
+
+
+def test_prototype_relaxation_covers_only_the_listed_host(compose_dns):
+    with _posture("prototype", ["s3"]):
+        with pytest.raises(SafeFetchError) as exc:
+            fetch_bytes("http://db:5432/", max_bytes=1024)
+    assert exc.value.code == "scheme_not_https"
+    with _posture("prototype", ["s3"]):
+        with pytest.raises(SafeFetchError) as exc:
+            fetch_bytes("https://db/", max_bytes=1024)
+    assert exc.value.code == "blocked_ip"
+
+
+def test_prototype_host_still_refuses_the_metadata_address(monkeypatch):
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda host, port, **kw: _addrinfo("169.254.169.254", port)
+    )
+    with _posture("prototype", ["s3"]):
+        with pytest.raises(SafeFetchError) as exc:
+            fetch_bytes("http://s3/latest/meta-data", max_bytes=1024)
+    assert exc.value.code == "blocked_ip"
+
+
+def test_boot_check_errors_when_the_list_meets_a_live_posture():
+    from stapel_core.django.presets import (
+        E004_PROTOTYPE_FETCH_HOSTS_NOT_PROTOTYPE,
+        W004_PROTOTYPE_FETCH_HOSTS,
+        check_prototype_fetch_hosts as check_safe_fetch_prototype_hosts,
+    )
+
+    with _posture("live", ["s3"]):
+        found = check_safe_fetch_prototype_hosts()
+    assert [f.id for f in found] == [E004_PROTOTYPE_FETCH_HOSTS_NOT_PROTOTYPE]
+    assert found[0].is_serious()
+    with _posture("prototype", ["s3"]):
+        found = check_safe_fetch_prototype_hosts()
+    assert [f.id for f in found] == [W004_PROTOTYPE_FETCH_HOSTS]
+    with _posture("live", []):
+        assert check_safe_fetch_prototype_hosts() == []
