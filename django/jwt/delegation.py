@@ -1,0 +1,413 @@
+"""Delegated tokens: read-only, scope-limited access on behalf of a user.
+
+A third-party resource server (for example a service that answers questions
+about a user's data) holds a token that speaks for a user but must not be that
+user. The token is a JWT with ``token_type: "delegated"``, a ``scope``, an
+actor (``act.sub``), the issuer's session (``sid``) and a short lifetime.
+
+Where it is accepted, and where it is not:
+
+* Every existing verifier calls ``jwt_provider.validate_token``, which reaches
+  ``TokenManager.validate_access_token`` and refuses any type but ``access``.
+  The JWT middleware (so no ``login()`` and no session cookie), the Django
+  auth backend, channels and the claims reader therefore refuse a delegated
+  token without knowing it exists.
+* It is admitted in exactly one place,
+  :class:`~stapel_core.django.jwt.authentication.JWTCookieAuthentication`,
+  through :func:`admit`, and only when ALL of these hold:
+
+  - the service opted in: ``STAPEL_DELEGATION["ACCEPT"] = True`` (default
+    off: 401);
+  - the token came in the ``Authorization`` header, with no first-party
+    credential cookie beside it (otherwise 401);
+  - it verifies (signature, expiry, jti blacklist, user ban), carries
+    ``scope``, ``act.sub``, ``sid`` and ``user_id``, and lives no longer than
+    ``MAX_LIFETIME_SECONDS`` (otherwise 401);
+  - neither its claims nor the resolved local user are staff, superuser,
+    anonymous or inactive (otherwise 401);
+  - the method is GET or HEAD and the routed path matches a rule of one of
+    the token's scopes configured on this service (otherwise 403
+    ``error.403.delegation_scope``).
+
+  Success authenticates the request as ``(user, Delegation)``, so
+  ``request.auth`` carries the :class:`Delegation`.
+
+Path rules are regular expressions matched with ``re.fullmatch`` against
+``request.path_info`` — the string Django's URL resolver routes on (without
+``SCRIPT_NAME``, without the query string, already percent-decoded by the
+server). A path with an empty, ``.`` or ``..`` segment, a backslash, a literal
+``%`` (double encoding) or a control character is refused before any rule is
+tried.
+
+Settings (``STAPEL_DELEGATION``)::
+
+    STAPEL_DELEGATION = {
+        "ACCEPT": True,
+        "SCOPES": {"files.read": {"paths": [r"/api/files", r"/api/files/[0-9a-f-]{36}"]}},
+        "MAX_LIFETIME_SECONDS": 300,
+    }
+"""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
+
+from rest_framework import exceptions
+
+from stapel_core.conf import AppSettings
+from stapel_core.core.jwt_handler import (
+    DELEGATED_TOKEN_TYPE,
+    DELEGATION_ACTOR_CLAIM,
+    DELEGATION_SCOPE_CLAIM,
+    SESSION_CLAIM,
+)
+from stapel_core.django.api.errors import ERR_403_DELEGATION_SCOPE
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DEFAULT_MAX_LIFETIME_SECONDS",
+    "DELEGATION_SAFE_METHODS",
+    "Delegation",
+    "DelegationRefused",
+    "DelegationScopeDenied",
+    "admit",
+    "delegation_max_lifetime",
+    "delegation_settings",
+    "is_read_only",
+    "path_allowed",
+    "privileged_reason",
+    "request_delegation",
+    "scope_rules",
+]
+
+DEFAULT_MAX_LIFETIME_SECONDS = 300
+
+delegation_settings = AppSettings(
+    "STAPEL_DELEGATION",
+    defaults={
+        # Does this service admit delegated tokens at all? Off by default:
+        # a service that never opted in answers 401 to every one.
+        "ACCEPT": False,
+        # {scope name: {"paths": [regex, ...]}}. A rule is matched with
+        # re.fullmatch against request.path_info.
+        "SCOPES": {},
+        # Ceiling for minting (clamp) and for verifying (exp - iat).
+        "MAX_LIFETIME_SECONDS": DEFAULT_MAX_LIFETIME_SECONDS,
+    },
+    # Each key decides who may read what; none of them may come from a
+    # container's environment.
+    no_env=("ACCEPT", "SCOPES", "MAX_LIFETIME_SECONDS"),
+)
+
+#: The only methods a delegated token may use. OPTIONS is left out on
+#: purpose: DRF's metadata answer lists the write actions the principal is
+#: permitted to perform, which is more than an anonymous OPTIONS shows.
+DELEGATION_SAFE_METHODS = frozenset({"GET", "HEAD"})
+
+#: Attribute on the Django ``HttpRequest`` carrying the admitted delegation.
+_REQUEST_ATTR = "_stapel_delegation"
+
+#: Registered claims removed before the claims reach the user mirror.
+_REGISTERED = ("exp", "iat", "jti", "token_type", "nbf")
+
+
+@dataclass(frozen=True)
+class Delegation:
+    """What an admitted delegated token allows; carried in ``request.auth``."""
+
+    user_id: str
+    scopes: Tuple[str, ...]
+    actor: str
+    session_id: str
+    jti: str
+    expires_at: int
+
+    @property
+    def read_only(self) -> bool:
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+class DelegationScopeDenied(exceptions.PermissionDenied):
+    """403: the token is good, the request is outside what it delegates."""
+
+    default_detail = "This delegated access does not cover this request."
+    default_code = ERR_403_DELEGATION_SCOPE
+
+
+class DelegationRefused(exceptions.AuthenticationFailed):
+    """401: a delegated credential this service will not authenticate."""
+
+    default_detail = "Delegated credential refused."
+
+
+def _refuse(reason: str, request=None):
+    logger.warning(
+        "Delegated token refused (401) - %s - path=%s",
+        reason,
+        getattr(request, "path", "?"),
+    )
+    raise DelegationRefused()
+
+
+def _deny(reason: str, request=None):
+    logger.warning(
+        "Delegated token out of scope (403) - %s - method=%s path=%s",
+        reason,
+        getattr(request, "method", "?"),
+        getattr(request, "path", "?"),
+    )
+    raise DelegationScopeDenied()
+
+
+# ---------------------------------------------------------------------------
+# Settings readers
+# ---------------------------------------------------------------------------
+
+
+def delegation_accepted() -> bool:
+    """``STAPEL_DELEGATION["ACCEPT"]`` — only a real ``True`` opens it."""
+    return delegation_settings.ACCEPT is True
+
+
+def delegation_max_lifetime() -> int:
+    """The lifetime ceiling in seconds; an unusable value means the default."""
+    value = delegation_settings.MAX_LIFETIME_SECONDS
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return DEFAULT_MAX_LIFETIME_SECONDS
+    return value
+
+
+def scope_rules() -> Dict[str, Tuple[str, ...]]:
+    """``{scope name: (path regex, ...)}`` as configured; malformed entries dropped."""
+    raw = delegation_settings.SCOPES
+    if not isinstance(raw, Mapping):
+        return {}
+    rules: Dict[str, Tuple[str, ...]] = {}
+    for name, spec in raw.items():
+        if not isinstance(name, str) or not isinstance(spec, Mapping):
+            continue
+        paths = spec.get("paths")
+        if isinstance(paths, str) or not isinstance(paths, Iterable):
+            continue
+        rules[name] = tuple(p for p in paths if isinstance(p, str))
+    return rules
+
+
+_COMPILED: Dict[str, Optional[re.Pattern]] = {}
+
+
+def _compiled(rule: str) -> Optional[re.Pattern]:
+    if rule not in _COMPILED:
+        try:
+            _COMPILED[rule] = re.compile(rule)
+        except re.error:
+            _COMPILED[rule] = None  # E002 reports it at boot
+    return _COMPILED[rule]
+
+
+# ---------------------------------------------------------------------------
+# Predicates
+# ---------------------------------------------------------------------------
+
+
+def privileged_reason(claims: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Why these claims (or this user) may not be delegated, or ``None``."""
+    if not claims:
+        return None
+    get = claims.get if isinstance(claims, Mapping) else (
+        lambda key, default=None: getattr(claims, key, default)
+    )
+    if get("is_superuser", False):
+        return "superuser"
+    if get("is_staff", False):
+        return "staff"
+    if get("is_anonymous", False) is True:
+        return "anonymous"
+    if get("is_active", True) is False:
+        return "inactive"
+    return None
+
+
+def _user_privileged_reason(user) -> Optional[str]:
+    if getattr(user, "is_superuser", False):
+        return "superuser"
+    if getattr(user, "is_staff", False):
+        return "staff"
+    if getattr(user, "is_anonymous", False) is True:
+        return "anonymous"
+    if getattr(user, "is_active", True) is False:
+        return "inactive"
+    return None
+
+
+def _canonical(path: str) -> bool:
+    """Is *path* free of the shapes a rule could be fooled by?"""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    if "\\" in path or "%" in path:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
+    segments = path.split("/")[1:]
+    # An empty segment anywhere but the very end is a "//".
+    for index, segment in enumerate(segments):
+        if segment in (".", ".."):
+            return False
+        if segment == "" and index != len(segments) - 1:
+            return False
+    return True
+
+
+def path_allowed(path: str, scopes: Iterable[str]) -> bool:
+    """Does *path* fully match a configured rule of one of *scopes*?"""
+    if not _canonical(path):
+        return False
+    rules = scope_rules()
+    for name in scopes:
+        for rule in rules.get(name, ()):
+            pattern = _compiled(rule)
+            if pattern is not None and pattern.fullmatch(path):
+                return True
+    return False
+
+
+def _scopes_of(claim: Any) -> Tuple[str, ...]:
+    if not isinstance(claim, str):
+        return ()
+    return tuple(sorted({s for s in claim.split() if s}))
+
+
+def _routed_path(http_request) -> str:
+    """The string Django's resolver routes on."""
+    return getattr(http_request, "path_info", None) or ""
+
+
+# ---------------------------------------------------------------------------
+# Admission
+# ---------------------------------------------------------------------------
+
+
+def admit(request, token: str):
+    """Admit *token* from the Authorization header, or raise.
+
+    Returns ``(user, Delegation)``. Raises ``DelegationRefused`` (401) or
+    ``DelegationScopeDenied`` (403). Called only by
+    ``JWTCookieAuthentication.authenticate``.
+    """
+    from .provider import jwt_provider
+    from .utils import get_or_create_user_from_jwt
+
+    http = getattr(request, "_request", request)
+
+    if not delegation_accepted():
+        _refuse("service does not accept delegated tokens", http)
+
+    payload = jwt_provider.validate_delegated_token(token)
+    if not payload:
+        _refuse("token invalid, expired, revoked or user banned", http)
+
+    scopes = _scopes_of(payload.get(DELEGATION_SCOPE_CLAIM))
+    actor = payload.get(DELEGATION_ACTOR_CLAIM)
+    actor_sub = actor.get("sub") if isinstance(actor, Mapping) else None
+    sid = payload.get(SESSION_CLAIM)
+    user_id = payload.get("user_id")
+    if not scopes:
+        _refuse("no scope claim", http)
+    if not isinstance(actor_sub, str) or not actor_sub.strip():
+        _refuse("no act.sub claim", http)
+    if not isinstance(sid, str) or not sid.strip():
+        _refuse("no sid claim", http)
+    if not user_id:
+        _refuse("no user_id claim", http)
+
+    try:
+        lifetime = int(payload["exp"]) - int(payload["iat"])
+    except (TypeError, ValueError, KeyError):
+        _refuse("unreadable exp/iat", http)
+    if lifetime <= 0 or lifetime > delegation_max_lifetime():
+        _refuse(f"lifetime {lifetime}s exceeds this service's ceiling", http)
+
+    reason = privileged_reason(payload)
+    if reason:
+        _refuse(f"{reason} principal in claims", http)
+
+    if http.method not in DELEGATION_SAFE_METHODS:
+        _deny(f"method {http.method} is not read-only", http)
+    if not path_allowed(_routed_path(http), scopes):
+        _deny(f"path outside scopes {list(scopes)}", http)
+
+    user_data = {k: v for k, v in payload.items() if k not in _REGISTERED}
+    refusal: list = []
+    user = get_or_create_user_from_jwt(user_data, refusal)
+    if not user:
+        _refuse(refusal[0] if refusal else "user could not be resolved", http)
+    reason = _user_privileged_reason(user)
+    if reason:
+        _refuse(f"{reason} principal in the local user row", http)
+
+    delegation = Delegation(
+        user_id=str(user_id),
+        scopes=scopes,
+        actor=actor_sub.strip(),
+        session_id=sid.strip(),
+        jti=str(payload["jti"]),
+        expires_at=int(payload["exp"]),
+    )
+    try:
+        setattr(http, _REQUEST_ATTR, delegation)
+    except AttributeError:  # a request object that refuses attributes
+        pass
+    return user, delegation
+
+
+def is_delegated_token(token: Optional[str]) -> bool:
+    """Does *token* claim to be delegated? Unverified: routing only, never trust."""
+    if not token:
+        return False
+    from .provider import jwt_provider
+
+    payload = jwt_provider.handler.decode_token(token, verify=False)
+    return bool(payload) and payload.get("token_type") == DELEGATED_TOKEN_TYPE
+
+
+# ---------------------------------------------------------------------------
+# Readers
+# ---------------------------------------------------------------------------
+
+
+def request_delegation(request) -> Optional[Delegation]:
+    """The :class:`Delegation` this request was admitted under, or ``None``.
+
+    Accepts a DRF ``Request`` (authentication runs if it has not yet) or the
+    Django ``HttpRequest`` behind it.
+    """
+    if request is None:
+        return None
+    http = getattr(request, "_request", None)
+    if http is not None:
+        try:
+            auth = request.auth
+        except Exception:
+            return None
+        if isinstance(auth, Delegation):
+            return auth
+        request = http
+    found = getattr(request, _REQUEST_ATTR, None)
+    return found if isinstance(found, Delegation) else None
+
+
+def is_read_only(request) -> bool:
+    """True when the request is served under a delegated token.
+
+    Library code with a side effect on a read path (a lazy "ensure exists"
+    on a list endpoint) checks this and skips the write.
+    """
+    return request_delegation(request) is not None

@@ -28,8 +28,8 @@ pip install stapel-core
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
 | Django | `Django>=5.2,<7.0` |
 | Usage surface | 58 |
-| Extension points | 18 |
-| Error codes | 43 |
+| Extension points | 19 |
+| Error codes | 44 |
 
 ## Documentation
 

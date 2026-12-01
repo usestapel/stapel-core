@@ -34,7 +34,8 @@ migration-lint:
 # `pip install -e ../iron-common-python`, the name this package had before it
 # was published. Edit docs/readme.md; never README.md.
 #
-# --budget 6900 (0.99.3 adds background_task, ~70 tokens; 6800 in 0.59.0). 0.59.0 adds the
+# --budget 7000 (delegated tokens add the STAPEL_DELEGATION extension point and one
+# error key, ~100 tokens; 6900 in 0.99.3 for background_task; 6800 in 0.59.0). 0.59.0 adds the
 # four monitoring/version.py entries — the "which build is this?" surface —
 # which cost ~230 tokens with their intent lines already written no longer than
 # their peers'. 0.36.0: the observability facade adds 25
@@ -45,13 +46,13 @@ migration-lint:
 # prevent. tests/test_contract.py carries the same number.
 contract:
 	$(PYTHON) -m stapel_tools.surface .
-	$(PYTHON) -m stapel_tools.llms_txt . --budget 6900
+	$(PYTHON) -m stapel_tools.llms_txt . --budget 7000
 	$(PYTHON) -m stapel_tools.readme .
 
 # Drift gate — the authoritative CI form is tests/test_contract.py.
 contract-check:
 	$(PYTHON) -m stapel_tools.surface . --check
-	$(PYTHON) -m stapel_tools.llms_txt . --check --budget 6900
+	$(PYTHON) -m stapel_tools.llms_txt . --check --budget 7000
 	$(PYTHON) -m stapel_tools.readme . --check
 
 # Release gate — a tag must be cut from main and must not go backwards.

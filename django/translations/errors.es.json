@@ -21,6 +21,7 @@
   "error.400.verification_invalid_factor": "Este factor de verificación no está disponible",
   "error.401.unauthorized": "Se requiere autenticación",
   "error.402.payment_required": "Se requiere pago",
+  "error.403.delegation_scope": "El acceso delegado no cubre esta solicitud",
   "error.403.forbidden": "No tienes permiso para realizar esta acción",
   "error.403.network_blocked": "No se permiten solicitudes desde esta red.",
   "error.403.verification_enrollment_required": "Es necesario registrar un factor de verificación.",

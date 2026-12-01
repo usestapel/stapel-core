@@ -167,8 +167,8 @@ class TestJWTStatusView:
     def test_valid_tokens_for_authenticated_user(self):
         with patch(PROVIDER) as provider:
             provider.handler.decode_token.side_effect = [
-                {"exp": 111},  # access
-                {"exp": 222},  # refresh
+                {"exp": 111, "token_type": "access"},
+                {"exp": 222, "token_type": "refresh"},
             ]
             req = _request(
                 "get",

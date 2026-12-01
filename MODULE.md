@@ -2630,6 +2630,45 @@ again for the same model and field, is a no-op; another target under the name
 raises. A char column registered with `register_user_id_column` matches the
 dashed and the 32-hex form of the id; a moved row keeps its form.
 
+### Delegated tokens — read-only access for a third-party resource server (`django/jwt/delegation.py`)
+
+A delegated token is a JWT with `token_type: "delegated"`: short-lived,
+read-only, scope-limited access on behalf of a user, held by a third-party
+resource server that must never become the user.
+
+| Piece | What |
+|---|---|
+| `jwt_provider.create_delegated_token(user_or_claims, *, scope, actor, session_id, lifetime=None, extra=None)` | mint: `scope`, `act: {"sub": actor}`, `sid`, `jti`; lifetime clamped to `MAX_LIFETIME_SECONDS`; refuses a staff/superuser/anonymous/inactive principal; no refresh counterpart |
+| `jwt_provider.validate_delegated_token(token)` | signature, expiry, jti blacklist, user ban; only type `delegated`; requires `exp`/`iat`/`jti`; returns the full payload |
+| `jwt_provider.validate_token(token)` | unchanged: reaches `TokenManager.validate_access_token`, which refuses every type but `access` |
+| `JWTCookieAuthentication` → `delegation.admit()` | the ONLY door. 401 unless `ACCEPT` is `True`, the token is in the `Authorization` header with no JWT/session cookie beside it, claims `scope`/`act.sub`/`sid`/`user_id` are present, `exp - iat <= MAX_LIFETIME_SECONDS`, and neither claims nor local user are staff/superuser/anonymous/inactive. 403 `error.403.delegation_scope` unless the method is GET/HEAD and the path matches a scope rule. Success: `request.auth` is a `Delegation` |
+| `request_delegation(request)` / `is_read_only(request)` | readers for library code that must skip a write on a read path |
+| `stapel_core.delegation.E001/E002/E003` | boot checks: `ACCEPT` with no usable rule; a rule that does not compile; malformed settings. Security-critical (not silenceable) |
+
+```python
+STAPEL_DELEGATION = {
+    "ACCEPT": True,                     # default False
+    "SCOPES": {"files.read": {"paths": [r"/api/files", r"/api/files/[0-9a-f-]{36}"]}},
+    "MAX_LIFETIME_SECONDS": 300,        # default 300
+}
+```
+
+Path rules are matched with `re.fullmatch` against `request.path_info`, the
+string Django's resolver routes on (no `SCRIPT_NAME`, no query string,
+percent-decoded by the server). A path with an empty, `.` or `..` segment, a
+backslash, a literal `%` or a control character is refused before any rule.
+OPTIONS is not allowed: DRF's metadata answer lists the write actions the
+principal may perform. A token whose scopes name no rule on this service is 403.
+
+Never elsewhere: the JWT middleware (no `login()`, no session cookie), the
+Django backend, channels, the claims reader and the session-status endpoint
+refuse the type; `tests/test_delegation_sweep.py` classifies every verifier
+call site in the package and fails on a new one.
+
+Not guaranteed by the token: that an allowlisted GET never writes. That is a
+property of each view; library code with a lazy write on a read path checks
+`is_read_only(request)`.
+
 ### OAuth providers & audience verification (`oauth.py`)
 
 `OAuthProvider` is the registry seam every stapel OAuth integration builds on: subclass it, implement `get_user_data`, `register_provider(MyProvider())` from your `AppConfig.ready()`.

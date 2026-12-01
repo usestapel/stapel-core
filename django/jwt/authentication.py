@@ -291,6 +291,10 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
         from .utils import extract_jwt_from_request, get_or_create_user_from_jwt, jwt_cookie_names
         from .provider import jwt_provider
 
+        delegated = self._delegated_admission(request)
+        if delegated is not None:
+            return delegated
+
         # Extract JWT from cookies
         access_token, _ = extract_jwt_from_request(request)
 
@@ -385,6 +389,49 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
                 exc_info=True
             )
             return None
+
+    def _delegated_admission(self, request):
+        """The delegated-token path; ``None`` when the request carries none.
+
+        A delegated token is honoured only from the ``Authorization`` header
+        and only alone: a delegated token in a cookie, or a delegated header
+        next to a first-party credential cookie (JWT access/refresh or the
+        Django session), is refused with 401 and no other authenticator gets
+        to try. Raising rather than returning ``None`` is what keeps a later
+        ``SessionAuthentication`` from admitting the same request with full
+        rights. Everything else is :func:`.delegation.admit`.
+        """
+        from django.conf import settings
+
+        from .delegation import DelegationRefused, admit, is_delegated_token
+        from .utils import jwt_cookie_names
+
+        access_cookie, refresh_cookie = jwt_cookie_names()
+        cookies = request.COOKIES
+        if is_delegated_token(cookies.get(access_cookie)) or is_delegated_token(
+            cookies.get(refresh_cookie)
+        ):
+            logger.warning(
+                "Delegated token refused (401) - presented in a cookie - path=%s",
+                request.path,
+            )
+            raise DelegationRefused()
+
+        header = request.headers.get("authorization", "")
+        bearer = header[7:] if header.startswith("Bearer ") else None
+        if not is_delegated_token(bearer):
+            return None
+
+        session_cookie = getattr(settings, "SESSION_COOKIE_NAME", "sessionid")
+        if any(cookies.get(name) for name in (access_cookie, refresh_cookie, session_cookie)):
+            logger.warning(
+                "Delegated token refused (401) - first-party credential cookie "
+                "presented alongside - path=%s",
+                request.path,
+            )
+            raise DelegationRefused()
+
+        return admit(request, bearer)
 
     def _get_client_ip(self, request):
         """Extract client IP from request, handling proxies"""

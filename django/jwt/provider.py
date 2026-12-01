@@ -243,6 +243,69 @@ class JWTProvider:
             return None
         return user_data
 
+    def create_delegated_token(
+        self,
+        user_data,
+        *,
+        scope,
+        actor: str,
+        session_id: str,
+        lifetime: Optional[int] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Mint a delegated token: read-only, scope-limited, short-lived.
+
+        ``user_data`` is a claims dict or a user instance. ``scope`` is a
+        space-separated string or a list of scope names; ``actor`` names the
+        third-party client (signed as ``act.sub``); ``session_id`` is the
+        issuer's session (``sid``) so revoking that session reaches the token.
+        ``lifetime`` (seconds) is clamped to
+        ``STAPEL_DELEGATION["MAX_LIFETIME_SECONDS"]``; there is no refresh
+        counterpart. A staff, superuser or anonymous principal is refused here
+        as well as at every verifier.
+        """
+        from .delegation import delegation_max_lifetime, privileged_reason
+
+        self._ensure_initialized()
+        if not isinstance(user_data, dict):
+            from .utils import serialize_user_to_jwt_data
+
+            user_data = serialize_user_to_jwt_data(user_data)
+        reason = privileged_reason(user_data)
+        if reason:
+            raise ValueError(f"refusing to delegate for a {reason} principal")
+        if self._config.user_identifier_field not in user_data:
+            raise ValueError(
+                f"user_data must contain '{self._config.user_identifier_field}'"
+            )
+        if isinstance(scope, (list, tuple, set, frozenset)):
+            scope = " ".join(sorted(str(s).strip() for s in scope if str(s).strip()))
+        ceiling = delegation_max_lifetime()
+        seconds = ceiling if lifetime is None else min(int(lifetime), ceiling)
+        return self._handler.generate_delegated_token(
+            user_data,
+            scope=scope,
+            actor=actor,
+            session_id=session_id,
+            lifetime_seconds=seconds,
+            extra=extra,
+        )
+
+    def validate_delegated_token(self, token: str) -> Optional[Dict[str, Any]]:
+        """Verify a delegated token; the delegated twin of :meth:`validate_token`.
+
+        Signature, expiry, jti blacklist and user ban, exactly as for an access
+        token, but only ``token_type == "delegated"`` passes. Returns the full
+        verified payload (``jti``/``exp``/``iat`` included) or ``None``.
+        Admission (service opt-in, method, path, principal) is NOT decided
+        here: that is :func:`stapel_core.django.jwt.delegation.admit`.
+        """
+        self._ensure_initialized()
+        payload = self._manager.validate_delegated_token(token)
+        if self._user_banned(payload):
+            return None
+        return payload
+
     def refresh_access_token(
         self, refresh_token: str, load_user_data=_LOADER_DEFAULT
     ) -> Optional[str]:

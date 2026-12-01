@@ -169,6 +169,13 @@ class JWTStatusSerializer(serializers.Serializer):
     )
 
 
+def _typed(payload, token_type: str):
+    """*payload* when it is of *token_type*, else ``None``."""
+    if payload and payload.get("token_type") == token_type:
+        return payload
+    return None
+
+
 class JWTStatusView(APIView):
     """
     Check JWT token status.
@@ -265,16 +272,24 @@ class JWTStatusView(APIView):
 
             handler = jwt_provider.handler
 
+            # A slot is valid only for its own token type: a validly signed
+            # refresh or delegated token in the access slot is not a valid
+            # access token, and reporting it as one tells the client it is
+            # signed in when every verifier refuses it.
             access_valid = False
             access_payload = None
             if access_token:
-                access_payload = handler.decode_token(access_token, verify=True)
+                access_payload = _typed(
+                    handler.decode_token(access_token, verify=True), "access"
+                )
                 access_valid = access_payload is not None
 
             refresh_valid = False
             refresh_payload = None
             if refresh_token:
-                refresh_payload = handler.decode_token(refresh_token, verify=True)
+                refresh_payload = _typed(
+                    handler.decode_token(refresh_token, verify=True), "refresh"
+                )
                 refresh_valid = refresh_payload is not None
 
             return JsonResponse({

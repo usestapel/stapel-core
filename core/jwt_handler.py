@@ -31,6 +31,16 @@ logger = logging.getLogger(__name__)
 #: minted outside a session and from tokens issued before the claim existed.
 SESSION_CLAIM = "sid"
 
+#: ``token_type`` of a delegated token: short-lived, read-only, scope-limited
+#: access on behalf of a user for a third-party resource server. Every
+#: access-token verifier refuses it by type; only
+#: ``TokenManager.validate_delegated_token`` accepts it.
+DELEGATED_TOKEN_TYPE = "delegated"
+
+#: Claims a delegated token must carry besides the registered ones.
+DELEGATION_SCOPE_CLAIM = "scope"
+DELEGATION_ACTOR_CLAIM = "act"
+
 
 class JWTHandler:
     """
@@ -165,6 +175,71 @@ class JWTHandler:
             payload["aud"] = self.config.audience
 
         # Build headers with kid and jku if available
+        headers = {}
+        kid = self._get_key_id()
+        if kid:
+            headers["kid"] = kid
+        if self.config.jwks_url:
+            headers["jku"] = self.config.jwks_url
+
+        signing_key = self.config.get_signing_key()
+        return jwt.encode(payload, signing_key, algorithm=self.config.algorithm, headers=headers if headers else None)
+
+    def generate_delegated_token(
+        self,
+        user_data: Dict[str, Any],
+        *,
+        scope: str,
+        actor: str,
+        session_id: str,
+        lifetime_seconds: int,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Sign a delegated token (``token_type: "delegated"``).
+
+        The caller decides the lifetime (already clamped); this method only
+        refuses an empty scope, actor or session and a non-positive lifetime.
+        ``extra`` may not overwrite any claim this method sets.
+        """
+        if not self.config.can_sign():
+            raise ValueError(
+                "Token generation not available. "
+                "For RS256, private_key is required."
+            )
+        if not isinstance(scope, str) or not scope.strip():
+            raise ValueError("a delegated token needs a non-empty scope")
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValueError("a delegated token needs a non-empty actor")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("a delegated token needs a non-empty session id")
+        if not isinstance(lifetime_seconds, int) or lifetime_seconds <= 0:
+            raise ValueError("a delegated token needs a positive lifetime")
+
+        from datetime import timedelta
+
+        now = datetime.now(timezone.utc)
+        reserved = {
+            "token_type", "exp", "iat", "jti", "iss", "aud",
+            DELEGATION_SCOPE_CLAIM, DELEGATION_ACTOR_CLAIM, SESSION_CLAIM,
+        }
+        clash = reserved & set(extra or {})
+        if clash:
+            raise ValueError(f"extra claims may not set {sorted(clash)}")
+        payload = {
+            **user_data,
+            **(extra or {}),
+            "token_type": DELEGATED_TOKEN_TYPE,
+            DELEGATION_SCOPE_CLAIM: scope.strip(),
+            DELEGATION_ACTOR_CLAIM: {"sub": actor.strip()},
+            SESSION_CLAIM: session_id.strip(),
+            "exp": now + timedelta(seconds=lifetime_seconds),
+            "iat": now,
+            "jti": self._generate_jti(),
+            "iss": self.config.issuer,
+        }
+        if self.config.audience:
+            payload["aud"] = self.config.audience
+
         headers = {}
         kid = self._get_key_id()
         if kid:

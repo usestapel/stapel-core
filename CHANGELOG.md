@@ -315,6 +315,34 @@ yields `None`.
 
 The token seam's non-pk collisions are covered in the section above.
 
+### Added — delegated tokens
+
+- Short-lived, read-only, scope-limited access on behalf of a user for a
+  third-party resource server. `jwt_provider.create_delegated_token(...)`
+  signs `token_type: "delegated"` with `scope`, `act.sub`, `sid`, `jti`; the
+  lifetime is clamped to `STAPEL_DELEGATION["MAX_LIFETIME_SECONDS"]` (300).
+  No refresh counterpart.
+- `jwt_provider.validate_delegated_token(token)` runs the same signature,
+  expiry, jti-blacklist and user-ban checks as `validate_token`, accepting only
+  the new type. `validate_token` is unchanged and keeps refusing it, so the
+  middleware, the Django backend, channels and the claims reader refuse it too.
+- Admitted only by `JWTCookieAuthentication`, from the `Authorization` header,
+  on a service with `STAPEL_DELEGATION["ACCEPT"] = True`, for GET/HEAD on a
+  path matching a scope rule (`re.fullmatch` on `request.path_info`). Out of
+  scope: 403 `error.403.delegation_scope` (remediation `bug`, ru/es shipped).
+  Not opted in, cookie-borne, beside a first-party cookie, privileged
+  principal, missing claims or over-long lifetime: 401. `request.auth` carries
+  a `Delegation`; readers `request_delegation(request)`, `is_read_only(request)`
+  in `stapel_core.django.jwt.delegation`.
+- Boot checks `stapel_core.delegation.E001` (accepting with no usable rule),
+  `E002` (a rule that does not compile), `E003` (malformed settings).
+
+### Fixed — the session-status endpoint checks the token type
+
+- `JWTStatusView` reported any validly signed token as a valid access token.
+  Each slot now requires its own `token_type` (`access`, `refresh`); the
+  response shape is unchanged.
+
 ## [0.99.8] — 2026-12-02
 
 Patch. No migration.

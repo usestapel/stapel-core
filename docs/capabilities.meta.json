@@ -14,6 +14,11 @@
       "summary": "Register host-owned verification factors (subclass VerificationFactor) by dotted path — declaring is enough, CommonDjangoConfig.ready() calls load_configured_factors() at boot and pins the host's id over any library registration of the same name."
     },
     {
+      "name": "STAPEL_DELEGATION",
+      "kind": "deploy_registry",
+      "summary": "Delegated tokens (read-only, scope-limited, short-lived): ACCEPT opts a service in (default off), SCOPES maps scope -> path regexes (re.fullmatch on path_info), MAX_LIFETIME_SECONDS (300). GET/HEAD via the Authorization header only."
+    },
+    {
       "name": "AUTH_USER_MODEL",
       "kind": "swappable_model",
       "summary": "Standard Django user swap — subclass AbstractStapelUser; core itself only ever goes through get_user_model()."

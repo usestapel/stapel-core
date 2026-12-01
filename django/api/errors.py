@@ -29,6 +29,7 @@ ERR_400_BAD_REQUEST = "error.400.bad_request"
 ERR_401_UNAUTHORIZED = "error.401.unauthorized"
 ERR_402_PAYMENT_REQUIRED = "error.402.payment_required"
 ERR_403_FORBIDDEN = "error.403.forbidden"
+ERR_403_DELEGATION_SCOPE = "error.403.delegation_scope"
 ERR_404_NOT_FOUND = "error.404.not_found"
 ERR_405_METHOD_NOT_ALLOWED = "error.405.method_not_allowed"
 ERR_406_NOT_ACCEPTABLE = "error.406.not_acceptable"
@@ -59,6 +60,9 @@ COMMON_ERRORS = {
     ERR_401_UNAUTHORIZED: "Authentication required",
     ERR_402_PAYMENT_REQUIRED: "Payment required",
     ERR_403_FORBIDDEN: "You do not have permission to perform this action",
+    # A delegated token (stapel_core.django.jwt.delegation) is valid, but the
+    # method is not read-only or the path is outside its scopes.
+    ERR_403_DELEGATION_SCOPE: "This delegated access does not cover this request",
     ERR_404_NOT_FOUND: "Requested resource not found",
     ERR_405_METHOD_NOT_ALLOWED: "Method not allowed",
     ERR_406_NOT_ACCEPTABLE: "Not acceptable",
@@ -226,6 +230,9 @@ RETRY_PARAM_TYPES: Dict[str, str] = {
 }
 _PARAM_TYPE_REGISTRY[ERR_429_RATE_LIMIT] = dict(RETRY_PARAM_TYPES)
 _PARAM_TYPE_REGISTRY[ERR_400_TOO_MANY_IDS] = {"requested": "integer", "limit": "integer"}
+# Retrying an out-of-scope delegated request never succeeds: the caller asked
+# for something the user did not delegate, which is the caller's defect.
+_REMEDIATION_REGISTRY[ERR_403_DELEGATION_SCOPE] = "bug"
 
 #: code -> package that re-registered a key another package owns with a
 #: different en text, without claiming it. The owner's translations were made

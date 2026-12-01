@@ -13,7 +13,7 @@ The CALLER (middleware) decides WHEN to refresh. TokenManager just provides tool
 import logging
 from typing import Dict, Any, Optional, Tuple, Callable, TYPE_CHECKING
 
-from .jwt_handler import SESSION_CLAIM, JWTHandler
+from .jwt_handler import DELEGATED_TOKEN_TYPE, SESSION_CLAIM, JWTHandler
 from .config import JWTConfig
 
 if TYPE_CHECKING:
@@ -200,6 +200,34 @@ class TokenManager:
             return None
 
         return self.jwt_handler.extract_user_data(payload)
+
+    def validate_delegated_token(self, token: str) -> Optional[Dict[str, Any]]:
+        """Validate a delegated token and return its verified claims.
+
+        The same checks as :meth:`validate_access_token` (signature, expiry,
+        revocation), but only ``token_type == "delegated"`` passes, and the
+        registered claims ``exp``, ``iat`` and ``jti`` are required: a delegated
+        token that cannot expire or cannot be revoked is refused. Unlike the
+        access path the full payload is returned, registered claims included,
+        because the caller needs ``jti`` and ``exp`` to describe the delegation.
+        """
+        if not self.jwt_handler.validate_token_type(token, DELEGATED_TOKEN_TYPE):
+            return None
+
+        payload = self.jwt_handler.decode_token(token, verify=True)
+        if not payload or payload.get("token_type") != DELEGATED_TOKEN_TYPE:
+            return None
+        if not all(payload.get(claim) for claim in ("exp", "iat", "jti")):
+            logger.debug("Delegated token lacks exp/iat/jti")
+            return None
+        if self.blacklist is None:
+            logger.debug("Delegated token refused: no revocation store to check")
+            return None
+
+        if self._revoked(payload):
+            return None
+
+        return dict(payload)
 
     # =========================================================================
     # Token State Checks

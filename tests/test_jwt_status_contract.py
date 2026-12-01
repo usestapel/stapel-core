@@ -70,7 +70,10 @@ class TestTheWireDidNotMove:
         """The user this endpoint reports is the one the JWT middleware put on
         the request — the view authenticates nobody itself."""
         with patch(PROVIDER) as provider:
-            provider.handler.decode_token.side_effect = [{"exp": 111}, {"exp": 222}]
+            provider.handler.decode_token.side_effect = [
+                {"exp": 111, "token_type": "access"},
+                {"exp": 222, "token_type": "refresh"},
+            ]
             with patch.object(
                 JWTStatusView, "_presented_profile", staticmethod(lambda user: {"id": "u1"})
             ):

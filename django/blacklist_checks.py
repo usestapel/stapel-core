@@ -315,3 +315,9 @@ def _inert_refusal_memory(settings) -> list:
              "the log volume while a conflict lasts.",
         id=W004_SHADOW_REFUSAL_MEMORY_INERT,
     )]
+
+
+# The delegated-token checks register on import. They ride on this module
+# because CommonDjangoConfig.ready() already imports it; revocation and
+# delegation are the same token-admission surface.
+from stapel_core.django.jwt import delegation_checks as _delegation_checks  # noqa: E402,F401

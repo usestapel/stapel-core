@@ -16,6 +16,7 @@ from stapel_core.django.api.errors import (  # noqa: F401
     ERR_400_INVALID_AD_ID,
     ERR_401_UNAUTHORIZED,
     ERR_402_PAYMENT_REQUIRED,
+    ERR_403_DELEGATION_SCOPE,
     ERR_403_FORBIDDEN,
     ERR_404_AD_NOT_FOUND,
     ERR_404_NOT_FOUND,

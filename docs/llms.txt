@@ -2,7 +2,7 @@
 
 The Django substrate every Stapel module sits on: comm (Action/Function/Task/Signal/Projection inter-module communication over a transactional outbox), the transport-agnostic bus, AppSettings namespaces, step-up verification, self-documenting flows, i18n catalogs, the media/netintel/eventstore/captcha/secrets seams, the privilege gateway, the staff mandate, DRF API conventions (StapelResponse, error registry, permission classes, presenters, the serializer seam and thin-view base) and the URL-mount + cross-service navigation registries. No HTTP surface of its own worth cataloguing and no CTO-facing feature axes — the core is what the feature modules are made of.
 
-Contract: surface 58 · extension points 18 · error codes 43.
+Contract: surface 58 · extension points 19 · error codes 44.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Usage surface — call these before writing your own
@@ -148,6 +148,8 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   CaptchaVerifier backend (turnstile / recaptcha / hcaptcha / noop) plus the tiered challenge policy driven by the client's network class.
 - STAPEL_COMM [transport_map]
   Per-name transport for Actions/Functions/Tasks (in-process, bus, HTTP) plus SIGNAL_TRANSPORT for Signal delivery — the seam that makes 'monolith or microservices' deployment configuration rather than code.
+- STAPEL_DELEGATION [deploy_registry]
+  Delegated tokens (read-only, scope-limited, short-lived): ACCEPT opts a service in (default off), SCOPES maps scope -> path regexes (re.fullmatch on path_info), MAX_LIFETIME_SECONDS (300). GET/HEAD via the Authorization header only.
 - STAPEL_EVENTSTORE["BACKEND"] [dotted_path]
   Append-only stream backend behind append/query/rollup/purge — Postgres with time partitions by default, ClickHouse the documented scale-out point.
 - STAPEL_GATEWAY [merge_registry]
@@ -175,7 +177,7 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 - gdpr_registry [in_process_registry]
   GDPRProvider implementations a module registers for export/erasure; microservices mode consumes the same providers through GDPRServiceConsumerCommand.
 
-## Error codes (43) — the StapelError envelope
+## Error codes (44) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.bad_request [400] fix_input
 - error.400.captcha_invalid [400] retry
@@ -199,6 +201,7 @@ Render `t(code, params)`; branch UX on the remediation. Localized text lives in 
 - error.400.verification_invalid_factor [400] verify
 - error.401.unauthorized [401] reauthenticate
 - error.402.payment_required [402] retry
+- error.403.delegation_scope [403] bug
 - error.403.forbidden [403] retry
 - error.403.network_blocked [403] contact_support
 - error.403.verification_enrollment_required [403] verify

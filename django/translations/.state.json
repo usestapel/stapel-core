@@ -88,6 +88,10 @@
       "hash": "9b7e0bd8dc8b6974",
       "origin": "seed:stapel-builtin"
     },
+    "error.403.delegation_scope": {
+      "hash": "bf5aa01047ed898c",
+      "origin": "llm"
+    },
     "error.403.forbidden": {
       "hash": "f49aebf1b5899f56",
       "origin": "seed:stapel-builtin"
@@ -261,6 +265,10 @@
     "error.402.payment_required": {
       "hash": "9b7e0bd8dc8b6974",
       "origin": "seed:stapel-builtin"
+    },
+    "error.403.delegation_scope": {
+      "hash": "bf5aa01047ed898c",
+      "origin": "llm"
     },
     "error.403.forbidden": {
       "hash": "f49aebf1b5899f56",
