@@ -1178,6 +1178,36 @@ the one policy switch:
 the escape hatch for a host onboarding a legacy catalog it did not write.
 Fleet libraries run the default.
 
+### Anchor pagination — tie-safe keyset (`django/api/pagination.py`)
+
+`AnchorPagination` serves `{items, next_anchor, prev_anchor, has_next,
+has_prev, count}` with `anchor`, `limit`, `direction` (`next`/`prev`/`center`).
+Class attributes a subclass sets:
+
+| Attribute | Default | Meaning |
+|---|---|---|
+| `anchor_field` / `ordering` | `id` / `-id` | The keyset column and display direction |
+| `tie_safe` | `False` (base), `True` on `CreatedAtAnchorPagination` and `UpdatedAtAnchorPagination` | Key on `(anchor_field, tiebreak_field)`, so rows sharing an anchor value are each served exactly once |
+| `tiebreak_field` | `pk` | Unique column that orders rows within one anchor value |
+| `anchor_separator` | `~` | Joins the two parts of a tie-safe anchor |
+| `anchor_type` | `None` (string or integer) | What the schema declares the anchor as |
+
+- **Wire format.** A tie-safe paginator emits `<value>~<tiebreak>` (e.g.
+  `2026-01-01T10:00:00+00:00~42`); clients treat anchors as opaque and echo
+  them back. A single-value anchor (`<value>`, the format every paginator
+  emitted before) is still accepted and pages strictly past that value as
+  before.
+- **Leave `tie_safe` off when the anchor column is unique** (an id, a gapless
+  sequence): the plain value already identifies one row, and the anchor keeps
+  its raw type (an integer stays an integer).
+- **Malformed anchors are a 400** on the `anchor` field (DRF `ValidationError`,
+  rendered by the error envelope as `error.400.field.invalid`): each part is
+  converted by its model field before the query runs. A field the model does
+  not declare (an annotation) passes the raw value through.
+- Not covered: `eventstore.anchor.anchor_page` (a stream, not a queryset) keeps
+  its single-timestamp anchor; subclasses that override `paginate_queryset`
+  wholesale keep their own keyset.
+
 ### Serializer seam & thin views (`django/api/views.py`)
 
 The layered stance (system-design §8.1) asks a view to be *thin*: validate with

@@ -265,7 +265,7 @@ REST_FRAMEWORK = {
 | `StapelErrorResponse(status, ERR_KEY)` | Structured error response |
 | `StapelValidationError(ERR_KEY)` | Raises DRF validation error with error key |
 | `register_service_errors(dict)` | Registers error messages for a service |
-| `AnchorPagination` / `CreatedAtAnchorPagination` | Cursor-style paginators |
+| `AnchorPagination` / `CreatedAtAnchorPagination` | Cursor-style paginators; timestamp anchors are tie-safe on `(value, pk)` |
 
 ---
 

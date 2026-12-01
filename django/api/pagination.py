@@ -18,10 +18,33 @@ Usage:
 """
 from typing import Any, Dict, List, Optional
 from rest_framework import serializers
+from rest_framework.exceptions import ErrorDetail
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.pagination import BasePagination
 from rest_framework.response import Response
 from rest_framework.request import Request
-from django.db.models import QuerySet
+from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Q, QuerySet
+
+
+def _resolve_field(model, path: str):
+    """The model field at a ``__``-separated *path*, or ``None`` when *path*
+    is not a concrete field of *model* (an annotation, a non-model source)."""
+    if model is None:
+        return None
+    field = None
+    for part in path.split('__'):
+        if model is None:
+            return None
+        try:
+            field = model._meta.pk if part == 'pk' else model._meta.get_field(part)
+        except FieldDoesNotExist:
+            return None
+        model = getattr(field, 'related_model', None)
+    if getattr(field, 'is_relation', False):
+        return None
+    return field
 
 
 class AnchorPagination(BasePagination):
@@ -29,7 +52,10 @@ class AnchorPagination(BasePagination):
     Cursor-based pagination using an anchor field.
 
     Query params:
-        - anchor: Value of anchor field to start after (exclusive)
+        - anchor: The ``next_anchor``/``prev_anchor`` of a previous page,
+          treated as opaque (exclusive). With ``tie_safe`` it is
+          ``<value>~<tiebreak>``; a bare ``<value>`` is still accepted.
+          A malformed anchor is a 400 on ``anchor``.
         - limit: Number of items to return (default: page_size)
         - direction: 'next' (default), 'prev', or 'center' for bidirectional scrolling
 
@@ -90,6 +116,26 @@ class AnchorPagination(BasePagination):
     direction_param = 'direction'
     ordering = '-id'
 
+    #: Key the page on ``(anchor_field, tiebreak_field)`` instead of the anchor
+    #: field alone. Off here: the base class is used with unique anchors (ids,
+    #: sequence numbers) whose plain value already identifies one row, and
+    #: switching it on changes the anchor a client receives. The timestamp
+    #: subclasses below switch it on, because many rows can share a timestamp
+    #: (a bulk import, a ``queryset.update()``), and a strict comparison on a
+    #: shared value skips or repeats rows at a page boundary.
+    tie_safe: bool = False
+
+    #: The unique field that orders rows sharing one anchor value. ``pk`` by
+    #: default; any unique, non-null, orderable field works.
+    tiebreak_field: str = 'pk'
+
+    #: Separator between the anchor value and the tiebreaker in a tie-safe
+    #: anchor (``<value>~<tiebreak>``). URL-unreserved, and absent from ISO
+    #: timestamps, integers and UUIDs. The tiebreaker is split off at the LAST
+    #: separator. An anchor without it is a single-value anchor and pages
+    #: exactly as before.
+    anchor_separator: str = '~'
+
     def paginate_queryset(
         self,
         queryset: QuerySet,
@@ -115,6 +161,11 @@ class AnchorPagination(BasePagination):
         self._is_descending = is_descending
         self._order_field = order_field
 
+        # (value, tiebreak) — tiebreak is None for a single-value anchor.
+        self._anchor_key = (
+            self._parse_anchor(queryset, order_field) if self.anchor else None
+        )
+
         # Handle center direction separately
         if self.direction == 'center' and self.anchor:
             return self._paginate_center(queryset, order_field, is_descending)
@@ -125,35 +176,20 @@ class AnchorPagination(BasePagination):
         # page served in the reverse of the declared display order.
         is_backward = self.direction == 'prev' and bool(self.anchor)
 
-        # Apply ordering.
-        #
-        # Going BACKWARDS the rows must be walked away from the anchor
-        # nearest-first, which is the REVERSE of the display ordering. Ordering
-        # a backward page by ``self.ordering`` and slicing ``[:limit + 1]``
-        # takes the far end of the window instead — with ordering ``-id`` and
-        # anchor 3, ``id__gt=3`` ordered ``-id`` starts at the largest id in
-        # the table, so paging back from 3 jumped to the newest rows and the
-        # rows adjacent to the anchor were never reachable. The nearest-first
-        # fetch is flipped back into display order below, which is what the
-        # ``items[::-1]`` there was always for.
+        # Going backwards the rows are fetched nearest-anchor first (the
+        # reverse of the display ordering) so the slice takes the page
+        # ADJACENT to the anchor; they are flipped back into display order
+        # below.
         queryset = queryset.order_by(
-            self._reverse_ordering() if is_backward else self.ordering
+            *(self._reverse_order_by() if is_backward else self._order_by())
         )
 
-        # Apply anchor filter
         if self.anchor:
-            if self.direction == 'prev':
-                # Going backwards - reverse the comparison
-                if is_descending:
-                    queryset = queryset.filter(**{f'{order_field}__gt': self.anchor})
-                else:
-                    queryset = queryset.filter(**{f'{order_field}__lt': self.anchor})
-            else:
-                # Going forward (next)
-                if is_descending:
-                    queryset = queryset.filter(**{f'{order_field}__lt': self.anchor})
-                else:
-                    queryset = queryset.filter(**{f'{order_field}__gt': self.anchor})
+            # ``prev`` walks toward the head of the display order: rows that
+            # sort BEFORE the anchor; ``next`` walks the rows AFTER it.
+            queryset = self._filter_past_anchor(
+                queryset, before=self.direction == 'prev'
+            )
 
         # Fetch one extra to check if there's more
         items = list(queryset[:self.limit + 1])
@@ -177,18 +213,104 @@ class AnchorPagination(BasePagination):
         self._items = items
         return items
 
-    def _reverse_ordering(self) -> str:
-        """``self.ordering`` with its direction flipped.
+    # ── ordering and the keyset comparison ────────────────────────────────
 
-        The fetch order for a backward page: rows must arrive nearest-anchor
-        first so the slice takes the page ADJACENT to the anchor, then get
-        flipped back into display order.
-        """
-        return (
-            self.ordering[1:]
-            if self.ordering.startswith('-')
-            else f'-{self.ordering}'
+    def _uses_tiebreak(self) -> bool:
+        return self.tie_safe and self.ordering.lstrip('-') not in (
+            self.tiebreak_field, 'pk'
         )
+
+    def _order_by(self) -> List[str]:
+        """The display ordering: the anchor field, then the tiebreaker in the
+        same direction, so rows sharing an anchor value have one fixed order."""
+        if not self._uses_tiebreak():
+            return [self.ordering]
+        prefix = '-' if self.ordering.startswith('-') else ''
+        return [self.ordering, f'{prefix}{self.tiebreak_field}']
+
+    def _reverse_order_by(self) -> List[str]:
+        return [f[1:] if f.startswith('-') else f'-{f}' for f in self._order_by()]
+
+    def _filter_past_anchor(self, queryset: QuerySet, *, before: bool) -> QuerySet:
+        """Rows strictly before (``before=True``) or after the anchor in
+        display order.
+
+        A single-value anchor compares on the anchor field alone, as it always
+        did. A tie-safe anchor compares the ``(value, tiebreak)`` pair:
+        ``field <op> value OR (field = value AND tiebreak <op> tiebreak)``.
+        """
+        value, tiebreak = self._anchor_key
+        field = self._order_field
+        # In a descending display order "after" means "smaller".
+        op = 'gt' if (before == self._is_descending) else 'lt'
+        if tiebreak is None:
+            return queryset.filter(**{f'{field}__{op}': value})
+        return queryset.filter(
+            Q(**{f'{field}__{op}': value})
+            | Q(**{field: value, f'{self.tiebreak_field}__{op}': tiebreak})
+        )
+
+    def _anchor_row(self, queryset: QuerySet) -> Any:
+        value, tiebreak = self._anchor_key
+        lookup = {self._order_field: value}
+        if tiebreak is not None:
+            lookup[self.tiebreak_field] = tiebreak
+        return queryset.filter(**lookup).order_by(*self._order_by()).first()
+
+    # ── anchor wire format ─────────────────────────────────────────────────
+
+    def _parse_anchor(self, queryset: QuerySet, order_field: str):
+        """``(value, tiebreak)`` from the ``anchor`` query param.
+
+        Each part is converted by its model field, so a malformed anchor is a
+        400 on the ``anchor`` param instead of a database error at fetch time.
+        A field the model does not declare (an annotation, a non-model
+        source) passes the raw string through, as before.
+        """
+        raw = self.anchor
+        tiebreak = None
+        if self._uses_tiebreak() and self.anchor_separator in raw:
+            raw, tiebreak = raw.rsplit(self.anchor_separator, 1)
+            if not raw or not tiebreak:
+                self._reject_anchor()
+            tiebreak = self._to_python(queryset, self.tiebreak_field, tiebreak)
+        return self._to_python(queryset, order_field, raw), tiebreak
+
+    def _to_python(self, queryset: QuerySet, path: str, raw: str):
+        field = _resolve_field(getattr(queryset, 'model', None), path)
+        if field is None:
+            return raw
+        try:
+            value = field.to_python(raw)
+        except (DjangoValidationError, ValueError, TypeError, OverflowError):
+            self._reject_anchor()
+        if value is None:
+            self._reject_anchor()
+        return value
+
+    def _reject_anchor(self):
+        raise DRFValidationError(
+            {self.anchor_param: [ErrorDetail('Malformed anchor.', code='invalid')]}
+        )
+
+    def _anchor_of(self, item: Any):
+        """The anchor a client sends back to page past *item*."""
+        def read(name):
+            if isinstance(item, dict):
+                if name == 'pk' and 'pk' not in item:
+                    return item.get('id')
+                return item.get(name)
+            return getattr(item, name, None)
+
+        value = read(self._order_field)
+        if value is not None and hasattr(value, 'isoformat'):
+            value = value.isoformat()
+        if value is None or not self._uses_tiebreak():
+            return value
+        tiebreak = read(self.tiebreak_field)
+        if tiebreak is None:
+            return value
+        return f'{value}{self.anchor_separator}{tiebreak}'
 
     def _paginate_center(
         self,
@@ -203,30 +325,17 @@ class AnchorPagination(BasePagination):
         """
         half_limit = self.limit // 2
 
-        # Get items before anchor (in display order)
-        if is_descending:
-            before_qs = queryset.filter(
-                **{f'{order_field}__gt': self.anchor}
-            ).order_by(order_field)[:half_limit + 1]
-            before_items = list(before_qs)[::-1]  # Reverse to get display order
-        else:
-            before_qs = queryset.filter(
-                **{f'{order_field}__lt': self.anchor}
-            ).order_by(f'-{order_field}')[:half_limit + 1]
-            before_items = list(before_qs)[::-1]  # Reverse to get display order
+        # Before the anchor: fetched nearest-first, flipped into display order.
+        before_qs = self._filter_past_anchor(queryset, before=True).order_by(
+            *self._reverse_order_by()
+        )[:half_limit + 1]
+        before_items = list(before_qs)[::-1]
 
-        # Get anchor item itself
-        anchor_item = queryset.filter(**{order_field: self.anchor}).first()
+        anchor_item = self._anchor_row(queryset)
 
-        # Get items after anchor (in display order)
-        if is_descending:
-            after_qs = queryset.filter(
-                **{f'{order_field}__lt': self.anchor}
-            ).order_by(self.ordering)[:half_limit + 1]
-        else:
-            after_qs = queryset.filter(
-                **{f'{order_field}__gt': self.anchor}
-            ).order_by(self.ordering)[:half_limit + 1]
+        after_qs = self._filter_past_anchor(queryset, before=False).order_by(
+            *self._order_by()
+        )[:half_limit + 1]
         after_items = list(after_qs)
 
         # Check has_prev/has_next
@@ -260,28 +369,14 @@ class AnchorPagination(BasePagination):
         """
         Return paginated response with anchor metadata.
         """
-        # Get anchor values from first/last items
         next_anchor = None
         prev_anchor = None
 
         if self._items:
-            # Get the anchor field value from items
-            first_item = self._items[0]
-            last_item = self._items[-1]
-
-            # Handle both dict and model objects
-            if isinstance(last_item, dict):
-                next_anchor = last_item.get(self._order_field) if self._has_next else None
-                prev_anchor = first_item.get(self._order_field) if self._has_prev else None
-            else:
-                next_anchor = getattr(last_item, self._order_field, None) if self._has_next else None
-                prev_anchor = getattr(first_item, self._order_field, None) if self._has_prev else None
-
-        # Convert datetime to ISO string if needed
-        if next_anchor and hasattr(next_anchor, 'isoformat'):
-            next_anchor = next_anchor.isoformat()
-        if prev_anchor and hasattr(prev_anchor, 'isoformat'):
-            prev_anchor = prev_anchor.isoformat()
+            if self._has_next:
+                next_anchor = self._anchor_of(self._items[-1])
+            if self._has_prev:
+                prev_anchor = self._anchor_of(self._items[0])
 
         return Response({
             'items': data,
@@ -397,15 +492,17 @@ class AnchorPaginationSerializer(serializers.Serializer):
 # Convenience subclasses for common use cases
 
 class CreatedAtAnchorPagination(AnchorPagination):
-    """Anchor pagination by created_at (newest first)."""
+    """Anchor pagination by created_at (newest first), tie-safe on the pk."""
     anchor_field = 'created_at'
     ordering = '-created_at'
+    tie_safe = True
 
 
 class UpdatedAtAnchorPagination(AnchorPagination):
-    """Anchor pagination by updated_at (newest first)."""
+    """Anchor pagination by updated_at (newest first), tie-safe on the pk."""
     anchor_field = 'updated_at'
     ordering = '-updated_at'
+    tie_safe = True
 
 
 class IDAnchorPagination(AnchorPagination):

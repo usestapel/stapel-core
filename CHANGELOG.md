@@ -6,6 +6,23 @@
 
 - `_unpoison_spectacular_settings` restored only `TITLE`, `VERSION`, `DESCRIPTION` and `SERVE_PERMISSIONS`; every other key a project declared (`ENUM_NAME_OVERRIDES`, `COMPONENT_SPLIT_REQUEST`, custom hooks, ...) was dropped. All declared keys are now restored; `PREPROCESSING_HOOKS`/`POSTPROCESSING_HOOKS` merge as host hooks first, then core's required hooks the host did not list, without duplicates.
 
+### Fixed — anchor pages no longer skip or repeat rows that share an anchor value
+
+- `AnchorPagination` compared the anchor with a strict `<`/`>` on one column,
+  so rows sharing a `created_at` (a bulk import) were skipped or repeated at
+  a page boundary. A tie-safe paginator now orders and compares on
+  `(anchor_field, tiebreak_field)` — `pk` by default — in `next`, `prev` and
+  `center`, and emits `<value>~<tiebreak>` anchors.
+- New class attributes `tie_safe` (default `False`), `tiebreak_field`
+  (`"pk"`), `anchor_separator` (`"~"`). On by default for
+  `CreatedAtAnchorPagination` and `UpdatedAtAnchorPagination`; their anchors
+  change from `<iso timestamp>` to `<iso timestamp>~<pk>`. A single-value
+  anchor is still accepted and pages exactly as before. Paginators on the base
+  class (ids, sequences) are unchanged on the wire.
+- A malformed anchor is a 400 on `anchor` (`error.400.field.invalid`) instead
+  of a 500 from the database layer (integer anchors) or a bare Django
+  `ValidationError` (timestamps).
+
 ## [0.99.7] — 2026-11-30
 
 Patch. No migration.
