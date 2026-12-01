@@ -19,6 +19,11 @@
   change from `<iso timestamp>` to `<iso timestamp>~<pk>`. A single-value
   anchor is still accepted and pages exactly as before. Paginators on the base
   class (ids, sequences) are unchanged on the wire.
+- Schema: a tie-safe paginator declares `next_anchor`/`prev_anchor` as an
+  opaque `string` (not `string | integer`, and whatever `anchor_type` says),
+  and its `anchor` query parameter as an opaque anchor from a previous page.
+  Hosts that publish a schema from a `CreatedAt`/`UpdatedAt` paginator see
+  this as contract drift on regeneration.
 - A malformed anchor is a 400 on `anchor` (`error.400.field.invalid`) instead
   of a 500 from the database layer (integer anchors) or a bare Django
   `ValidationError` (timestamps).

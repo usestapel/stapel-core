@@ -393,7 +393,12 @@ class AnchorPagination(BasePagination):
                 "name": self.anchor_param,
                 "required": False,
                 "in": "query",
-                "description": "Anchor value to paginate from (exclusive)",
+                "description": (
+                    "Opaque anchor from a previous page's next_anchor or "
+                    "prev_anchor (exclusive)"
+                    if self._uses_tiebreak()
+                    else "Anchor value to paginate from (exclusive)"
+                ),
                 "schema": {"type": "string"},
             },
             {
@@ -419,6 +424,18 @@ class AnchorPagination(BasePagination):
     def _anchor_schema(self, which: str) -> Dict:
         """How this paginator's anchor is declared (see :attr:`anchor_type`)."""
         description = f'Anchor value for {which} page'
+        if self._uses_tiebreak():
+            # Always a string, whatever ``anchor_type`` says: the anchor is
+            # ``<value>~<tiebreak>``, not the raw value of any field.
+            return {
+                'type': 'string',
+                'nullable': True,
+                'example': None,
+                'description': (
+                    f'{description}. Opaque string; pass it back as `anchor` '
+                    'unchanged.'
+                ),
+            }
         if self.anchor_type:
             return {
                 'type': self.anchor_type,

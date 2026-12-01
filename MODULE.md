@@ -1197,6 +1197,9 @@ Class attributes a subclass sets:
   them back. A single-value anchor (`<value>`, the format every paginator
   emitted before) is still accepted and pages strictly past that value as
   before.
+- **Schema:** a tie-safe paginator declares both anchors as an opaque
+  `string` and says so in the `anchor` parameter's description; `tie_safe`
+  wins over `anchor_type`.
 - **Leave `tie_safe` off when the anchor column is unique** (an id, a gapless
   sequence): the plain value already identifies one row, and the anchor keeps
   its raw type (an integer stays an integer).
