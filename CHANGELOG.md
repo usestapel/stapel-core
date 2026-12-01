@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed — host `SPECTACULAR_SETTINGS` keys survive the import-order repair
+
+- `_unpoison_spectacular_settings` restored only `TITLE`, `VERSION`, `DESCRIPTION` and `SERVE_PERMISSIONS`; every other key a project declared (`ENUM_NAME_OVERRIDES`, `COMPONENT_SPLIT_REQUEST`, custom hooks, ...) was dropped. All declared keys are now restored; `PREPROCESSING_HOOKS`/`POSTPROCESSING_HOOKS` merge as host hooks first, then core's required hooks the host did not list, without duplicates.
+
 ## [0.99.7] — 2026-11-30
 
 Patch. No migration.

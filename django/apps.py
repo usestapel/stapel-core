@@ -509,6 +509,14 @@ def _unpoison_spectacular_settings() -> dict:
     set at all), the values already match and no patch is applied — zero
     effect. Safe if drf-spectacular isn't installed (ImportError -> no-op).
 
+    Every key the project declared in ``SPECTACULAR_SETTINGS`` is restored,
+    not only title/version/description; keys the singleton does not know are
+    skipped. ``PREPROCESSING_HOOKS`` / ``POSTPROCESSING_HOOKS`` are merged,
+    not replaced: the host's hooks in their own order, then core's required
+    hooks (the base-settings list, plus the flows/verification post-processing
+    hook) that the host did not list, with no duplicates. A hook key the host
+    leaves out is left alone.
+
     Returns the dict of patches actually applied (empty if none were
     needed) — used by tests to assert on the fix without duplicating the
     patch-detection logic.
@@ -521,14 +529,33 @@ def _unpoison_spectacular_settings() -> dict:
     from django.conf import settings as django_settings
 
     real = getattr(django_settings, 'SPECTACULAR_SETTINGS', None) or {}
-    patches = {
-        key: real[key]
-        for key in ('TITLE', 'VERSION', 'DESCRIPTION')
-        if real.get(key) and getattr(spectacular_settings, key, None) != real[key]
-    }
+    patches = {}
+    direct = {}
+    for key, declared in real.items():
+        if key == 'SERVE_PERMISSIONS' or not hasattr(spectacular_settings, key):
+            continue
+        if key in _SPECTACULAR_HOOK_KEYS:
+            declared = _merge_core_hooks(key, declared)
+        if _spectacular_differs(spectacular_settings, key, declared):
+            patches[key] = declared
+            if key.startswith('SERVE_') or key == 'DEFAULT_GENERATOR_CLASS':
+                direct[key] = declared
 
-    if patches:
-        spectacular_settings.apply_patches(patches)
+    # apply_patches() refuses SERVE_* and DEFAULT_GENERATOR_CLASS by name.
+    # Those are written straight onto the singleton.
+    for key, declared in direct.items():
+        spectacular_settings._original_settings.setdefault(
+            key, getattr(spectacular_settings, key)
+        )
+        setattr(spectacular_settings, key, _spectacular_import(spectacular_settings, key, declared))
+    allowed = {k: v for k, v in patches.items() if k not in direct}
+    if allowed:
+        spectacular_settings.apply_patches(allowed)
+        if 'ENUM_NAME_OVERRIDES' in allowed:
+            # drf-spectacular memoises the resolved overrides per language.
+            from drf_spectacular import plumbing
+
+            plumbing._load_enum_name_overrides.cache_clear()
 
     # SERVE_PERMISSIONS is the same bug with teeth. A blank TITLE is
     # embarrassing; a lost SERVE_PERMISSIONS means the singleton keeps
@@ -543,6 +570,48 @@ def _unpoison_spectacular_settings() -> dict:
         patches['SERVE_PERMISSIONS'] = real['SERVE_PERMISSIONS']
 
     return patches
+
+
+_SPECTACULAR_HOOK_KEYS = ('PREPROCESSING_HOOKS', 'POSTPROCESSING_HOOKS')
+
+
+def _spectacular_import(spectacular_settings, key, value):
+    if key in spectacular_settings.import_strings:
+        from rest_framework.settings import perform_import
+
+        return perform_import(value, key)
+    return value
+
+
+def _spectacular_differs(spectacular_settings, key, declared) -> bool:
+    """True when the singleton's value for *key* is not what the host declared.
+
+    Import-string settings are compared after resolution, because the singleton
+    holds imported objects while the host's dict holds dotted paths.
+    """
+    current = getattr(spectacular_settings, key, None)
+    return current != _spectacular_import(spectacular_settings, key, declared)
+
+
+def _merge_core_hooks(key: str, declared) -> list:
+    """Host hooks first, then core's required hooks the host did not list.
+
+    Core's required set is the hook list of ``stapel_core.django.settings.
+    SPECTACULAR_SETTINGS`` for *key*, plus (post-processing only) the
+    flows/verification hook that ``get_spectacular_settings`` appends. Entries
+    are deduplicated by dotted path, first occurrence wins, so a host that
+    already used ``get_spectacular_settings`` gets its list back unchanged.
+    """
+    from stapel_core.django.settings import SPECTACULAR_SETTINGS as base
+
+    required = list(base.get(key) or ())
+    if key == 'POSTPROCESSING_HOOKS':
+        required.append('stapel_core.django.openapi.extensions.stapel_postprocessing_hook')
+    merged: list = []
+    for hook in [*(declared or ()), *required]:
+        if hook not in merged:
+            merged.append(hook)
+    return merged
 
 
 def _unpoison_serve_permissions(spectacular_settings, declared) -> bool:

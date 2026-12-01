@@ -173,3 +173,99 @@ def test_unpoisoning_does_not_rebind_drf_base_apiview():
         "stapel rebound rest_framework.views.APIView.permission_classes — "
         "every view relying on DRF defaults just changed permission"
     )
+
+
+def host_postprocessing_hook(result, generator, request, public):
+    result["info"]["x-host-hook"] = True
+    return result
+
+
+class TestHostKeysSurviveUnpoisoning:
+    """Every key a host puts in SPECTACULAR_SETTINGS must reach the singleton
+    drf-spectacular's generator actually uses, and be effective in the schema
+    it emits — not merely present in a dict."""
+
+    HOOK = f"{__name__}.host_postprocessing_hook"
+    ENUM_HOOK = "drf_spectacular.hooks.postprocess_schema_enums"
+    CORE_HOOK = "stapel_core.django.openapi.extensions.stapel_postprocessing_hook"
+    TAGS_HOOK = "stapel_core.django.openapi.schemas.postprocess_schema_tags"
+
+    @pytest.fixture
+    def live_singleton(self, monkeypatch):
+        """One singleton shared by every drf-spectacular module.
+
+        Earlier tests in this file re-import ``drf_spectacular.settings``, which
+        leaves modules imported before and after that holding different
+        singleton objects. Point them all at one, so the schema generated here
+        reads exactly the object ``_unpoison_spectacular_settings`` patched.
+        """
+        import drf_spectacular.generators  # noqa: F401
+        import drf_spectacular.hooks  # noqa: F401
+        from drf_spectacular import plumbing
+
+        live = sys.modules["drf_spectacular.settings"].spectacular_settings
+        for name, module in list(sys.modules.items()):
+            if name.startswith("drf_spectacular") and hasattr(module, "spectacular_settings"):
+                monkeypatch.setattr(module, "spectacular_settings", live)
+        live.clear_patches()
+        plumbing._load_enum_name_overrides.cache_clear()
+        yield live
+        live.clear_patches()
+        plumbing._load_enum_name_overrides.cache_clear()
+
+    @staticmethod
+    def _schema():
+        from django.urls import path
+        from drf_spectacular.generators import SchemaGenerator
+        from rest_framework import serializers
+        from rest_framework.response import Response
+        from rest_framework.views import APIView
+
+        class PaintSerializer(serializers.Serializer):
+            shade = serializers.ChoiceField(choices=["r", "g"])
+
+        class PaintView(APIView):
+            serializer_class = PaintSerializer
+
+            def get(self, request):
+                return Response(PaintSerializer({"shade": "r"}).data)
+
+        return SchemaGenerator(patterns=[path("api/paint/", PaintView.as_view())]).get_schema(
+            request=None, public=True
+        )
+
+    def test_enum_overrides_and_custom_hook_are_effective(self, live_singleton):
+        real = {
+            "TITLE": "Host",
+            "VERSION": "1.2.3",
+            "ENUM_NAME_OVERRIDES": {"ColourEnum": ["r", "g"]},
+            "POSTPROCESSING_HOOKS": [self.ENUM_HOOK, self.HOOK],
+        }
+        with override_settings(SPECTACULAR_SETTINGS=real):
+            _unpoison_spectacular_settings()
+            schema = self._schema()
+
+        schemas = schema["components"]["schemas"]
+        assert "ColourEnum" in schemas and "ShadeEnum" not in schemas
+        assert schema["info"]["x-host-hook"] is True
+        assert schema["info"]["title"] == "Host"
+
+    def test_hooks_merge_host_first_then_core_without_duplicates(self, live_singleton):
+        real = {
+            "POSTPROCESSING_HOOKS": [self.HOOK, self.ENUM_HOOK, self.TAGS_HOOK],
+        }
+        with override_settings(SPECTACULAR_SETTINGS=real):
+            patches = _unpoison_spectacular_settings()
+            names = [h.__module__ + "." + h.__name__ for h in live_singleton.POSTPROCESSING_HOOKS]
+            second = _unpoison_spectacular_settings()
+
+        assert [h.rsplit(".", 1)[-1] for h in patches["POSTPROCESSING_HOOKS"]] == [
+            "host_postprocessing_hook",
+            "postprocess_schema_enums",
+            "postprocess_schema_tags",
+            "postprocess_fix_polymorphic_discriminators",
+            "stapel_postprocessing_hook",
+        ]
+        assert len(names) == len(set(names)) == 5
+        assert names[-1].endswith("stapel_postprocessing_hook")
+        assert second == {}
