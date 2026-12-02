@@ -381,6 +381,11 @@ The token seam's non-pk collisions are covered in the section above.
   on a service with `STAPEL_DELEGATION["ACCEPT"] = True`, for GET/HEAD on a
   path matching a scope rule (`re.fullmatch` on `request.path_info`). Out of
   scope: 403 `error.403.delegation_scope` (remediation `bug`, ru/es shipped).
+  The code is always in the error catalogue; a contract-profile-2 schema
+  attaches it (a 403 on every JWT-authenticated operation, writes included,
+  since the method rule raises the same code) only when generated under
+  `ACCEPT = True`, so a service that does not accept delegation publishes
+  no delegation 403.
   Not opted in, cookie-borne, beside a first-party cookie, privileged
   principal, missing claims or over-long lifetime: 401. `request.auth` carries
   a `Delegation`; readers `request_delegation(request)`, `is_read_only(request)`

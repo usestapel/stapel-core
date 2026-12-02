@@ -632,6 +632,22 @@ def _serializer_classes(serializer: Any) -> list[type]:
     return [type(serializer)]
 
 
+def _drop_unreachable_delegation_code(codes: set[str]) -> None:
+    """``error.403.delegation_scope`` reaches a client only on a service that
+    accepts delegated tokens (``STAPEL_DELEGATION["ACCEPT"]``); elsewhere a
+    delegated token is a 401. The authenticator walk always sees the raise, so
+    the code is dropped here unless the schema is generated under ACCEPT. When
+    it is kept it applies to every method: a write is refused by the same
+    ``DelegationScopeDenied`` (method rule), so it is the same 403 code. A
+    handler or permission that raises it itself, or an ``@raises`` declaration,
+    adds it back in the walks that follow."""
+    from stapel_core.django.api.errors import ERR_403_DELEGATION_SCOPE
+    from stapel_core.django.jwt.delegation import delegation_accepted
+
+    if not delegation_accepted():
+        codes.discard(ERR_403_DELEGATION_SCOPE)
+
+
 def collect_error_codes(
     view: Any,
     method: str,
@@ -663,6 +679,7 @@ def collect_error_codes(
         authenticators = []
     for authenticator in authenticators:
         walker.walk(getattr(type(authenticator), "authenticate", None), type(authenticator))
+    _drop_unreachable_delegation_code(walker.codes)
     try:
         gates = list(view.get_permissions())
     except Exception:
