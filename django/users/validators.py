@@ -8,11 +8,16 @@ exact stock alphabet (letters, digits, ``@ . + - _``), optionally split by a
 single slash. Bare usernames validate exactly as before; a leading, trailing
 or doubled slash is rejected (both sides of the separator must themselves be
 valid usernames). ``shadow_`` followed by 32 hex digits is reserved for
-mirrored rows and refused.
+mirrored rows and refused in any letter case, and also when only the NFKC
+form a user row stores has that shape (fullwidth or mathematical letters).
 """
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from django.core import validators
+from django.core.exceptions import ValidationError
 from django.utils.deconstruct import deconstructible
 from django.utils.translation import gettext_lazy as _
 
@@ -34,6 +39,15 @@ class StapelUsernameValidator(validators.RegexValidator):
         "organization separator."
     )
     flags = 0
+
+    _reserved = re.compile(r"shadow_[0-9a-f]{32}", re.IGNORECASE)
+
+    def __call__(self, value):
+        super().__call__(value)
+        # The user model stores the NFKC form (AbstractBaseUser.normalize_username),
+        # so the reserved shape is checked on what will be stored.
+        if self._reserved.fullmatch(unicodedata.normalize("NFKC", str(value))):
+            raise ValidationError(self.message, code=self.code, params={"value": value})
 
 
 __all__ = ["StapelUsernameValidator"]

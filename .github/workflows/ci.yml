@@ -114,4 +114,4 @@ jobs:
         # test that skips is an error (tests/conftest.py), and
         # tests/test_postgres_job_selection.py fails when a file with such
         # tests is missing from this list.
-        run: pytest tests/test_first_contact_insert_race.py tests/test_jwt_shadow_rekey.py tests/test_ensure_shadow_user.py tests/test_shadow_create_only.py tests/test_shadow_identity_conflict.py tests/test_shadow_conflict_hardening.py tests/test_shadow_rekey_command.py tests/test_shadow_rekey_safety.py tests/test_shadow_reserved_and_memory.py tests/test_shadow_sync_update_fields.py tests/test_shadow_rekey_hardening.py tests/test_postgres_job_selection.py -q -v
+        run: pytest tests/test_first_contact_insert_race.py tests/test_jwt_shadow_rekey.py tests/test_ensure_shadow_user.py tests/test_shadow_create_only.py tests/test_shadow_identity_conflict.py tests/test_shadow_conflict_hardening.py tests/test_shadow_rekey_command.py tests/test_shadow_rekey_safety.py tests/test_shadow_reserved_and_memory.py tests/test_shadow_sync_update_fields.py tests/test_shadow_rekey_hardening.py tests/test_shadow_sync_hardening.py tests/test_postgres_job_selection.py -q -v

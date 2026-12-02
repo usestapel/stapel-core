@@ -114,6 +114,20 @@ class AbstractStapelUser(AbstractUser):
     class Meta(AbstractUser.Meta):
         abstract = True
 
+    @staticmethod
+    def normalize_phone(value):
+        """The stored form of *value*: E.164 (``+79991234567``) when it parses
+        as a valid number, else *value* unchanged."""
+        try:
+            import phonenumbers
+
+            parsed = phonenumbers.parse(value, None)
+            if phonenumbers.is_valid_number(parsed):
+                return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        except Exception:  # noqa: BLE001 — kept as-is when it does not parse
+            pass
+        return value
+
     def save(self, *args, **kwargs):
         # Normalize empty strings to NULL for unique constraints
         # PostgreSQL allows multiple NULLs but not multiple empty strings
@@ -122,14 +136,7 @@ class AbstractStapelUser(AbstractUser):
         if self.phone == '':
             self.phone = None
         elif self.phone:
-            # Normalize phone to E.164 format (+79991234567)
-            try:
-                import phonenumbers
-                parsed = phonenumbers.parse(self.phone, None)
-                if phonenumbers.is_valid_number(parsed):
-                    self.phone = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
-            except Exception:
-                pass  # Keep as-is if parsing fails
+            self.phone = self.normalize_phone(self.phone)
 
         # NULL and '' both pass has_usable_password() because Django only checks
         # for the '!' prefix. Normalise both to the proper unusable marker.

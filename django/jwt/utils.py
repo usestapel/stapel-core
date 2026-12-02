@@ -8,7 +8,7 @@ import logging
 from contextlib import contextmanager
 from typing import Any, Dict, Optional
 
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 
 logger = logging.getLogger(__name__)
 
@@ -633,11 +633,18 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
             user.auth_type = user_data["auth_type"]
             changed.append("auth_type")
     jwt_phone = user_data.get("phone") or None
-    if jwt_phone and hasattr(user, "phone") and user.phone != jwt_phone:
-        user.phone = jwt_phone
-        changed.append("phone")
+    if jwt_phone and hasattr(user, "phone"):
+        # Compared in the form the model stores, so an unchanged number
+        # sent un-normalised is not rewritten on every request.
+        normalize = getattr(type(user), "normalize_phone", None)
+        if callable(normalize):
+            jwt_phone = normalize(jwt_phone)
+        if user.phone != jwt_phone:
+            user.phone = jwt_phone
+            changed.append("phone")
 
-    if changed:
+    columns = _with_auto_now(user, changed)
+    if columns:
         # Only the columns this sync changed: the instance was read at the
         # start of the request, and a full-row save would write its stale
         # copy of every other column over whatever was written since (a
@@ -646,9 +653,15 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
         # must not poison the caller's transaction.
         try:
             with transaction.atomic():
-                user.save(update_fields=_with_auto_now(user, changed))
+                user.save(update_fields=columns)
         except IntegrityError:
             _sync_keeping_local_identity(user, user_data, changed)
+        except DatabaseError:
+            # A value the column cannot hold (an over-long phone or email):
+            # the privilege claims still land, alone, and the token is
+            # refused as before.
+            _write_privileges_alone(user, changed)
+            raise
         else:
             logger.info(f"Updated user from JWT: {pk}")
 
@@ -663,14 +676,44 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
 _SYNC_IDENTITY_COLUMNS = ("email", "phone")
 
 
+#: Claims a sync writes alone when the identity columns cannot be written.
+_SYNC_PRIVILEGE_COLUMNS = ("is_staff", "is_superuser", "staff_roles")
+
+
+def _concrete_columns(user, names) -> list[str]:
+    """*names* that are concrete columns of the user model: a host model may
+    expose ``staff_roles`` or ``phone`` as a property, which ``update_fields``
+    refuses and a full save never wrote either."""
+    concrete = {f.name for f in user._meta.concrete_fields if not f.primary_key}
+    return [n for n in dict.fromkeys(names) if n in concrete]
+
+
 def _with_auto_now(user, columns) -> list[str]:
-    """*columns* plus the model's ``auto_now`` columns (``updated_at``), which
-    ``update_fields`` would otherwise leave untouched."""
+    """The concrete *columns* plus the model's ``auto_now`` columns
+    (``updated_at``), which ``update_fields`` would otherwise leave
+    untouched; empty when no concrete column changed."""
+    columns = _concrete_columns(user, columns)
+    if not columns:
+        return []
     auto = [
         f.name for f in user._meta.concrete_fields
         if getattr(f, "auto_now", False) and f.name not in columns
     ]
-    return list(dict.fromkeys(columns)) + auto
+    return columns + auto
+
+
+def _write_privileges_alone(user, changed) -> dict:
+    """Write the privilege claims this sync changed, and nothing else: a
+    demotion lands even when the identity columns cannot be written."""
+    privileges = {
+        name: getattr(user, name)
+        for name in _concrete_columns(user, _SYNC_PRIVILEGE_COLUMNS)
+        if name in changed
+    }
+    if privileges:
+        with transaction.atomic():
+            type(user)._base_manager.filter(pk=user.pk).update(**privileges)
+    return privileges
 
 
 def _sync_keeping_local_identity(user, user_data: Dict[str, Any], changed=()) -> None:
@@ -683,7 +726,11 @@ def _sync_keeping_local_identity(user, user_data: Dict[str, Any], changed=()) ->
     """
     from django.core.cache import cache
 
-    from stapel_core.django.users.shadow import _holders, shadow_refusal_ttl
+    from stapel_core.django.users.shadow import (
+        _holders,
+        service_discriminator,
+        shadow_refusal_ttl,
+    )
 
     User = type(user)
     columns = [c for c in _SYNC_IDENTITY_COLUMNS if hasattr(user, c)]
@@ -694,30 +741,28 @@ def _sync_keeping_local_identity(user, user_data: Dict[str, Any], changed=()) ->
     for column in kept:
         setattr(user, column, stored.get(column))
     remaining = [c for c in changed if c not in kept]
+    columns = _with_auto_now(user, remaining)
     try:
-        if remaining:
+        if columns:
             with transaction.atomic():
-                user.save(update_fields=_with_auto_now(user, remaining))
+                user.save(update_fields=columns)
     except IntegrityError:
         # Still colliding on something unattributed: write the privilege
         # claims this sync changed, alone (a demotion must land), and keep
         # every stored value.
-        privileges = {
-            name: getattr(user, name)
-            for name in ("is_staff", "is_superuser", "staff_roles")
-            if name in changed
-        }
+        privileges = _write_privileges_alone(user, changed)
         user.refresh_from_db()
-        if privileges:
-            with transaction.atomic():
-                User._base_manager.filter(pk=user.pk).update(**privileges)
         for name, value in privileges.items():
             setattr(user, name, value)
+    except DatabaseError:
+        _write_privileges_alone(user, changed)
+        raise
     mode = shadow_identity_conflict_mode()
     _count_identity_conflict(mode, "kept_local_value")
     try:
         first = cache.add(
-            f"stapel:shadow_sync_conflict:{user.pk}", 1, shadow_refusal_ttl()
+            f"stapel:shadow_sync_conflict:{service_discriminator()}:{user.pk}", 1,
+            shadow_refusal_ttl(),
         )
     except Exception:  # noqa: BLE001 — logging is the fallback
         first = True

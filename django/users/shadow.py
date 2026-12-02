@@ -54,7 +54,9 @@ caller's own reserved name: no id can hold another id's reserved name here.
 
 A refused id is remembered for :func:`shadow_refusal_ttl` seconds (setting
 ``STAPEL_JWT_SHADOW_REFUSAL_TTL``, default :data:`SHADOW_REFUSAL_TTL`) in the
-default cache, per path (``token`` / ``event``). The entry records which
+default cache, per service and path (``token`` / ``event``): the key carries
+:func:`service_discriminator`, so two services sharing one cache without
+``KEY_PREFIX`` do not read each other's refusals. The entry records which
 fields were held and by which id. A retry inside the window re-checks that
 with one primary-key query: while the holder still holds the value it is
 refused without an INSERT and without an ERROR line; once it does not, the
@@ -65,7 +67,9 @@ there is no row, so a row that appears is returned at once;
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 import re
 import uuid
 from typing import Any, Mapping, Optional
@@ -153,18 +157,50 @@ def _is_uuid(value: Any) -> bool:
     return True
 
 
+#: The longest refusal window accepted; a larger value is invalid.
+_MAX_REFUSAL_TTL = 7 * 24 * 3600
+
+
+def service_discriminator() -> str:
+    """This service's part of a shadow-memory cache key.
+
+    ``STAPEL_SERVICE_NAME``, else ``SERVICE_NAME`` (the names the identity
+    mirror registers under), else a hash of the default database (vendor,
+    host, port, name) and the user table: whatever the host's cache
+    ``KEY_PREFIX`` is, two services do not share an entry.
+    """
+    from django.conf import settings
+
+    name = getattr(settings, "STAPEL_SERVICE_NAME", "") or getattr(settings, "SERVICE_NAME", "")
+    if name:
+        return str(name).strip().lower().replace(" ", "-")
+    from django.contrib.auth import get_user_model
+    from django.db import connections
+
+    db = connections["default"].settings_dict
+    seed = "|".join(str(db.get(k) or "") for k in ("ENGINE", "HOST", "PORT", "NAME"))
+    seed += "|" + get_user_model()._meta.db_table
+    return "db-" + hashlib.sha256(seed.encode()).hexdigest()[:16]
+
+
 def _refusal_key(path: str, uid) -> str:
-    return f"stapel:shadow_refused:{path}:{uid}"
+    return f"stapel:shadow_refused:{service_discriminator()}:{path}:{uid}"
 
 
 def shadow_refusal_ttl() -> int:
     """Seconds a refusal is remembered: ``STAPEL_JWT_SHADOW_REFUSAL_TTL``, or
-    :data:`SHADOW_REFUSAL_TTL`. A value of 0 or less turns the memory off."""
+    :data:`SHADOW_REFUSAL_TTL`. A value of 0 or less turns the memory off. A
+    value that is not a finite number of seconds up to a week (text, NaN,
+    infinity, an overflow) is invalid and gives the default."""
     from django.conf import settings
 
+    raw = getattr(settings, "STAPEL_JWT_SHADOW_REFUSAL_TTL", SHADOW_REFUSAL_TTL)
     try:
-        return int(getattr(settings, "STAPEL_JWT_SHADOW_REFUSAL_TTL", SHADOW_REFUSAL_TTL))
-    except (TypeError, ValueError):
+        number = float(raw)
+        if not math.isfinite(number) or number > _MAX_REFUSAL_TTL:
+            return SHADOW_REFUSAL_TTL
+        return int(number)
+    except (TypeError, ValueError, OverflowError):
         return SHADOW_REFUSAL_TTL
 
 
@@ -184,9 +220,10 @@ def shadow_refusal_cached(path: str, uid, fields: Optional[Mapping[str, Any]] = 
         entry = cache.get(key)
     except Exception:  # noqa: BLE001 — memory is an optimisation
         return False
-    if not entry:
+    if not isinstance(entry, dict):
+        # Not an entry this module wrote: a miss, never a blind refusal.
         return False
-    holders = entry.get("holders") if isinstance(entry, dict) else None
+    holders = entry.get("holders")
     if not holders or fields is None:
         return True
     try:
@@ -622,6 +659,7 @@ __all__ = [
     "foreign_reserved_name",
     "forget_shadow_refusals",
     "reserved_name_owner",
+    "service_discriminator",
     "shadow_refusal_ttl",
     "shadow_reserved_username",
 ]
