@@ -375,7 +375,10 @@ class _CodeWalker:
             if isinstance(obj, type):
                 self.walk_class(obj)
             return
-        key = (func.__code__, owner)
+        # By the function object, not its code: every wrapper a
+        # ``functools.wraps`` decorator makes shares one code object and
+        # closes over a different function.
+        key = (func, owner)
         if key in self._seen:
             return
         self._seen.add(key)
