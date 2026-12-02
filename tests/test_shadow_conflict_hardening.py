@@ -556,3 +556,43 @@ class TestAUsernameEqualAfterNormalisation:
         uid = str(uuid.uuid4())
         user = ensure_shadow_user(uid, {"username": self.FULLWIDTH})
         assert user.username == _reserved(uid)
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("consumer")
+class TestTheConflictLineNamesTheHolderAndTheRepair:
+    """F1(d): ``other_id=<holder pk>`` and the command, on both paths."""
+
+    def _line(self, caplog, outcome):
+        lines = [r.getMessage() for r in caplog.records
+                 if "shadow_identity_conflict" in r.getMessage()
+                 and f"outcome={outcome}" in r.getMessage()]
+        assert len(lines) == 1, lines
+        return lines[0]
+
+    @pytest.mark.parametrize("path", ["token", "event"])
+    def test_the_fallback_line(self, caplog, path):
+        holder = _holder()
+        uid = str(uuid.uuid4())
+        with caplog.at_level(logging.WARNING):
+            if path == "token":
+                get_or_create_user_from_jwt(_claims(uid, "taken", email="x@example.com"))
+            else:
+                ensure_shadow_user(uid, {"username": "taken"})
+        line = self._line(caplog, "fallback_username")
+        assert f"other_id={holder}" in line
+        assert f"rekey_shadow_user {holder} {uid} --merge-into-existing" in line
+
+    @pytest.mark.parametrize("path", ["token", "event"])
+    def test_the_refusal_line(self, caplog, path):
+        _unique_index("email")
+        holder = _holder(username="someone", email="shared@example.com")
+        uid = str(uuid.uuid4())
+        with caplog.at_level(logging.WARNING):
+            if path == "token":
+                resolve_jwt_user(_claims(uid, "fresh", email="shared@example.com"))
+            else:
+                ensure_shadow_user(uid, {"username": "fresh", "email": "shared@example.com"})
+        line = self._line(caplog, "refused")
+        assert f"other_id={holder}" in line
+        assert "manage.py rekey_shadow_user" in line

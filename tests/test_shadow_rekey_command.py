@@ -308,6 +308,21 @@ class TestMovingOntoAFreshId:
         assert is_user_tombstoned(str(old.pk)) is False
         assert is_user_tombstoned(new) is False
 
+    def test_the_refusal_memory_is_cleared_for_both_ids(self, rel):
+        from stapel_core.django.users import shadow
+
+        old = _old_person(rel)
+        new = str(uuid.uuid4())
+        for uid in (str(old.pk), new):
+            shadow.remember_shadow_refusal("token", uid)
+            shadow.remember_shadow_refusal("event", uid)
+
+        _run(str(old.pk), new, "--apply")
+
+        for uid in (str(old.pk), new):
+            assert not shadow.shadow_refusal_cached("token", uid)
+            assert not shadow.shadow_refusal_cached("event", uid)
+
     def test_a_failure_midway_changes_nothing(self, rel):
         old = _old_person(rel)
         new = str(uuid.uuid4())
