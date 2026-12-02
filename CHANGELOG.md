@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.100.0] — 2026-12-02
 
 Pre-1.0 minor: read this. Deployments in consumer mode change behaviour by
 default (see the sections below). No migration.
