@@ -99,9 +99,15 @@ class RevisionMixin(models.Model):
         (a sync client that saw revision N can never later miss N-1).
         Key collisions between tables only over-serialize, never corrupt.
         """
+        type(self)._lock_revision_table(using)
+
+    @classmethod
+    def _lock_revision_table(cls, using: str) -> None:
+        """:meth:`_lock_revision_scope` for a writer without an instance
+        (a bulk move, ``stapel_core.django.users.rekey.move_rows``)."""
         connection = transaction.get_connection(using)
         if connection.vendor == 'postgresql':
-            key = zlib.crc32(self._meta.db_table.encode())
+            key = zlib.crc32(cls._meta.db_table.encode())
             with connection.cursor() as cursor:
                 cursor.execute('SELECT pg_advisory_xact_lock(%s)', [key])
 

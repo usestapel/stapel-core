@@ -22,7 +22,11 @@ It moves DATA. In one transaction:
    user's primary key; one that does not (``to_field=...``, a related model
    whose primary key IS the user link, an unmanaged model, a model routed to
    another database, a unique constraint built from expressions) aborts the
-   move.
+   move. One UPDATE per relation: ``save()`` is not called and
+   ``pre_save``/``post_save`` are not sent. Rows of a ``RevisionMixin`` model
+   get new revisions, so a client syncing by revision receives them, and
+   :data:`stapel_core.signals.post_repoint` is sent per relation after the
+   transaction commits.
 4. Registered re-pointers (:mod:`stapel_core.django.users.rekey`) move the
    user ids that are not foreign keys.
 5. The deletion collector is asked what deleting OLD would touch. Anything
@@ -36,7 +40,8 @@ Column rules, MERGE (NEW keeps its account; OLD gives it its data and name):
 * NEW keeps its own ``is_staff``, ``is_superuser``, staff roles,
   ``is_active``, password, email, phone, groups, permissions and every other
   column.
-* ``username``: OLD's (the name the conflict was about).
+* ``username``: OLD's (the name the conflict was about), unless OLD's has
+  the reserved shape ``shadow_<32 hex>`` (anyone's): then NEW keeps its own.
 * :data:`DISPLAY_FIELDS` (first/last name, avatar, bio): OLD's where NEW's is
   empty.
 * ``date_joined``: the earlier. ``last_login``: the later.
@@ -46,16 +51,22 @@ Column rules, MERGE (NEW keeps its account; OLD gives it its data and name):
 
 Column rules, FRESH (NEW is created from OLD):
 
-* every column is OLD's, except: ``is_staff``/``is_superuser`` false, no
+* every column is OLD's, except: a reserved-shaped username becomes NEW's
+  own reserved name; ``is_staff``/``is_superuser`` false, no
   staff roles, groups or permissions (``--carry-privileges`` keeps OLD's),
   and an unusable password (``--carry-password`` keeps OLD's hash).
 * ``is_active``: true. If OLD is inactive the move refuses until the
   operator chooses ``--keep-inactive`` or ``--activate``.
 
+Locks: on PostgreSQL the transaction waits at most ``--lock-timeout`` seconds
+(default 10) for a row lock. A lock timeout, a deadlock or a serialization
+failure rolls everything back and says a re-run is safe.
+
 The default is a dry run. It writes nothing and prints both rows side by side
 with the outcome per column, the rows each relation re-points, the registered
 re-pointers, collisions, unsupported relations, and what the command cannot
-see ("not moved — check by hand"). ``--apply`` executes.
+see ("not moved — check by hand"), and every reason ``--apply`` would
+refuse (``--apply refuses: ...``). ``--apply`` executes.
 
 Lifecycle: if NEW is tombstoned, deactivated at the issuer, or an existing
 NEW row is inactive here, ``--apply`` refuses unless ``--force-lifecycle``.
@@ -73,8 +84,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import partial
+from uuid import uuid4
 
 from django.core.management.base import BaseCommand, CommandError
+
+from stapel_core.django.users.rekey import move_rows
+from stapel_core.signals import post_repoint
 
 #: Columns a MERGE takes from OLD where NEW's value is empty: display
 #: identity only, never a privilege, a credential or a unique column.
@@ -97,8 +113,22 @@ LIMITS = (
     "another service) keeps OLD's id. The list under 'not moved' is a "
     "heuristic: it names generic relations and columns whose name suggests "
     "a user id. Register a re-pointer for those that matter "
-    "(stapel_core.django.users.rekey)."
+    "(stapel_core.django.users.rekey). Moved rows are changed with one "
+    "UPDATE per relation: save() is not called and pre_save/post_save are "
+    "not sent; a RevisionMixin model gets new revisions, and "
+    "stapel_core.signals.post_repoint is sent per relation after commit."
 )
+
+#: Default seconds the move waits for a row lock before it gives up
+#: (PostgreSQL ``lock_timeout``, ``--lock-timeout``).
+LOCK_TIMEOUT = 10.0
+
+#: SQLSTATEs after which nothing was changed and a re-run may succeed:
+#: deadlock, serialization failure, lock timeout.
+_RETRYABLE = {"40P01": "deadlock", "40001": "serialization failure",
+              "55P03": "lock timeout"}
+
+RERUN_HINT = "nothing was changed; it is safe to re-run the command"
 
 
 @dataclass
@@ -264,7 +294,14 @@ def _plan_repointers(plan, old_pk, using):
 
     covered = set()
     for entry in user_repointers():
-        plan.repointers.append((entry, entry.count(old_pk, using)))
+        try:
+            count = entry.count(old_pk, using)
+        except Exception as exc:  # noqa: BLE001 — one clean refusal
+            raise CommandError(
+                f"registered re-pointer {entry.name!r} failed to count rows "
+                f"({_database_error_text(exc)}); nothing was changed"
+            ) from None
+        plan.repointers.append((entry, count))
         covered.update(entry.covers)
     return covered
 
@@ -359,16 +396,35 @@ def _unique_column_sets(User, using):
     connection = connections[using]
     with connection.cursor() as cursor:
         found = connection.introspection.get_constraints(cursor, meta.db_table)
+        key_counts = _key_column_counts(connection, cursor, meta.db_table)
     for name, info in found.items():
         if not info.get("unique") or info.get("primary_key"):
             continue
         columns = info.get("columns") or []
+        if name in key_counts:
+            # INCLUDE columns are carried, not compared: uniqueness is
+            # decided by the key columns alone.
+            columns = columns[:key_counts[name]]
         if not columns or any(c is None or c not in by_column for c in columns):
             sets.append((name, None))
         else:
             sets.append((name, [by_column[c] for c in columns]))
     return [(n, fs) for n, fs in sets
             if fs is None or not any(f.primary_key for f in fs)]
+
+
+def _key_column_counts(connection, cursor, table):
+    """``{index name: number of key columns}`` on PostgreSQL (an index's
+    INCLUDE columns follow its key columns); ``{}`` elsewhere."""
+    if connection.vendor != "postgresql":
+        return {}
+    cursor.execute(
+        "SELECT c.relname, i.indnkeyatts FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid "
+        "WHERE i.indrelid = %s::regclass",
+        [connection.ops.quote_name(table)],
+    )
+    return dict(cursor.fetchall())
 
 
 def _parking(User, new_pk, using):
@@ -379,7 +435,8 @@ def _parking(User, new_pk, using):
     Every nullable column is parked as NULL (the copy gets OLD's values in
     the final update anyway), which also covers expression indexes over
     nullable columns such as ``lower(email)``. A unique set with no nullable
-    column parks its first text column as ``rekey_<new hex>``. A set with
+    column parks its first text column as ``rekey_<random hex>`` (random, so
+    no existing row can hold it in advance). A set with
     neither is *unparkable* (the move refuses); an expression index is
     listed in *expressions* (warned about, not refused)."""
     from django.db import models
@@ -387,7 +444,7 @@ def _parking(User, new_pk, using):
     parked = {f.attname: None for f in User._meta.concrete_fields
               if f.null and not f.primary_key}
     unparkable, expressions = [], []
-    tag = f"rekey_{str(new_pk).replace('-', '')}"
+    tag = f"rekey_{uuid4().hex}"
     for name, fields in _unique_column_sets(User, using):
         if fields is None:
             expressions.append(name)
@@ -424,6 +481,22 @@ def _carry_roles(old_roles, new_roles):
     return list(dict.fromkeys([*(new_roles or []), *(old_roles or [])]))
 
 
+def _reserved_shaped(username):
+    from stapel_core.django.users.shadow import reserved_name_owner
+
+    return reserved_name_owner(username) is not None
+
+
+def _username_after(old_username, new_pk, *, fresh, new_username=None):
+    """OLD's username, unless it has the reserved shape (anyone's): then a
+    MERGE keeps NEW's own and a FRESH copy gets NEW's own reserved name."""
+    from stapel_core.django.users.shadow import shadow_reserved_username
+
+    if not _reserved_shaped(old_username):
+        return old_username
+    return shadow_reserved_username(new_pk) if fresh else new_username
+
+
 def _final_columns(User, old, new, *, fresh, options):
     """``{attname: value}`` NEW gets once OLD is gone."""
     names = _column_names(User)
@@ -433,6 +506,7 @@ def _final_columns(User, old, new, *, fresh, options):
             f.attname: getattr(old, f.attname)
             for f in User._meta.concrete_fields if not f.primary_key
         }
+        values["username"] = _username_after(old.username, new.pk, fresh=True)
         for flag in _FLAG_FIELDS:
             if flag in names and not carry:
                 values[flag] = False
@@ -445,7 +519,8 @@ def _final_columns(User, old, new, *, fresh, options):
         if "is_active" in names:
             values["is_active"] = bool(old.is_active) or bool(options["activate"])
         return values
-    values = {"username": old.username}
+    values = {"username": _username_after(old.username, new.pk, fresh=False,
+                                          new_username=new.username)}
     for name in DISPLAY_FIELDS:
         if name in names and not User._meta.get_field(name).unique:
             if not getattr(new, name) and getattr(old, name):
@@ -496,13 +571,15 @@ def _snapshot(user):
         "usable_password": "yes" if user.has_usable_password() else "no",
         "groups": sorted(user.groups.values_list("name", flat=True)),
         "permissions": str(user.user_permissions.count()),
+        "permission_ids": set(user.user_permissions.values_list("pk", flat=True)),
     }
 
 
-def _outcomes(old_s, new_s, *, fresh, options):
+def _outcomes(old_s, new_s, *, fresh, options, new_pk=None):
     """``[(column, OLD, NEW, after, outcome)]`` for the dry-run table."""
     carry = options["carry_privileges"]
     rows = []
+    reserved_old = _reserved_shaped(old_s["username"])
 
     def add(column, after, outcome):
         rows.append((column, _shown(column, old_s[column]),
@@ -510,7 +587,11 @@ def _outcomes(old_s, new_s, *, fresh, options):
                      _shown(column, after), outcome))
 
     if fresh:
-        add("username", old_s["username"], "taken from OLD")
+        if reserved_old:
+            add("username", _username_after(old_s["username"], new_pk, fresh=True),
+                "NEW's own reserved name (OLD's has the reserved shape)")
+        else:
+            add("username", old_s["username"], "taken from OLD")
         add("email", old_s["email"], "taken from OLD")
         if old_s["is_active"]:
             add("is_active", True, "taken from OLD")
@@ -537,7 +618,10 @@ def _outcomes(old_s, new_s, *, fresh, options):
                 else "dropped")
         return rows
 
-    add("username", old_s["username"], "taken from OLD")
+    if reserved_old:
+        add("username", new_s["username"], "kept from NEW (OLD's has the reserved shape)")
+    else:
+        add("username", old_s["username"], "taken from OLD")
     add("email", new_s["email"], "kept from NEW")
     add("is_active", new_s["is_active"], "kept from NEW")
     for column in ("is_staff", "is_superuser"):
@@ -550,7 +634,7 @@ def _outcomes(old_s, new_s, *, fresh, options):
             "union (--carry-privileges)")
         add("groups", sorted(set(old_s["groups"]) | set(new_s["groups"])),
             "union (--carry-privileges)")
-        add("permissions", f"{new_s['permissions']}+{old_s['permissions']}",
+        add("permissions", str(len(old_s["permission_ids"] | new_s["permission_ids"])),
             "union (--carry-privileges)")
     else:
         add("staff_roles", new_s["staff_roles"], "kept from NEW")
@@ -575,6 +659,26 @@ def _insert_copy(User, old, new_pk, using, parked):
     # profile, a welcome mail) must not run for a row that is being moved.
     User._base_manager.db_manager(using).bulk_create([copy])
     return User._base_manager.using(using).get(pk=new_pk)
+
+
+def _insert_parked_copy(User, old, new_pk, using):
+    """:func:`_insert_copy` in a savepoint, with freshly drawn parking
+    values; one retry with new ones if the INSERT collides."""
+    from django.db import IntegrityError, transaction
+
+    for attempt in (1, 2):
+        parked, unparkable, _ = _parking(User, new_pk, using)
+        if unparkable:
+            raise CommandError(
+                "unique constraint(s) on the user table the copy cannot "
+                f"avoid: {', '.join(unparkable)}; nothing was changed"
+            )
+        try:
+            with transaction.atomic(using=using):
+                return _insert_copy(User, old, new_pk, using, parked)
+        except IntegrityError:
+            if attempt == 2:
+                raise
 
 
 def _assert_old_is_bare(User, old, using, plan):
@@ -666,6 +770,54 @@ def _database_error_text(exc):
     return f"{type(exc).__name__} (database detail withheld)"
 
 
+def _retryable(exc):
+    """The name of a retryable database failure (deadlock, serialization
+    failure, lock timeout), or ``None``."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        code = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        if code in _RETRYABLE:
+            return _RETRYABLE[code]
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def _refusals(User, plan, problems, old, new_pk, using, *, fresh, unparkable,
+              inactive_old, force_lifecycle):
+    """Every reason ``--apply`` refuses that can be known before it starts.
+    The dry run prints them all; ``--apply`` raises the first."""
+    refusals = []
+    if plan.unsupported:
+        refusals.append("unsupported relation(s), nothing was changed:\n  "
+                        + "\n  ".join(plan.unsupported))
+    if plan.collisions:
+        refusals.append("re-pointing would put two rows into one unique slot; "
+                        "nothing was changed. Resolve these and run again:\n  "
+                        + "\n  ".join(c for _, c in plan.collisions))
+    if problems and not force_lifecycle:
+        refusals.append("the target's lifecycle says this person is gone: "
+                        + "; ".join(problems)
+                        + ". Nothing was changed. Use --force-lifecycle to move anyway.")
+    if unparkable:
+        refusals.append("unique constraint(s) on the user table the copy cannot avoid: "
+                        f"{', '.join(unparkable)}; nothing was changed")
+    if inactive_old:
+        refusals.append(f"OLD {old.pk} is inactive here. Choose --keep-inactive (NEW is "
+                        "created inactive) or --activate (NEW is created active). "
+                        "Nothing was changed.")
+    if fresh and _reserved_shaped(old.username):
+        from stapel_core.django.users.shadow import shadow_reserved_username
+
+        own = shadow_reserved_username(new_pk)
+        holder = (User._base_manager.using(using).filter(username__iexact=own)
+                  .exclude(pk=old.pk).values_list("pk", flat=True).first())
+        if holder is not None:
+            refusals.append(f"OLD's username has the reserved shape, so NEW gets its own "
+                            f"reserved name, which row {holder} holds; nothing was changed")
+    return refusals
+
+
 class Command(BaseCommand):
     help = (
         "Move a mirrored (shadow) user from OLD_ID onto NEW_ID by re-pointing "
@@ -704,10 +856,15 @@ class Command(BaseCommand):
             "--activate", action="store_true",
             help="NEW has no row and OLD is inactive: create NEW active.",
         )
+        parser.add_argument(
+            "--lock-timeout", type=float, default=LOCK_TIMEOUT, metavar="SECONDS",
+            help="PostgreSQL: give up (and change nothing) when a row lock is "
+                 f"not granted within SECONDS (default {LOCK_TIMEOUT:g}).",
+        )
 
     def handle(self, *args, old_id, new_id, apply=False, merge_into_existing=False,
                force_lifecycle=False, carry_privileges=False, carry_password=False,
-               keep_inactive=False, activate=False, **_):
+               keep_inactive=False, activate=False, lock_timeout=LOCK_TIMEOUT, **_):
         from django.contrib.auth import get_user_model
 
         from stapel_core.django.jwt.utils import _create_users_from_token
@@ -720,8 +877,11 @@ class Command(BaseCommand):
             )
         if keep_inactive and activate:
             raise CommandError("--keep-inactive and --activate exclude each other")
+        if lock_timeout is None or not 0 < lock_timeout < 86400:
+            raise CommandError("--lock-timeout must be a number of seconds above 0")
         options = dict(carry_privileges=carry_privileges, carry_password=carry_password,
-                       keep_inactive=keep_inactive, activate=activate)
+                       keep_inactive=keep_inactive, activate=activate,
+                       lock_timeout=lock_timeout)
 
         User = get_user_model()
         manager = User._base_manager
@@ -755,38 +915,15 @@ class Command(BaseCommand):
                 f"a user row with id {new_pk} already exists; re-run with "
                 "--merge-into-existing to merge OLD into it"
             )
-        if plan.unsupported:
+        refusals = _refusals(User, plan, problems, old, new_pk, using, fresh=fresh,
+                             unparkable=unparkable, inactive_old=inactive_old,
+                             force_lifecycle=force_lifecycle)
+        if refusals:
             if apply:
-                raise CommandError(
-                    "unsupported relation(s), nothing was changed:\n  "
-                    + "\n  ".join(plan.unsupported)
-                )
+                raise CommandError(refusals[0])
+            for refusal in refusals:
+                self.stdout.write(f"--apply refuses: {refusal}")
             return
-        if plan.collisions:
-            if apply:
-                raise CommandError(
-                    "re-pointing would put two rows into one unique slot; "
-                    "nothing was changed. Resolve these and run again:\n  "
-                    + "\n  ".join(c for _, c in plan.collisions)
-                )
-            return
-        if problems and apply and not force_lifecycle:
-            raise CommandError(
-                "the target's lifecycle says this person is gone: "
-                + "; ".join(problems)
-                + ". Nothing was changed. Use --force-lifecycle to move anyway."
-            )
-        if unparkable and apply:
-            raise CommandError(
-                "unique constraint(s) on the user table the copy cannot avoid: "
-                f"{', '.join(unparkable)}; nothing was changed"
-            )
-        if inactive_old and apply:
-            raise CommandError(
-                f"OLD {old_pk} is inactive here. Choose --keep-inactive (NEW is "
-                "created inactive) or --activate (NEW is created active). "
-                "Nothing was changed."
-            )
         if not apply:
             self.stdout.write("nothing written; re-run with --apply")
             return
@@ -796,6 +933,12 @@ class Command(BaseCommand):
         except CommandError:
             raise
         except Exception as exc:  # noqa: BLE001 — one clean refusal, rolled back
+            retryable = _retryable(exc)
+            if retryable:
+                raise CommandError(
+                    f"the move gave up on a {retryable} ({_database_error_text(exc)}); "
+                    f"{RERUN_HINT}"
+                ) from None
             raise CommandError(
                 f"the move failed and nothing was changed: {_database_error_text(exc)}"
             ) from None
@@ -804,12 +947,17 @@ class Command(BaseCommand):
         self.stdout.write(f"moved user {old_pk} -> {new_pk}")
 
     def _move(self, User, old_pk, new_pk, using, fresh, options):
-        from django.db import transaction
+        from django.db import connections, transaction
 
         from stapel_core.django.jwt.utils import shadow_rekey
 
         manager = User._base_manager.using(using)
         with transaction.atomic(using=using), shadow_rekey(old_pk):
+            connection = connections[using]
+            if connection.vendor == "postgresql":
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT set_config('lock_timeout', %s, true)",
+                                   [f"{int(options['lock_timeout'] * 1000)}ms"])
             # Lock both rows, in primary-key order, before re-reading anything.
             locked = {str(u.pk): u for u in manager.select_for_update()
                       .filter(pk__in=[old_pk, new_pk]).order_by("pk")}
@@ -830,20 +978,29 @@ class Command(BaseCommand):
                     "changed. Run the dry run again."
                 )
             if fresh:
-                parked, unparkable, _ = _parking(User, new_pk, using)
-                if unparkable:
-                    raise CommandError(
-                        "unique constraint(s) on the user table the copy cannot "
-                        f"avoid: {', '.join(unparkable)}; nothing was changed"
-                    )
-                new = _insert_copy(User, old, new_pk, using, parked)
+                new = _insert_parked_copy(User, old, new_pk, using)
+            moved = []
             for relation in plan.relations:
                 if relation.old_rows:
-                    relation.model._base_manager.using(using).filter(
-                        **{relation.field.attname: old_pk}
-                    ).update(**{relation.field.attname: new_pk})
+                    rows = move_rows(
+                        relation.model._base_manager.using(using).filter(
+                            **{relation.field.attname: old_pk}),
+                        relation.field, new_pk)
+                    moved.append((relation.model, relation.label, relation.field.name, rows))
             for entry, _ in plan.repointers:
-                entry.repoint(old_pk, new_pk, using)
+                try:
+                    rows = entry.repoint(old_pk, new_pk, using)
+                except CommandError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — named, rolled back
+                    if _retryable(exc):
+                        raise
+                    raise CommandError(
+                        f"registered re-pointer {entry.name!r} failed "
+                        f"({_database_error_text(exc)}); nothing was changed"
+                    ) from None
+                field_name = entry.target[-1] if entry.target else None
+                moved.append((entry.model, entry.name, field_name, rows))
             if options["carry_privileges"]:
                 for name, ids in plan.union.items():
                     getattr(new, name).add(*ids)
@@ -853,6 +1010,12 @@ class Command(BaseCommand):
             values = _final_columns(User, old, new, fresh=fresh, options=options)
             _delete_old_row(old, using)
             manager.filter(pk=new_pk).update(**values)
+            for model, label, field_name, rows in moved:
+                transaction.on_commit(
+                    partial(post_repoint.send, sender=model, label=label, field=field_name,
+                            old_id=old_pk, new_id=new_pk, rows=rows, using=using),
+                    using=using,
+                )
 
     def _report(self, plan, problems, old, new, new_pk, apply, options,
                 unparkable, expressions, inactive_old):
@@ -866,7 +1029,7 @@ class Command(BaseCommand):
                 "groups and permissions are given to NEW. Groups and permissions "
                 "persist; check that OLD's privileges belong to this person. !!")
         old_s, new_s = _snapshot(old), _snapshot(new)
-        rows = _outcomes(old_s, new_s, fresh=fresh, options=options)
+        rows = _outcomes(old_s, new_s, fresh=fresh, options=options, new_pk=new_pk)
         out("columns (email masked):")
         widths = [max(len(r[i]) for r in rows + [("column", "OLD", "NEW", "after", "")])
                   for i in range(4)]

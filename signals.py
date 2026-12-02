@@ -49,7 +49,17 @@ workspace_member_changed = django.dispatch.Signal()
 # swallows everything, so an exception here is silently lost, not surfaced.
 bus_event_parked = django.dispatch.Signal()
 
+# stapel_core rekey_shadow_user: rows holding a user id were moved from one
+# id to another, once per relation, after the command's transaction commits
+# (never on a dry run or an aborted move). The rows were changed with bulk
+# UPDATEs: no save(), no pre_save/post_save; a host refreshes its caches and
+# search indexes here. sender: the model, or None for a re-pointer registered
+# with bare callables. kwargs: label ("app_label.Model.field" or the
+# re-pointer's name), field (name or None), old_id, new_id, rows, using.
+post_repoint = django.dispatch.Signal()
+
 __all__ = [
+    "post_repoint",
     "user_registered",
     "user_logged_in",
     "payment_completed",
