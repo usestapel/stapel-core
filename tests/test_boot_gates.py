@@ -185,6 +185,11 @@ def test_cwd_dependent_and_environ_only_tags_are_not_in_the_roster():
     """
     from django.core import checks as django_checks
 
+    # StapelCoreConfig.ready() imports this module in a deployment; the test
+    # settings do not install that app, so import it here rather than rely
+    # on an earlier test having done so.
+    import stapel_core.config.checks  # noqa: F401
+
     assert "stapel_config" not in BOOT_GATE_TAGS
     registered = {
         tag
@@ -213,6 +218,7 @@ def test_db_touching_tags_are_not_in_the_roster():
         assert tag not in BOOT_GATE_TAGS
 
 
+@pytest.mark.django_db  # the model checks read database features, as manage.py check does
 @override_settings(MIDDLEWARE=WITH_GATE, **BROKEN_CORS)
 def test_manage_py_check_still_reports_instead_of_crashing():
     """The rejected ``AppConfig.ready()`` design would break this.
