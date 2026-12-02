@@ -395,6 +395,10 @@ def admit(request, token: str):
     user, reason = _stored_user(user_id)
     if user is None:
         _refuse(reason, http)
+    if str(user.pk) != str(user_id):
+        # The primary key field coerced another spelling of the id (no dashes,
+        # upper case, braces) onto this row; only the canonical form is admitted.
+        _refuse("user_id claim is not the row's canonical id", http)
 
     delegation = Delegation(
         user_id=str(user_id),
