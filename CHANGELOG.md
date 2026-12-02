@@ -3,7 +3,55 @@
 ## [Unreleased]
 
 Pre-1.0 minor: read this. Deployments in consumer mode change behaviour by
-default (see the sections below).
+default (see the sections below). No migration.
+
+### Upgrading to 0.100
+
+1. **Validated access-token claims carry `exp` and `iat`** (integers, as
+   signed) on every path through `jwt_provider.validate_token`, including
+   `scope["stapel_claims"]` on a socket and `request_token_claims()`. Code
+   that copies these claims into a new payload gets the old token's expiry
+   unless it overwrites both (core's minting does).
+2. **The token sync saves only the columns whose claim changed**
+   (`update_fields`, plus `auto_now` columns), and does not save when nothing
+   changed. `post_save` receivers of the user model see those `update_fields`;
+   a receiver that expected a full save on every authenticated request no
+   longer gets one.
+3. **Shadow-row conflicts default to `keep_both`** (consumer mode). A token
+   whose username another local row holds gets a second row named
+   `shadow_<32 hex of its id>` instead of deleting that row; an email or phone
+   held under a unique index is refused (401, nothing deleted). Operators see
+   one `shadow_identity_conflict` log line per conflict (`other_id=` and the
+   `manage.py rekey_shadow_user` hint) and
+   `jwt_shadow_identity_conflict_total{mode,outcome}`. `"rekey"` restores the
+   old delete-and-recreate. Before upgrading, look for rows already holding a
+   reserved-shaped name that is not their own (PostgreSQL, core's `users`
+   table) and rename them:
+   `SELECT id, username FROM users WHERE username ~* '^shadow_[0-9a-f]{32}$'
+   AND lower(substr(username, 8)) <> replace(id::text, '-', '');`
+4. **Delegated tokens are off** unless a service sets
+   `STAPEL_DELEGATION = {"ACCEPT": True, "SCOPES": {...}}`. Until then a
+   delegated token is 401 everywhere; nothing changes for access/refresh
+   tokens.
+5. **New checks that can refuse a gunicorn/uvicorn worker** (under
+   `STAPEL_BOOT_GATES="enforce"`, the default; `manage.py check` and
+   `stapel_preflight` report the same):
+   - `stapel_core.jwt.E003` — `STAPEL_JWT_SHADOW_IDENTITY_CONFLICT` is set to
+     anything but `"keep_both"` or `"rekey"` (an empty string included). Unset
+     refuses nothing.
+   - `stapel_core.delegation.E001` — `ACCEPT` is `True` and no scope has a
+     usable path rule.
+   - `stapel_core.delegation.E002` / `E003` — `STAPEL_DELEGATION` is set and a
+     path rule is not a string or does not compile (E002), or `SCOPES` or
+     `MAX_LIFETIME_SECONDS` has the wrong shape (E003); these fire whether or
+     not `ACCEPT` is on. Unset refuses nothing.
+   - `stapel_core.boot.E001` — only when an installed library contributed a
+     boot-gate tag (`register_boot_gate_tag`) and one of its checks queried
+     the database.
+   The delegation and `jwt.E003` checks are security-critical: a
+   `SILENCED_SYSTEM_CHECKS` entry does not mute them. Logged once per worker,
+   never refusing: `stapel_core.jwt.W003` (`"rekey"` active, ERROR) and
+   `stapel_core.jwt.W004` (consumer mode on a `DummyCache` default, WARNING).
 
 ### Operator notes (consumer mode)
 
@@ -356,6 +404,35 @@ The token seam's non-pk collisions are covered in the section above.
 - `JWTStatusView` reported any validly signed token as a valid access token.
   Each slot now requires its own `token_type` (`access`, `refresh`); the
   response shape is unchanged.
+
+### Changed — a delegated token is admitted only for its row's canonical id
+
+- `delegation.admit()` refuses (401) when `str(user.pk)` of the row it found
+  differs from the token's `user_id` claim, so a spelling the primary key
+  field coerces (no dashes, upper case, braces, `urn:uuid:`) does not resolve
+  to the row. A row stored under its own reserved `shadow_<hex>` name is
+  admitted like any other; a delegated request never creates, syncs or
+  re-keys a row and never touches the shadow-row refusal memory, in
+  `keep_both` and `rekey` alike.
+
+### Added — public page state on the anchor paginator
+
+- `AnchorPagination.has_next`/`has_prev` (properties), `next_anchor()`,
+  `prev_anchor()` and `page_state()` (an `AnchorPageState`) give a view that
+  answers in its own envelope what `paginate_queryset` decided, exactly as
+  `get_paginated_response` sends it. Hosts stop reading `_has_next` and
+  calling `_anchor_of`; both keep working.
+
+### Added — libraries contribute check tags to the worker boot roster
+
+- `stapel_core.django.boot.register_boot_gate_tag(tag, owner=...)`, called
+  from an app's `AppConfig.ready()`, runs that tag's checks in
+  `BootGateMiddleware` after core's roster. Contributions only add; tags core
+  keeps off on purpose (`CORE_EXCLUDED_TAGS`) and Django's own tags raise
+  `ValueError`. Contributed checks must be settings-only and DB-free: each runs
+  with every connection refusing queries, and one that queries is
+  `stapel_core.boot.E001`. Readers `boot_gate_tags()`,
+  `contributed_boot_gate_tags()`.
 
 ## [0.99.8] — 2026-12-02
 
