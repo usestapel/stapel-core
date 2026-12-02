@@ -55,9 +55,12 @@ logger = logging.getLogger(__name__)
 #: URLconfs and read the admin registry — loading the URLconf from inside
 #: ``load_middleware()`` is a re-entrancy trap; ``stapel_access``,
 #: ``stapel_adoption`` and ``stapel_cdn`` inspect models and views;
-#: ``stapel_netintel``, ``stapel_secrets``, ``stapel_templates`` and
-#: ``stapel_blacklist`` are W-only, so they would never refuse a boot anyway
-#: and are better read from ``manage.py check``.
+#: ``stapel_netintel``, ``stapel_secrets`` and ``stapel_templates`` are
+#: W-only, so they would never refuse a boot anyway and are better read from
+#: ``manage.py check``. ``stapel_blacklist`` is settings-only too, but its
+#: E001/E002 (revocation cache alias, tombstone TTL) have never refused a
+#: worker; adding the tag would start refusing deployments that boot today,
+#: which is a decision of its own and not taken here.
 #:
 #: ``stapel_config`` was on this roster and came off it: it resolves manifest
 #: keys out of ``os.environ`` alone, so a deployment that supplies its secret
@@ -104,7 +107,22 @@ BOOT_GATE_TAGS: tuple[str, ...] = (
     # writing is the gunicorn worker, not the management command that
     # happened to run at deploy time.
     "stapel_storage",
+    # E: STAPEL_JWT_SHADOW_IDENTITY_CONFLICT is not a known mode (E003, a
+    # typo that looks like a decision). Settings-only. Its W003 ("rekey", the
+    # destructive mode, is active) never refuses; the middleware logs it once
+    # per worker at ERROR (BOOT_ANNOUNCEMENTS).
+    "stapel_shadow_identity",
 )
+
+#: Warnings on the roster that are logged at ERROR, once per worker process,
+#: with a stable key, because nothing else reads warnings under gunicorn.
+#: ``{check id: log key}``.
+BOOT_ANNOUNCEMENTS: dict[str, str] = {
+    "stapel_core.jwt.W003": "shadow_identity_rekey_active",
+}
+
+#: Check ids already announced by this process.
+_announced: set[str] = set()
 
 # Deliberately NOT on the roster, with the reason: `stapel_mandate` resolves
 # the URLconf to find the views that gate on a mandate, and loading the URLconf
@@ -143,8 +161,27 @@ def run_boot_gates() -> list:
     WSGI handler, and so a caller (preflight, a test) can ask "what would the
     boot gate say?" without the boot gate's consequences.
     """
-    findings = checks.run_checks(tags=list(BOOT_GATE_TAGS))
-    return [f for f in findings if f.level >= checks.ERROR]
+    return [f for f in _roster_findings() if f.level >= checks.ERROR]
+
+
+def _roster_findings() -> list:
+    return checks.run_checks(tags=list(BOOT_GATE_TAGS))
+
+
+def announce(findings) -> None:
+    """Log each :data:`BOOT_ANNOUNCEMENTS` finding once per process at ERROR."""
+    for finding in findings:
+        key = BOOT_ANNOUNCEMENTS.get(finding.id)
+        if key is None or finding.id in _announced:
+            continue
+        _announced.add(finding.id)
+        logger.error(
+            "%s check=%s %s%s",
+            key,
+            finding.id,
+            finding.msg,
+            f" HINT: {finding.hint}" if finding.hint else "",
+        )
 
 
 def format_findings(findings) -> str:
@@ -191,7 +228,9 @@ class BootGateMiddleware:
             # in the one place an operator is already reading findings.
             raise MiddlewareNotUsed()
 
-        findings = run_boot_gates()
+        everything = _roster_findings()
+        announce(everything)
+        findings = [f for f in everything if f.level >= checks.ERROR]
         if findings and mode == ENFORCE:
             raise ImproperlyConfigured(format_findings(findings))
         if findings:
@@ -261,12 +300,14 @@ def check_boot_gate_middleware_installed(app_configs=None, **kwargs):
 
 
 __all__ = [
+    "BOOT_ANNOUNCEMENTS",
     "BOOT_GATE_TAGS",
     "BOOT_GATES_SETTING",
     "BootGateMiddleware",
     "MIDDLEWARE_PATH",
     "W001_BOOT_GATES_NOT_ENFORCED",
     "W002_BOOT_GATE_MIDDLEWARE_MISSING",
+    "announce",
     "boot_gate_mode",
     "format_findings",
     "check_boot_gate_middleware_installed",

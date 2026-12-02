@@ -196,8 +196,10 @@ def _create_users_from_token() -> bool:
 SHADOW_IDENTITY_CONFLICT_MODES = ("keep_both", "rekey")
 SHADOW_IDENTITY_CONFLICT_DEFAULT = "keep_both"
 
-#: Counter for every non-pk collision the token seam resolves or refuses,
-#: labelled by ``mode`` and ``outcome``.
+#: Counter for every non-pk collision the token seam or the event path
+#: resolves or refuses, labelled by ``mode`` and ``outcome``
+#: (``fallback_username``, ``refused``, ``refused_cached``,
+#: ``kept_local_value``).
 SHADOW_IDENTITY_CONFLICT_METRIC = "jwt_shadow_identity_conflict_total"
 
 
@@ -206,16 +208,16 @@ def shadow_identity_conflict_mode() -> str:
     ANOTHER local id's username, email or phone.
 
     ``"keep_both"`` (default): never delete or modify the other row. A
-    username collision creates the new row under the deterministic fallback
-    username; any other collision is :class:`ShadowUserConflict` and the
-    token authenticates nobody.
+    username collision creates the new row under the reserved
+    ``shadow_<32 hex>`` name; any other collision is
+    :class:`ShadowUserConflict` and the token authenticates nobody.
 
     ``"rekey"``: delete the other row and re-create it under the token's id.
     That treats a username, email or phone match as proof of identity, and
     it deletes everything that cascades from the other row.
 
     An unrecognised value resolves to ``"keep_both"``; the
-    ``stapel_core.jwt.E003`` boot check names it.
+    ``stapel_core.jwt.E003`` check names it and refuses the worker at boot.
     """
     from django.conf import settings
 
@@ -359,17 +361,19 @@ def serialize_user_to_jwt_data(user) -> Dict[str, Any]:
 
 
 class ShadowUserConflict(IntegrityError):
-    """An INSERT of the mirrored user row hit a constraint we cannot resolve.
+    """The mirrored user row could not be inserted, and nothing was deleted.
 
-    NOT the first-contact race: that one is resolved in place — the loser
-    re-reads the winner's row and replays its own claims onto it. This is
-    raised only when the row is still absent after the collision AND no row
-    can be found under the token's phone, email or username, i.e. the
-    constraint that fired is one this seam cannot reason about (a unique
-    email held by an account the token does not name, a deployment-specific
-    index). It subclasses ``IntegrityError`` so existing handlers, retries
-    and DLQ policies keep working, and it exists so the failure is not read
-    as "already mirrored" by whoever sees it next.
+    NOT the first-contact race: that one is resolved in place, and the row
+    under the id is re-read before any refusal, so an account whose row
+    exists is never refused. This is raised when the row is still absent and
+    another local id holds something the INSERT needs: an email or phone
+    under a host unique index, a username whose reserved fallback is also
+    taken, or (under ``rekey``, on a collision this seam cannot attribute to
+    any row) a constraint it cannot reason about. Under ``keep_both`` it is
+    raised ``from None`` and its message names fields, never values. It
+    subclasses ``IntegrityError`` so existing handlers, retries and DLQ
+    policies keep working, and it exists so the failure is not read as
+    "already mirrored" by whoever sees it next.
     """
 
 
@@ -482,7 +486,7 @@ def resolve_jwt_user(user_data: Dict[str, Any]):
     phrase naming WHICH gate answered.
 
     This exists because of a production hour spent on the wrong bug
-    (iron-billing, 2026-09-13). The DRF authentication class logged
+    (a billing service, 2026-09-13). The DRF authentication class logged
     ``JWT Auth Failed - User creation failed`` for every ``None`` this seam
     returns — and the ``None`` in question was a guest whose account had been
     merged into the one they had just proved they owned 111 ms earlier, so
@@ -633,8 +637,15 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
         updated = True
 
     if updated:
-        user.save()
-        logger.info(f"Updated user from JWT: {pk}")
+        # In a savepoint: an email or phone another local row holds under a
+        # host unique index must not poison the caller's transaction.
+        try:
+            with transaction.atomic():
+                user.save()
+        except IntegrityError:
+            _sync_keeping_local_identity(user, user_data)
+        else:
+            logger.info(f"Updated user from JWT: {pk}")
 
     # Auto-add staff users to Staff group
     if user.is_staff and not user.is_superuser:
@@ -643,23 +654,128 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
     return user
 
 
-def _identity_conflict(pk, held, collision, *, mode: str = "keep_both"):
-    """Log, count and build the refusal for a collision this seam keeps."""
+#: Columns a sync may fail to write because another row holds the value.
+_SYNC_IDENTITY_COLUMNS = ("email", "phone")
+
+
+def _sync_keeping_local_identity(user, user_data: Dict[str, Any]) -> None:
+    """A sync collided on a value another local row holds.
+
+    The row keeps its stored email and phone, every other claim (staff flags
+    and roles above all) is still written, the other row is never touched,
+    and the request authenticates. One WARNING per id per
+    ``SHADOW_REFUSAL_TTL`` names the fields and the holder's id.
+    """
+    from django.core.cache import cache
+
+    from stapel_core.django.users.shadow import SHADOW_REFUSAL_TTL, _holders
+
+    User = type(user)
+    columns = [c for c in _SYNC_IDENTITY_COLUMNS if hasattr(user, c)]
+    wanted = {c: getattr(user, c) for c in columns}
+    held = _holders(User, user.pk, wanted)
+    stored = User._base_manager.filter(pk=user.pk).values(*columns).first() or {}
+    for column in (c for c in columns if c in held) if held else columns:
+        setattr(user, column, stored.get(column))
+    try:
+        with transaction.atomic():
+            user.save()
+    except IntegrityError:
+        # Still colliding on something unattributed: write the privilege
+        # claims alone (a demotion must land) and keep every stored value.
+        concrete = {f.attname for f in User._meta.concrete_fields}
+        privileges = {
+            name: getattr(user, name)
+            for name in ("is_staff", "is_superuser", "staff_roles")
+            if name in concrete
+        }
+        user.refresh_from_db()
+        with transaction.atomic():
+            User._base_manager.filter(pk=user.pk).update(**privileges)
+        for name, value in privileges.items():
+            setattr(user, name, value)
+    mode = shadow_identity_conflict_mode()
+    _count_identity_conflict(mode, "kept_local_value")
+    try:
+        first = cache.add(
+            f"stapel:shadow_sync_conflict:{user.pk}", 1, SHADOW_REFUSAL_TTL
+        )
+    except Exception:  # noqa: BLE001 — logging is the fallback
+        first = True
+    if first:
+        logger.warning(
+            "shadow_identity_conflict user_id=%s mode=%s held_by_another=%s "
+            "other_id=%s outcome=kept_local_value path=sync",
+            user.pk,
+            mode,
+            ",".join(held) or "unknown",
+            ",".join(sorted(set(held.values()))) or "unknown",
+        )
+
+
+def _refuse_unless_present(User, pk, user_data, held, *, mode, fallback_taken=False):
+    """Refuse the token, unless its row exists by now.
+
+    The row is re-read first: a concurrent writer (an event handler, a
+    second request) may have inserted it under the reserved name while this
+    request decided. That row is the account, so it is synced and returned
+    like any primary-key hit. Otherwise the refusal is logged once at ERROR
+    (field names and the holder's id, never values), counted, remembered for
+    ``SHADOW_REFUSAL_TTL`` seconds, and raised without the database's text.
+    """
+    from stapel_core.django.users.shadow import remember_shadow_refusal
+
+    raced = User.objects.filter(pk=pk).first()
+    if raced is not None:
+        return _sync_user_from_jwt(raced, user_data)
+    fields = list(held) + (["fallback username"] if fallback_taken else [])
+    other_ids = sorted(set(held.values()))
     logger.error(
         "shadow_identity_conflict user_id=%s mode=%s held_by_another=%s "
-        "outcome=refused error=%s",
+        "other_id=%s outcome=refused path=token "
+        "hint=\"if both ids are one person: manage.py rekey_shadow_user "
+        "<other_id> %s\"",
         pk,
         mode,
-        ",".join(held) or "none",
-        type(collision).__name__,
+        ",".join(fields) or "none",
+        ",".join(other_ids) or "unknown",
+        pk,
     )
     _count_identity_conflict(mode, "refused")
+    remember_shadow_refusal("token", pk)
     conflict = ShadowUserConflict(
         f"shadow row for {pk} not inserted: "
-        f"{', '.join(held) or 'a constraint'} held by another account"
+        f"{', '.join(fields) or 'a constraint'} held by another account"
     )
     conflict.logged = True
-    return conflict
+    raise conflict from None
+
+
+def _finish_token_row(user, user_data: Dict[str, Any], phone) -> None:
+    """The claims ``create_user`` does not take, and the unusable password."""
+    _apply_jwt_fields(user, user_data, phone)
+    if "staff_roles" in user_data and hasattr(user, "staff_roles"):
+        user.staff_roles = [str(r) for r in (user_data.get("staff_roles") or [])]
+    # Set unusable password since auth is handled by auth service
+    user.set_unusable_password()
+    user.save()
+
+
+def _insert_token_row(User, pk, user_data, *, email, username, phone):
+    """INSERT the row with every claim in ONE savepoint, so a collision on
+    any column (a phone under a host unique index included) leaves nothing
+    behind and is seen by the conflict handler."""
+    with transaction.atomic():
+        user = User.objects.create_user(
+            pk=pk,
+            email=email,
+            username=username,
+            is_staff=user_data.get("is_staff", False),
+            is_superuser=user_data.get("is_superuser", False),
+            is_active=user_data.get("is_active", True),
+        )
+        _finish_token_row(user, user_data, phone)
+    return user
 
 
 def _keep_both_on_identity_collision(
@@ -667,56 +783,53 @@ def _keep_both_on_identity_collision(
 ):
     """``keep_both``: the other row is never deleted or modified.
 
-    A username is a label, so a username collision creates this account
-    under the deterministic fallback username. Usernames are not synced, so
-    the next request is a plain primary-key hit. Email, phone, a taken
-    fallback or an unknown constraint raise :class:`ShadowUserConflict`.
+    A username is a label, so a username collision (compared after the same
+    NFKC normalisation the INSERT applies) creates this account under the
+    reserved ``shadow_<32 hex>`` name. Usernames are not synced, so the next
+    request is a plain primary-key hit. An email or phone collision, or a
+    reserved name another id holds, refuses the token (see
+    :func:`_refuse_unless_present`). The row under the token's id is re-read
+    before any refusal, so an account whose row exists is never refused.
     """
-    from stapel_core.django.users.shadow import _deterministic_username
-
-    held = [
-        field
-        for field, value in (("username", username), ("email", email), ("phone", phone))
-        if value and User.objects.filter(**{field: value}).exclude(pk=pk).exists()
-    ]
-    if "username" not in held:
-        raise _identity_conflict(pk, held, collision) from collision
-
-    fallback = _deterministic_username(
-        str(pk), anonymous=bool(user_data.get("is_anonymous"))
+    from stapel_core.django.users.shadow import (
+        _holders,
+        _normalized_username,
+        shadow_reserved_username,
     )
-    if fallback == username or User.objects.filter(username=fallback).exists():
-        raise _identity_conflict(pk, held + ["fallback username"], collision) from collision
+
+    identity = {"username": username, "email": email, "phone": phone}
+    held = _holders(User, pk, identity, User.objects)
+    if "username" not in held:
+        return _refuse_unless_present(User, pk, user_data, held, mode="keep_both")
+
+    fallback = shadow_reserved_username(pk)
+    if (
+        fallback == _normalized_username(User, username)
+        or User.objects.filter(username=fallback).exclude(pk=pk).exists()
+    ):
+        return _refuse_unless_present(
+            User, pk, user_data, held, mode="keep_both", fallback_taken=True
+        )
 
     try:
-        with transaction.atomic():
-            user = User.objects.create_user(
-                pk=pk,
-                email=email,
-                username=fallback,
-                is_staff=user_data.get("is_staff", False),
-                is_superuser=user_data.get("is_superuser", False),
-                is_active=user_data.get("is_active", True),
-            )
-            _apply_jwt_fields(user, user_data, phone)
-            if "staff_roles" in user_data and hasattr(user, "staff_roles"):
-                user.staff_roles = [
-                    str(r) for r in (user_data.get("staff_roles") or [])
-                ]
-            user.set_unusable_password()
-            user.save()
-    except IntegrityError as retry:
-        raced = User.objects.filter(pk=pk).first()
-        if raced is not None:
-            return _sync_user_from_jwt(raced, user_data)
-        raise _identity_conflict(pk, held, retry) from retry
+        user = _insert_token_row(
+            User, pk, user_data, email=email, username=fallback, phone=phone
+        )
+    except IntegrityError:
+        held = _holders(User, pk, identity, User.objects)
+        return _refuse_unless_present(User, pk, user_data, held, mode="keep_both")
 
     logger.warning(
         "shadow_identity_conflict user_id=%s mode=keep_both "
-        "held_by_another=%s outcome=fallback_username username=%s",
+        "held_by_another=%s other_id=%s outcome=fallback_username username=%s "
+        "path=token hint=\"if both ids are one person: manage.py "
+        "rekey_shadow_user %s %s --merge-into-existing\"",
         pk,
         ",".join(held),
+        ",".join(sorted(set(held.values()))),
         fallback,
+        held["username"],
+        pk,
     )
     _count_identity_conflict("keep_both", "fallback_username")
     if user.is_staff and not user.is_superuser:
@@ -824,17 +937,37 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
             # repair is reached only by a collision that is NOT on the issuer
             # id, which is exactly the restored-database case it was written
             # for.
+            #
+            # Every mode but "rekey" inserts the row with all of its claims
+            # in one savepoint, so a collision on any column is seen here
+            # and nothing is left behind; "rekey" keeps its original order.
+            mode = shadow_identity_conflict_mode()
+            legacy = mode == "rekey"
+            if not legacy:
+                from stapel_core.django.users.shadow import shadow_refusal_cached
+
+                if shadow_refusal_cached("token", pk):
+                    _count_identity_conflict(mode, "refused_cached")
+                    logger.debug("shadow row for %s refused from memory", pk)
+                    reasons.append("shadow row creation failed (ShadowUserConflict)")
+                    return None
             collision = None
             user = None
             try:
-                with transaction.atomic():
-                    user = User.objects.create_user(
-                        pk=pk,
-                        email=email,
-                        username=username,
-                        is_staff=user_data.get("is_staff", False),
-                        is_superuser=user_data.get("is_superuser", False),
-                        is_active=user_data.get("is_active", True),
+                if legacy:
+                    with transaction.atomic():
+                        user = User.objects.create_user(
+                            pk=pk,
+                            email=email,
+                            username=username,
+                            is_staff=user_data.get("is_staff", False),
+                            is_superuser=user_data.get("is_superuser", False),
+                            is_active=user_data.get("is_active", True),
+                        )
+                else:
+                    user = _insert_token_row(
+                        User, pk, user_data, email=email, username=username,
+                        phone=phone,
                     )
             except IntegrityError as exc:
                 collision = exc
@@ -874,9 +1007,7 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
                 # The collision was on an alternate unique key: another local
                 # id holds this token's username, email or phone. Every mode
                 # but "rekey" has a handler; "rekey" continues below.
-                handler = _IDENTITY_CONFLICT_HANDLERS.get(
-                    shadow_identity_conflict_mode()
-                )
+                handler = _IDENTITY_CONFLICT_HANDLERS.get(mode)
                 if handler is not None:
                     return handler(
                         User, pk, user_data, collision,
@@ -954,14 +1085,8 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
                 logger.info(f"Re-created user with new PK: {pk}")
                 return user
 
-            _apply_jwt_fields(user, user_data, phone)
-            if "staff_roles" in user_data and hasattr(user, "staff_roles"):
-                user.staff_roles = [
-                    str(r) for r in (user_data.get("staff_roles") or [])
-                ]
-            # Set unusable password since auth is handled by auth service
-            user.set_unusable_password()
-            user.save()
+            if legacy:
+                _finish_token_row(user, user_data, phone)
 
             # Auto-add staff users to Staff group
             if user.is_staff and not user.is_superuser:

@@ -20,6 +20,7 @@ from __future__ import annotations
 from django.core import checks
 
 from stapel_core.django.check_guard import (
+    SecurityCriticalError,
     SecurityCriticalWarning,
     declare_security_critical,
 )
@@ -246,10 +247,21 @@ W003_SHADOW_IDENTITY_CONFLICT_REKEY = declare_security_critical(
 )
 
 
-@checks.register("stapel_blacklist")
+#: Tag of :func:`check_shadow_identity_conflict`. It is on the worker boot
+#: roster (``stapel_core.django.boot.BOOT_GATE_TAGS``): E003 refuses a
+#: gunicorn/uvicorn worker, and W003 is logged there once per worker at
+#: ERROR with the key ``shadow_identity_rekey_active``.
+SHADOW_IDENTITY_TAG = "stapel_shadow_identity"
+
+
+@checks.register(SHADOW_IDENTITY_TAG)
 def check_shadow_identity_conflict(app_configs=None, **kwargs):
     """E003 for an unknown ``STAPEL_JWT_SHADOW_IDENTITY_CONFLICT``; W003 for
-    ``"rekey"``, so a destructive mode stays visible at every boot."""
+    ``"rekey"``, so a destructive mode stays visible.
+
+    Settings-only and DB-free, so it runs at worker boot (tag
+    ``stapel_shadow_identity``). Both ids are security-critical: a blanket
+    ``SILENCED_SYSTEM_CHECKS`` line does not mute them."""
     from django.conf import settings
 
     from stapel_core.django.jwt.utils import SHADOW_IDENTITY_CONFLICT_MODES
@@ -258,7 +270,7 @@ def check_shadow_identity_conflict(app_configs=None, **kwargs):
     if value is None or value == "keep_both":
         return []
     if value not in SHADOW_IDENTITY_CONFLICT_MODES:
-        return [checks.Error(
+        return [SecurityCriticalError(
             f"STAPEL_JWT_SHADOW_IDENTITY_CONFLICT is {value!r}, which is not "
             f"one of {', '.join(SHADOW_IDENTITY_CONFLICT_MODES)}. The token "
             "seam is running keep_both.",

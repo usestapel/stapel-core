@@ -12,9 +12,9 @@ together with everything that cascades from it.
 ``STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`` picks the behaviour:
 
 * ``"keep_both"`` (default): nothing is ever deleted or modified. A username
-  collision creates the new row under the deterministic fallback
-  ``user_<uid hex12>`` / ``anon_<uid hex12>``; anything else is
-  ``ShadowUserConflict`` and the request authenticates nobody.
+  collision creates the new row under the reserved ``shadow_<uid hex>``
+  (guests too); anything else is ``ShadowUserConflict`` and the request
+  authenticates nobody.
 * ``"rekey"``: the legacy delete-and-recreate, kept for a deployment that
   asks for it (see ``tests/test_jwt_shadow_rekey.py``).
 """
@@ -25,15 +25,10 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser, Group
 from django.contrib.sessions.middleware import SessionMiddleware
-from django.core.management import call_command
-from django.core.management.base import CommandError
 from django.db import connection
 from django.test import RequestFactory, override_settings
 from django.test.utils import CaptureQueriesContext
 
-from stapel_core.django.management.commands.rekey_shadow_user import (
-    Command as RekeyShadowUser,
-)
 from stapel_core.django.users import ensure_shadow_user, shadow
 from stapel_core.django.jwt.utils import (
     get_or_create_user_from_jwt,
@@ -73,8 +68,8 @@ def _claims(uid, username, email=None, **extra):
     return claims
 
 
-def _fallback(uid, prefix="user"):
-    return f"{prefix}_{uuid.UUID(str(uid)).hex[:12]}"
+def _fallback(uid):
+    return f"shadow_{uuid.UUID(str(uid)).hex}"
 
 
 def _holder(username="taken", email="holder@example.com", **extra):
@@ -163,13 +158,13 @@ class TestUsernameHeldByAnotherAccount:
         assert str(user.pk) == payload["user_id"]
         assert user.username == _fallback(payload["user_id"])
 
-    def test_a_guest_falls_back_to_the_anon_name(self):
+    def test_a_guest_falls_back_to_the_same_reserved_name(self):
         _holder(username="anon_shared")
         uid = uuid.uuid4()
         user = get_or_create_user_from_jwt(
             _claims(uid, "anon_shared", email="", is_anonymous=True)
         )
-        assert user.username == _fallback(uid, "anon")
+        assert user.username == _fallback(uid)
 
     def test_a_taken_fallback_is_a_conflict_and_deletes_nothing(self):
         uid = uuid.uuid4()
@@ -296,65 +291,6 @@ class TestAnUnknownModeIsTheSafeOne:
             found = check_shadow_identity_conflict()
         assert [e.id for e in found] == ["stapel_core.jwt.W003"]
         assert check_shadow_identity_conflict() == []
-
-
-@pytest.mark.django_db
-class TestRekeyShadowUserCommand:
-    def _old(self):
-        old = User.objects.create_user(
-            pk=uuid.uuid4(), username="restored", email="restored@example.com",
-            is_staff=True, staff_roles=["support"],
-        )
-        old.groups.add(Group.objects.get_or_create(name="Staff")[0])
-        return str(old.pk)
-
-    def test_dry_run_is_the_default_and_writes_nothing(self, capsys):
-        old, new = self._old(), str(uuid.uuid4())
-        before = _snapshot(old)
-        with override_settings(**CONSUMER), \
-                CaptureQueriesContext(connection) as ctx:
-            call_command(RekeyShadowUser(), old, new)
-        out = capsys.readouterr().out
-        assert "DRY RUN" in out
-        assert "users.User: 1" in out
-        assert "User_groups: 1" in out
-        assert _writes(ctx) == []
-        assert _snapshot(old) == before
-        assert not User.objects.filter(pk=new).exists()
-
-    def test_apply_moves_the_row_and_tombstones_nobody(self):
-        from stapel_core.django.jwt.tombstone import (
-            connect_deletion_tombstone,
-            is_user_tombstoned,
-        )
-
-        connect_deletion_tombstone()
-        old, new = self._old(), str(uuid.uuid4())
-        with override_settings(**CONSUMER):
-            call_command(RekeyShadowUser(), old, new, "--apply")
-            assert is_user_tombstoned(old) is False
-            assert is_user_tombstoned(new) is False
-
-        assert not User.objects.filter(pk=old).exists()
-        moved = User.objects.get(pk=new)
-        assert (moved.username, moved.email, moved.is_staff) == (
-            "restored", "restored@example.com", True)
-        assert list(moved.staff_roles) == ["support"]
-        assert sorted(moved.groups.values_list("name", flat=True)) == ["Staff"]
-
-    def test_refuses_an_existing_target(self):
-        old = self._old()
-        other = _holder()
-        with override_settings(**CONSUMER), pytest.raises(CommandError, match="exists"):
-            call_command(RekeyShadowUser(), old, other, "--apply")
-        assert User.objects.filter(pk=old).exists()
-
-    def test_refuses_at_the_issuer(self):
-        old = self._old()
-        with override_settings(JWT_CREATE_USERS_FROM_TOKEN=False), \
-                pytest.raises(CommandError, match="consumer"):
-            call_command(RekeyShadowUser(), old, str(uuid.uuid4()), "--apply")
-        assert User.objects.filter(pk=old).exists()
 
 
 @pytest.mark.django_db

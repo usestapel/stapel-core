@@ -12,7 +12,7 @@ service comes later, if it ever comes at all. So every handler that inserts a
 row keyed on ``users.id`` in reaction to an event is racing a writer it does
 not control, and losing is the common case, not the corner:
 
-* ``iron-recordings`` 2026-09-13 — ``workspace.personal.created`` arrived
+* a recordings service, 2026-09-13 — ``workspace.personal.created`` arrived
   before the shadow row and ``ZoomIngestSettings.objects.get_or_create`` died
   on ``ForeignKeyViolation ... Key (user_id)=(13484e5c-…) is not present in
   table "users"``, 3 events, 22 failed attempts, all three parked in the DLQ.
@@ -37,14 +37,23 @@ WHY IT ONLY EVER INSERTS. The token seam,
 ``get_or_create_user_from_jwt``, is a SYNC as well as a get-or-create: in
 consumer mode it REPLACES ``is_staff`` and ``is_superuser`` from the claims,
 because a token is the issuer speaking about the account right now. An event
-payload carries no privileges, so the seam reads that silence as ``False``.
-And when its INSERT collides on a username, email or phone held by another
-local id, it deletes that row and re-creates it under the new id. Neither is
-an event handler's business, so this module does not call it.
-:func:`create_shadow_row` is the whole write: one INSERT of a row with no
-privileges. If the id was inserted by somebody else in the meantime, that
-row is returned exactly as it is. If another account holds the username,
-email or phone, nothing is deleted and :class:`ShadowUserConflict` is raised.
+payload carries no privileges, so the seam would read that silence as
+``False`` and demote the row. Under ``STAPEL_JWT_SHADOW_IDENTITY_CONFLICT =
+"rekey"`` it also deletes another local row whose username, email or phone
+the token carries. Neither is an event handler's business, so this module
+does not call it. :func:`create_shadow_row` is the whole write: one INSERT of
+a row with no privileges. If the id was inserted by somebody else in the
+meantime, that row is returned exactly as it is. If another account holds the
+username, the row is created under the reserved name
+``shadow_<32 hex of the id>`` (``keep_both``, the default). Any other
+collision deletes nothing and raises :class:`ShadowUserConflict`.
+
+A refused id is remembered for :data:`SHADOW_REFUSAL_TTL` seconds in the
+default cache, per path (``token`` / ``event``): within that window a retry
+is refused without another INSERT and without another ERROR line. The memory
+is consulted only when there is no row, so a row that appears is returned at
+once; ``manage.py rekey_shadow_user`` and :func:`forget_shadow_refusals`
+clear it.
 """
 
 from __future__ import annotations
@@ -63,6 +72,16 @@ _PRIVILEGE_FIELDS = ("is_staff", "is_superuser", "staff_roles", "is_active")
 #: Identity fields an event MAY carry through to the created row.
 _IDENTITY_FIELDS = ("email", "username", "phone", "auth_type")
 
+#: Prefix of the reserved collision username. ``StapelUsernameValidator``
+#: refuses ``shadow_`` followed by 32 hex digits, so an issuer that validates
+#: usernames with it cannot hand that name to anybody.
+RESERVED_USERNAME_PREFIX = "shadow_"
+
+#: Seconds a refused id is refused from memory, without a new INSERT.
+SHADOW_REFUSAL_TTL = 300
+
+_REFUSAL_PATHS = ("token", "event")
+
 
 def _create_users_from_token() -> bool:
     from stapel_core.django.jwt.utils import _create_users_from_token as _flag
@@ -71,19 +90,26 @@ def _create_users_from_token() -> bool:
 
 
 def _deterministic_username(uid: str, *, anonymous: bool) -> str:
-    """A username derived from the id, not from ``uuid4()``.
+    """The default username for a payload that carries none.
 
-    The seam generates ``user_<random hex>`` when no username is given, so
-    two retries of the same event would propose two different names. Only one
-    of them can win (the loser collides on the primary key and re-reads), but
-    a name nobody can predict is also a name nobody can recognise in a table,
-    and a deterministic one makes the whole call replayable. The ``anon_``
-    prefix is the same one ``User.create_anonymous`` uses, so
-    ``upgrade_username_from_anonymous`` still recognises the row it renames
-    when the guest signs up.
+    Derived from the id, not from ``uuid4()``, so that two retries of the
+    same event propose the same name and the call is replayable. The ``anon_``
+    prefix is the one ``User.create_anonymous`` uses. When this name is taken
+    by another row, the reserved :func:`shadow_reserved_username` is used.
     """
     suffix = uuid.UUID(uid).hex[:12] if _is_uuid(uid) else str(uid)[:12]
     return f"{'anon' if anonymous else 'user'}_{suffix}"
+
+
+def shadow_reserved_username(uid) -> str:
+    """``shadow_<32 hex>``: the username a mirrored row takes when its own
+    is held by another local row. Built from the whole id, so it cannot be
+    predicted from a prefix, and refused by core's username validator, so it
+    cannot be registered. Guests take the same form; ``is_anonymous`` tells
+    them apart."""
+    text = str(uid)
+    suffix = uuid.UUID(text).hex if _is_uuid(text) else text
+    return f"{RESERVED_USERNAME_PREFIX}{suffix}"
 
 
 def _is_uuid(value: Any) -> bool:
@@ -94,14 +120,83 @@ def _is_uuid(value: Any) -> bool:
     return True
 
 
-def _holders(User, uid: str, fields: Mapping[str, Any]) -> list[str]:
-    """Which unique-looking identity values another local id already holds."""
-    held = []
+def _refusal_key(path: str, uid) -> str:
+    return f"stapel:shadow_refused:{path}:{uid}"
+
+
+def shadow_refusal_cached(path: str, uid) -> bool:
+    """Was *uid* refused on *path* within the last :data:`SHADOW_REFUSAL_TTL`
+    seconds? An unreachable cache answers ``False``: the attempt is made."""
+    from django.core.cache import cache
+
+    try:
+        return bool(cache.get(_refusal_key(path, uid)))
+    except Exception:  # noqa: BLE001 — memory is an optimisation
+        return False
+
+
+def remember_shadow_refusal(path: str, uid) -> None:
+    from django.core.cache import cache
+
+    try:
+        cache.set(_refusal_key(path, uid), 1, SHADOW_REFUSAL_TTL)
+    except Exception:  # noqa: BLE001
+        logger.debug("shadow refusal for %s not remembered", uid, exc_info=True)
+
+
+def forget_shadow_refusals(uid) -> None:
+    """Drop the remembered refusals for *uid* on both paths."""
+    from django.core.cache import cache
+
+    try:
+        cache.delete_many([_refusal_key(path, uid) for path in _REFUSAL_PATHS])
+    except Exception:  # noqa: BLE001
+        logger.debug("shadow refusals for %s not forgotten", uid, exc_info=True)
+
+
+def _normalized_username(User, value):
+    normalize = getattr(User, "normalize_username", None)
+    return normalize(value) if normalize and value else value
+
+
+def _holders(User, uid, fields: Mapping[str, Any], manager=None) -> dict[str, str]:
+    """``{field: holder pk}`` for each identity value another local id holds.
+
+    Values are normalised the way the INSERT stores them (NFKC for the
+    username, the manager's email normalisation), so a value that collides
+    only after normalisation is found.
+    """
+    manager = manager if manager is not None else User._default_manager
+    held = {}
     for field in ("username", "email", "phone"):
         value = fields.get(field)
-        if value and User._default_manager.filter(**{field: value}).exclude(pk=uid).exists():
-            held.append(field)
+        if not value:
+            continue
+        if field == "username":
+            value = _normalized_username(User, value)
+        elif field == "email" and hasattr(manager, "normalize_email"):
+            value = manager.normalize_email(value)
+        other = (
+            manager.filter(**{field: value}).exclude(pk=uid)
+            .values_list("pk", flat=True).first()
+        )
+        if other is not None:
+            held[field] = str(other)
     return held
+
+
+def _conflict(uid, held: Mapping[str, str], mode: str, *, fallback_taken=False):
+    from stapel_core.django.jwt.utils import ShadowUserConflict
+
+    fields = list(held) + (["fallback username"] if fallback_taken else [])
+    conflict = ShadowUserConflict(
+        f"shadow row for {uid} not inserted: "
+        f"{', '.join(fields) or 'a constraint'} held by another account"
+    )
+    conflict.held = fields
+    conflict.other_ids = sorted(set(held.values()))
+    conflict.mode = mode
+    return conflict
 
 
 def create_shadow_row(uid: str, identity: Mapping[str, Any]):
@@ -112,21 +207,31 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
     ``is_staff``, ``is_superuser`` and ``staff_roles`` cleared, no groups, no
     permissions and an unusable password, whatever *identity* says.
 
-    * Lost race on the id: the existing row is re-read and returned
-      untouched. No UPDATE is ever issued.
-    * Any other uniqueness collision (a username, email or phone that belongs
-      to another id): nothing is deleted or changed, and
+    * A row under *uid* already, including one another writer inserted while
+      this call ran: it is re-read and returned untouched. The re-read
+      happens after every failed INSERT and again before any refusal, so an
+      account whose row exists is never refused. No UPDATE is ever issued.
+    * The username is held by another id (after NFKC normalisation), under
+      ``keep_both`` (the default): the row is inserted under
+      :func:`shadow_reserved_username`, logged at WARNING with the key
+      ``shadow_identity_conflict`` and counted
+      (``outcome=fallback_username``).
+    * Anything else (an email or phone under a host unique index, a taken
+      reserved name, a username collision under ``rekey``): nothing is
+      deleted or changed, and
       :class:`~stapel_core.django.jwt.utils.ShadowUserConflict` (an
-      ``IntegrityError``) is raised naming the fields.
+      ``IntegrityError``) is raised naming the fields, with ``held`` and
+      ``other_ids`` attributes. It carries no database text: it is raised
+      ``from None``.
 
-    The INSERT runs in a savepoint, so a caller's transaction stays usable
-    after either outcome. *uid* is the string form, exactly as the token seam
-    receives it from a claim.
+    Every INSERT runs in a savepoint, so a caller's transaction stays usable
+    after any outcome. *uid* is the string form, exactly as the token seam
+    receives it from a claim. This function neither logs a refusal nor
+    remembers it; :func:`ensure_shadow_user` does both.
     """
     from django.contrib.auth import get_user_model
 
     from stapel_core.django.jwt.utils import (
-        ShadowUserConflict,
         _count_identity_conflict,
         shadow_identity_conflict_mode,
     )
@@ -154,50 +259,51 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
         user.staff_roles = []
     user.set_unusable_password()
 
-    def insert():
-        with transaction.atomic(using=manager.db):
-            user.save(force_insert=True, using=manager.db)
-
-    try:
-        insert()
-        return user
-    except IntegrityError as exc:
-        existing = manager.filter(pk=uid).first()
-        if existing is not None:
-            return existing
-        held = _holders(User, uid, fields)
-        collision = exc
-
-    fallback = _deterministic_username(uid, anonymous=bool(fields.get("is_anonymous")))
-    if (
-        "username" in held
-        and shadow_identity_conflict_mode() == "keep_both"
-        and fallback != user.username
-        and not manager.filter(username=fallback).exists()
-    ):
-        user.username = fallback
+    def insert() -> bool:
         try:
-            insert()
-        except IntegrityError as retry:
-            existing = manager.filter(pk=uid).first()
-            if existing is not None:
-                return existing
-            collision = retry
-        else:
-            logger.warning(
-                "shadow_identity_conflict user_id=%s mode=keep_both "
-                "held_by_another=username outcome=fallback_username username=%s "
-                "path=event",
-                uid,
-                fallback,
-            )
-            _count_identity_conflict("keep_both", "fallback_username")
-            return user
+            with transaction.atomic(using=manager.db):
+                user.save(force_insert=True, using=manager.db)
+        except IntegrityError:
+            return False
+        return True
 
-    raise ShadowUserConflict(
-        f"shadow row for {uid} not inserted: "
-        f"{', '.join(held) or 'a constraint'} held by another account"
-    ) from collision
+    def present():
+        return manager.filter(pk=uid).first()
+
+    if insert():
+        return user
+    existing = present()
+    if existing is not None:
+        return existing
+
+    mode = shadow_identity_conflict_mode()
+    held = _holders(User, uid, fields)
+    fallback = shadow_reserved_username(uid)
+    fallback_taken = False
+    if "username" in held and mode == "keep_both":
+        fallback_taken = (
+            fallback == user.username
+            or manager.filter(username=fallback).exclude(pk=uid).exists()
+        )
+        if not fallback_taken:
+            user.username = fallback
+            if insert():
+                logger.warning(
+                    "shadow_identity_conflict user_id=%s mode=keep_both "
+                    "held_by_another=username other_id=%s "
+                    "outcome=fallback_username username=%s path=event "
+                    "hint=\"if both ids are one person: manage.py "
+                    "rekey_shadow_user %s %s --merge-into-existing\"",
+                    uid, held["username"], fallback, held["username"], uid,
+                )
+                _count_identity_conflict("keep_both", "fallback_username")
+                return user
+            held = _holders(User, uid, fields)
+
+    existing = present()
+    if existing is not None:
+        return existing
+    raise _conflict(uid, held, mode, fallback_taken=fallback_taken) from None
 
 
 def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
@@ -211,7 +317,8 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
     all — is ignored on purpose. An anonymous account's ``email`` is forced
     to ``NULL`` rather than an empty string, because the column is unique and
     two guests would collide on ``""``; its username defaults to
-    ``anon_<id>``.
+    ``anon_<id hex12>`` (``user_<id hex12>`` otherwise), and to the reserved
+    ``shadow_<id hex>`` when that default is held by another row.
 
     Returns the ``User``, or ``None`` when there is genuinely nobody:
 
@@ -222,10 +329,15 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
     * ``JWT_CREATE_USERS_FROM_TOKEN`` is off — the deployment says its own
       user table is authoritative, and a background worker is the last place
       allowed to overrule that;
-    * creation failed, which is logged with the exception — including a
-      :class:`~stapel_core.django.jwt.utils.ShadowUserConflict`, when the
-      payload's username, email or phone belongs to another account. That
-      account's row is left as it is.
+    * the row could not be created: a
+      :class:`~stapel_core.django.jwt.utils.ShadowUserConflict` (see
+      :func:`create_shadow_row`) is logged once at ERROR with the key
+      ``shadow_identity_conflict``, the holder's id and the repair command,
+      counted, and remembered for :data:`SHADOW_REFUSAL_TTL` seconds; a
+      retry inside that window returns ``None`` without an INSERT and is
+      counted as ``outcome=refused_cached``. Any other failure is logged
+      with its traceback. Log lines name the payload's keys, never its
+      values.
 
     A ``None`` is a decision, not a crash: the caller skips its write and
     says so. It is idempotent — a second call returns the first call's row
@@ -233,12 +345,22 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
     inserted between this function's check and its INSERT, is returned
     untouched.
     """
+    payload_keys = sorted(str(k) for k in (payload or {}))
     uid = str(user_id).strip() if user_id is not None else ""
     if not uid or uid.lower() in ("none", "null"):
-        logger.error("ensure_shadow_user called with no user id (payload=%r)", payload)
+        logger.error(
+            "ensure_shadow_user called with no user id (payload_keys=%s)",
+            ",".join(payload_keys),
+        )
         return None
 
-    from stapel_core.django.jwt.utils import _deactivated, _tombstoned
+    from stapel_core.django.jwt.utils import (
+        ShadowUserConflict,
+        _count_identity_conflict,
+        _deactivated,
+        _tombstoned,
+        shadow_identity_conflict_mode,
+    )
 
     consumer_mode = _create_users_from_token()
 
@@ -279,6 +401,11 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
         )
         return None
 
+    if shadow_refusal_cached("event", uid):
+        _count_identity_conflict(shadow_identity_conflict_mode(), "refused_cached")
+        logger.debug("ensure_shadow_user: %s refused from memory", uid)
+        return None
+
     data = dict(payload or {})
     for field in _PRIVILEGE_FIELDS:
         data.pop(field, None)
@@ -301,14 +428,28 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
 
     try:
         user = create_shadow_row(uid, identity)
+    except ShadowUserConflict as exc:
+        held = getattr(exc, "held", [])
+        other_ids = getattr(exc, "other_ids", [])
+        mode = getattr(exc, "mode", shadow_identity_conflict_mode())
+        logger.error(
+            "shadow_identity_conflict user_id=%s mode=%s held_by_another=%s "
+            "other_id=%s outcome=refused error=%s path=event payload_keys=%s "
+            "hint=\"if both ids are one person: manage.py rekey_shadow_user "
+            "<other_id> %s\"",
+            uid, mode, ",".join(held) or "none", ",".join(other_ids) or "unknown",
+            type(exc).__name__, ",".join(payload_keys), uid,
+        )
+        _count_identity_conflict(mode, "refused")
+        remember_shadow_refusal("event", uid)
+        return None
     except Exception as exc:
         logger.error(
             "ensure_shadow_user: could not materialise the shadow row for "
-            "user %s from the event: %s: %s (payload=%r)",
+            "user %s from the event: %s (payload_keys=%s)",
             uid,
             type(exc).__name__,
-            exc,
-            payload,
+            ",".join(payload_keys),
             exc_info=True,
         )
         return None
@@ -317,4 +458,11 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
     return user
 
 
-__all__ = ["create_shadow_row", "ensure_shadow_user"]
+__all__ = [
+    "RESERVED_USERNAME_PREFIX",
+    "SHADOW_REFUSAL_TTL",
+    "create_shadow_row",
+    "ensure_shadow_user",
+    "forget_shadow_refusals",
+    "shadow_reserved_username",
+]

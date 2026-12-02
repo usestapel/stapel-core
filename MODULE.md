@@ -2398,48 +2398,118 @@ staff claim is still authoritative in that mode by construction.
 `ensure_shadow_user(user_id, payload)` is what an event handler calls before
 writing a row with a foreign key to `users`. It never goes through
 `get_or_create_user_from_jwt`, because that function syncs flags onto an
-existing row and re-keys rows on a username/email/phone collision. Its single
+existing row (and, under `rekey`, deletes rows on a collision). Its single
 write is `create_shadow_row(uid, identity)`: one INSERT with `is_staff`,
 `is_superuser` and `staff_roles` cleared. If the id was inserted by somebody
-else first, that row is returned untouched. A username held by another id
-gets the fallback name under `keep_both` (table below). Any other collision,
-or a username collision under `rekey`, raises `ShadowUserConflict` and
-deletes nothing.
-`ensure_shadow_user` reports that as `None` and logs it at ERROR. The tombstone
-and deactivation gates run first, and in authoritative mode it returns `None`.
+else first, that row is returned untouched; the id is re-read after every
+failed INSERT and before any refusal, so an account whose row exists is never
+refused. A username held by another id gets the reserved name under
+`keep_both` (table below). Any other collision, or a username collision under
+`rekey`, raises `ShadowUserConflict` and deletes nothing. `ensure_shadow_user`
+reports that as `None`. The tombstone and deactivation gates run first, and in
+authoritative mode it returns `None`.
 
 **Token-seam identity collisions** (`STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`,
 `django/jwt/utils.py`). The token seam, `get_or_create_user_from_jwt`, inserts
-first. This setting decides what happens when that INSERT collides with
-ANOTHER local id's username, email or phone. It applies to every caller of
-the seam, including event projections that apply issuer claims through it.
+first, with every claim (phone included) in one savepoint. This setting
+decides what happens when that INSERT collides with ANOTHER local id's
+username, email or phone. It applies to every caller of the seam, including
+event projections that apply issuer claims through it.
 
 | Collision with another id | token seam, `"keep_both"` (default) | token seam, `"rekey"` | event path (`ensure_shadow_user`), `"keep_both"` | event path, `"rekey"` |
 |---|---|---|---|---|
-| username | new row under `user_<uid hex12>` (`anon_…` for a guest); the other row untouched | other row deleted (with its cascades), re-created under the token's id | new row under the same fallback name; the other row untouched | `None`, nothing deleted |
-| fallback username also taken | `ShadowUserConflict`, nothing deleted | n/a | `None`, nothing deleted | n/a |
-| email or phone (host unique index) | `ShadowUserConflict`, nothing deleted | other row deleted and re-created | `None`, nothing deleted | `None`, nothing deleted |
-| primary key (first-contact race) | re-read and sync the winner's row | same | re-read, returned untouched | same |
+| username (compared after NFKC normalisation) | new row under `shadow_<32 hex of the id>` (guests too); the other row untouched | other row deleted (with its cascades), re-created under the token's id | new row under the same reserved name; the other row untouched | `None`, nothing deleted |
+| reserved name also held by another id | refused (`ShadowUserConflict`), nothing deleted | n/a | `None`, nothing deleted | n/a |
+| email or phone (host unique index) | refused, nothing deleted, no row left behind | email: other row deleted and re-created; phone: see below | `None`, nothing deleted | `None`, nothing deleted |
+| primary key (first-contact race, or the row appears while the seam decides) | re-read and sync the winner's row | same | re-read, returned untouched | same |
 
-The event path never deletes in either mode.
+The event path never deletes in either mode. Under `"rekey"` the token seam
+keeps its original order: the phone is written after the INSERT, outside its
+savepoint, so a phone held by another row leaves the new row in place without
+the phone and that request unauthenticated (inside a caller's transaction the
+failed UPDATE breaks that transaction, as it always did); the next request is a primary-key
+hit whose sync keeps the row's phone (see "A sync that collides").
 
-A `ShadowUserConflict` makes the seam return `None` with the refusal reason
+**The reserved name.** `shadow_` followed by the 32 hex digits of the id. The
+deterministic default for a payload without a username stays `user_<hex12>`
+(`anon_<hex12>` for a guest); the reserved name is used only when that name,
+or the payload's username, belongs to another row. `StapelUsernameValidator`
+refuses `shadow_<32 hex>` in any letter case, so an issuer that validates
+usernames with it cannot register one. Validators run on forms and
+serializers, not on `save()`, so existing rows are unaffected. An issuer
+that does not run the validator on registration can still hand out such a
+name; then the mirrored row is refused, not mis-assigned.
+
+**A refusal.** The token seam returns `None` with the reason
 `shadow row creation failed (ShadowUserConflict)`, so every authentication
-path answers "not authenticated", not a 500. Each collision logs one line with
-the stable key `shadow_identity_conflict`: ERROR for `outcome=refused`,
-WARNING for `outcome=fallback_username`. Each one also increments the counter
-`jwt_shadow_identity_conflict_total{mode,outcome}`. Usernames are not synced
-from tokens, so a row created under the fallback name stays under it, and the
-account's next request is a plain primary-key hit. An unknown value runs
-`keep_both` and fails the boot check `stapel_core.jwt.E003`. `"rekey"` reports
-`stapel_core.jwt.W003` (security-critical) at every boot.
+path answers "not authenticated", not a 500, and the caller's transaction
+stays usable. Each collision logs one line with the stable key
+`shadow_identity_conflict`: ERROR for `outcome=refused`, WARNING for
+`outcome=fallback_username`. The line carries the field names, `other_id=` (the
+holding row's primary key) and a hint naming `manage.py rekey_shadow_user`;
+it never carries an email, username or phone, and a conflict is logged
+without a traceback or database text (`ShadowUserConflict` is raised `from
+None`). Event log lines list the payload's keys, not its values. Every
+collision increments `jwt_shadow_identity_conflict_total{mode,outcome}`.
 
-A restored service database where the same person has an old local id is
-repaired explicitly, in consumer mode only:
-`manage.py rekey_shadow_user <old_id> <new_id>` lists the rows that would be
-deleted with the old row, per model. `--apply` moves the row: columns, groups
-and permissions are copied, and the delete runs inside `shadow_rekey`, so no
-tombstone is written. Cascaded rows are still deleted.
+A refused id is remembered per path (`token`, `event`) in the default cache for
+`SHADOW_REFUSAL_TTL` (300 s). Within that window a retry is refused without an
+INSERT and without a log line above DEBUG, counted as
+`outcome=refused_cached`. The memory is consulted only when no row exists, so
+a row that appears is a primary-key hit at once. `rekey_shadow_user` clears it
+for both ids; `stapel_core.django.users.shadow.forget_shadow_refusals(uid)`
+clears it by hand. An unreachable cache means the attempt is made.
+
+**A sync that collides.** If a token for an EXISTING row carries an email or
+phone another row holds under a host unique index, the save runs in a
+savepoint: the row keeps its stored value for the held columns, every other
+claim (staff flags and roles included) is written, the other row is never
+touched, and the request authenticates. One WARNING per id per 300 s
+(`outcome=kept_local_value path=sync`) names the fields and `other_id`.
+
+**Where the mode is checked.** `stapel_core.jwt.E003` (an unknown value; the
+seam runs `keep_both`) and `stapel_core.jwt.W003` (`"rekey"` is active) carry
+the tag `stapel_shadow_identity`, which is on the worker boot roster. Both
+are security-critical, so `SILENCED_SYSTEM_CHECKS` does not mute them. Under
+gunicorn/uvicorn E003 refuses the worker (`STAPEL_BOOT_GATES="enforce"`, the
+default) and W003 is logged once per worker process at ERROR with the key
+`shadow_identity_rekey_active`. `manage.py check` and `stapel_preflight`
+report both.
+
+**Repairing a restored database: `manage.py rekey_shadow_user OLD NEW`.** A
+service database restored from before an account's issuer id changed holds
+the person under OLD. Their first request with NEW meets OLD's username and,
+under `keep_both`, gets a second, empty row under NEW. Do not delete that row
+by hand: deleting a user row publishes a deletion tombstone, and the live
+account is then refused in every service. Run the command instead:
+
+```bash
+python manage.py rekey_shadow_user OLD NEW                                   # dry run
+python manage.py rekey_shadow_user OLD NEW --apply --merge-into-existing     # NEW has a row
+python manage.py rekey_shadow_user OLD NEW --apply                           # NEW has none
+```
+
+It re-points instead of deleting. In one transaction it creates NEW as a copy
+of OLD if NEW has no row, updates every foreign key, one-to-one and
+many-to-many row in this database that references OLD to reference NEW
+(CASCADE, PROTECT and SET_NULL alike), adds OLD's groups and permissions to
+NEW's, deletes OLD (by then referenced by nothing) without a tombstone, and
+gives NEW OLD's columns. Column rules: `id` from NEW; `date_joined` the earlier
+of the two; `last_login` the later; groups and permissions the union; every
+other column (username, email, phone, password hash, flags, names, profile)
+from OLD. It aborts with nothing changed, listing table, constraint and counts,
+when OLD and NEW both hold the same unique slot of a related table; it never
+drops either row. A relation that does not target the user's primary key, a
+related model whose primary key is the user link, an unmanaged model, or one
+routed to another database is reported as unsupported and aborts the move.
+Generic relations (content type + object id) are not foreign keys and are not
+moved. The dry run writes nothing and prints the per-relation counts, the
+collisions and anything unsupported. It refuses: issuer mode, ids that are
+not valid ids, the same id twice, a missing OLD, an existing NEW without
+`--merge-into-existing`, and a NEW that is tombstoned, deactivated at the
+issuer or inactive here unless `--force-lifecycle` is given. **It re-points
+rows in THIS service's database only; every service that holds the person
+under OLD runs it.**
 
 ### OAuth providers & audience verification (`oauth.py`)
 
