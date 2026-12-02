@@ -535,7 +535,8 @@ def _ids(findings):
 
 class TestBootChecks:
     def test_clean(self, accept):
-        assert check_delegation_settings() == []
+        # Only the access-record advisory: ACCEPT without ACCESS_TOPIC.
+        assert _ids(check_delegation_settings()) == ["stapel_core.delegation.W003"]
 
     def test_default_is_clean(self):
         assert check_delegation_settings() == []

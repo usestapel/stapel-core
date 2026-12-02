@@ -1,0 +1,248 @@
+"""Access records for delegated requests.
+
+:class:`DelegationAccessMiddleware` publishes one event, after the response,
+for every request that was admitted under a delegated token and for every
+delegated request refused 403 by scope. A 401 (the token did not verify)
+publishes nothing: there is no verified connection to attribute it to.
+
+The event holds identifiers only::
+
+    {"event_id": "<uuid4>", "occurred_at": "<iso8601 UTC>", "service": "<name>",
+     "connection_id": "<sid>", "actor": "<act.sub>", "user_id": "<id>",
+     "jti": "<jti>", "method": "GET", "route": "<resolver view_name>",
+     "path_params": {"<kwarg>": "<uuid>" | <int>},
+     "query": {"<allow-listed key>": "<uuid>" | <int>}, "status": 200}
+
+* ``path_params``: URL kwargs whose value is a UUID or an integer; any other
+  value is dropped.
+* ``query``: only keys listed in ``STAPEL_DELEGATION["ACCESS_QUERY_KEYS"]``,
+  each with exactly one UUID or integer value. Never a search text, a body or
+  a header.
+
+It is published with ``stapel_core.bus.publish`` directly, not through the
+outbox: a delegated request writes nothing to the service's database. Any
+failure is swallowed, counted as
+``stapel_delegation_access_total{outcome="dropped"}`` and logged at WARNING at
+most once a minute; the response is never changed. Delivery is therefore
+at-most-once, and the consumer must treat ``event_id`` as its idempotency key.
+
+Settings (``STAPEL_DELEGATION``): ``ACCESS_TOPIC`` (default ``None``: nothing
+is published) and ``ACCESS_QUERY_KEYS`` (default ``[]``).
+"""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+from .delegation import (
+    _REFUSED_ATTR,
+    _REQUEST_ATTR,
+    Delegation,
+    delegation_settings,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ACCESS_EVENT_TYPE",
+    "ACCESS_METRIC",
+    "DelegationAccessMiddleware",
+    "access_event",
+    "access_topic",
+    "record_access",
+]
+
+#: ``Event.event_type`` of an access record.
+ACCESS_EVENT_TYPE = "delegation.access"
+
+#: Counter of access records by ``outcome`` (``published`` / ``dropped``).
+ACCESS_METRIC = "stapel_delegation_access_total"
+
+#: Seconds one "access record dropped" WARNING stands for.
+DROP_LOG_WINDOW_SECONDS = 60.0
+
+#: Longest integer an access record carries, in digits.
+_MAX_INT_DIGITS = 18
+
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_INT_RE = re.compile(r"-?[0-9]{1,%d}" % _MAX_INT_DIGITS)
+
+
+def access_topic() -> Optional[str]:
+    """The configured topic, or ``None`` when access records are off."""
+    topic = delegation_settings.ACCESS_TOPIC
+    return topic if isinstance(topic, str) and topic.strip() else None
+
+
+def _query_keys() -> tuple:
+    keys = delegation_settings.ACCESS_QUERY_KEYS
+    if isinstance(keys, str) or not isinstance(keys, (list, tuple, set, frozenset)):
+        return ()
+    return tuple(k for k in keys if isinstance(k, str) and k)
+
+
+def _identifier(value: Any):
+    """*value* as a UUID string or an int, or ``None`` when it is neither."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, int):
+        return value if len(str(abs(value))) <= _MAX_INT_DIGITS else None
+    if isinstance(value, str):
+        if _UUID_RE.fullmatch(value):
+            return value.lower()
+        if _INT_RE.fullmatch(value):
+            return int(value)
+    return None
+
+
+def _path_params(request) -> Dict[str, Any]:
+    match = getattr(request, "resolver_match", None)
+    kwargs = getattr(match, "kwargs", None) or {}
+    out = {}
+    for name, value in kwargs.items():
+        found = _identifier(value)
+        if found is not None:
+            out[str(name)] = found
+    return out
+
+
+def _query(request) -> Dict[str, Any]:
+    out = {}
+    params = getattr(request, "GET", None)
+    if params is None:
+        return out
+    for key in _query_keys():
+        values = params.getlist(key)
+        if len(values) != 1:
+            continue
+        found = _identifier(values[0])
+        if found is not None:
+            out[key] = found
+    return out
+
+
+def _service() -> str:
+    from stapel_core.comm.config import service_name
+
+    return service_name()
+
+
+def _attributed(request, response) -> Optional[Delegation]:
+    """The delegation this response is to be recorded under, or ``None``."""
+    admitted = getattr(request, _REQUEST_ATTR, None)
+    if isinstance(admitted, Delegation):
+        return admitted
+    refused = getattr(request, _REFUSED_ATTR, None)
+    if isinstance(refused, Delegation) and getattr(response, "status_code", None) == 403:
+        return refused
+    return None
+
+
+def access_event(request, response, delegation: Delegation) -> dict:
+    """The access-record payload for *request* answered with *response*."""
+    match = getattr(request, "resolver_match", None)
+    return {
+        "event_id": str(uuid.uuid4()),
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "service": _service(),
+        "connection_id": delegation.session_id,
+        "actor": delegation.actor,
+        "user_id": delegation.user_id,
+        "jti": delegation.jti,
+        "method": request.method,
+        "route": getattr(match, "view_name", None) or "",
+        "path_params": _path_params(request),
+        "query": _query(request),
+        "status": int(response.status_code),
+    }
+
+
+class _DropLog:
+    """At most one WARNING per window for dropped access records."""
+
+    def __init__(self, window: float, clock=time.monotonic):
+        self.window = window
+        self.clock = clock
+        self._last: Optional[float] = None
+        self._suppressed = 0
+        self._lock = threading.Lock()
+
+    def report(self, exc: BaseException) -> bool:
+        now = self.clock()
+        with self._lock:
+            if self._last is not None and now - self._last < self.window:
+                self._suppressed += 1
+                return False
+            suppressed, self._suppressed, self._last = self._suppressed, 0, now
+        logger.warning(
+            "delegated access record dropped (%s: %s)%s",
+            type(exc).__name__, exc,
+            f" [{suppressed} more dropped in the previous window]" if suppressed else "",
+        )
+        return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._last, self._suppressed = None, 0
+
+
+_drop_log = _DropLog(DROP_LOG_WINDOW_SECONDS)
+
+
+def _count(outcome: str) -> None:
+    from stapel_core.observability.metrics import counter
+
+    counter(
+        ACCESS_METRIC, labels={"outcome": outcome},
+        description="Delegated access records by outcome (published, dropped).",
+    )
+
+
+def record_access(request, response) -> None:
+    """Publish the access record for this request, if it needs one. Never raises."""
+    try:
+        topic = access_topic()
+        if topic is None:
+            return
+        delegation = _attributed(request, response)
+        if delegation is None:
+            return
+        from stapel_core.bus import Event, publish
+
+        payload = access_event(request, response, delegation)
+        publish(topic, Event(
+            event_type=ACCESS_EVENT_TYPE,
+            service=payload["service"],
+            payload=payload,
+            event_id=payload["event_id"],
+            key=delegation.session_id,
+        ))
+    except Exception as exc:
+        try:
+            _count("dropped")
+            _drop_log.report(exc)
+        except Exception:  # the record is best-effort all the way down
+            pass
+        return
+    _count("published")
+
+
+class DelegationAccessMiddleware:
+    """Publish an access record after each delegated response (see the module)."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        record_access(request, response)
+        return response

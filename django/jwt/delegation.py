@@ -54,12 +54,18 @@ that has no request object (the workspace membership lookups in
 delegated request starts the next one clean. A stale value can only narrow
 access, never widen it.
 
+Access records. :class:`DelegationAccessMiddleware` (in
+``delegation_access``) publishes one event per admitted delegated request and
+per scope refusal when ``ACCESS_TOPIC`` is set.
+
 Settings (``STAPEL_DELEGATION``)::
 
     STAPEL_DELEGATION = {
         "ACCEPT": True,
         "SCOPES": {"files.read": {"paths": [r"/api/files", r"/api/files/[0-9a-f-]{36}"]}},
         "MAX_LIFETIME_SECONDS": 300,
+        "ACCESS_TOPIC": None,           # bus topic for access records; None = off
+        "ACCESS_QUERY_KEYS": [],        # query keys an access record may carry
     }
 """
 from __future__ import annotations
@@ -115,10 +121,18 @@ delegation_settings = AppSettings(
         "SCOPES": {},
         # Ceiling for minting (clamp) and for verifying (exp - iat).
         "MAX_LIFETIME_SECONDS": DEFAULT_MAX_LIFETIME_SECONDS,
+        # Bus topic for access records (DelegationAccessMiddleware); None
+        # publishes nothing.
+        "ACCESS_TOPIC": None,
+        # Query keys an access record may carry (UUID or integer values only).
+        "ACCESS_QUERY_KEYS": [],
     },
-    # Each key decides who may read what; none of them may come from a
-    # container's environment.
-    no_env=("ACCEPT", "SCOPES", "MAX_LIFETIME_SECONDS"),
+    # Each key decides who may read what, or what a record of it holds; none
+    # of them may come from a container's environment.
+    no_env=(
+        "ACCEPT", "SCOPES", "MAX_LIFETIME_SECONDS",
+        "ACCESS_TOPIC", "ACCESS_QUERY_KEYS",
+    ),
 )
 
 #: The only methods a delegated token may use. OPTIONS is left out on
@@ -128,6 +142,11 @@ DELEGATION_SAFE_METHODS = frozenset({"GET", "HEAD"})
 
 #: Attribute on the Django ``HttpRequest`` carrying the admitted delegation.
 _REQUEST_ATTR = "_stapel_delegation"
+
+#: Attribute on the Django ``HttpRequest`` carrying a verified delegation that
+#: was refused 403 by scope (method or path). Read by the access records only;
+#: nothing grants access on it.
+_REFUSED_ATTR = "_stapel_delegation_refused"
 
 #: The delegation the current request was admitted under. Set only by
 #: :func:`admit`; cleared at the start and the end of every request.
@@ -414,8 +433,10 @@ def admit(request, token: str):
     )
 
     if http.method not in DELEGATION_SAFE_METHODS:
+        _mark(http, _REFUSED_ATTR, delegation)
         _deny(f"method {http.method} is not read-only", http)
     if not path_allowed(_routed_path(http), scopes):
+        _mark(http, _REFUSED_ATTR, delegation)
         _deny(f"path outside scopes {list(scopes)}", http)
 
     user, reason = _stored_user(user_id)
@@ -513,3 +534,10 @@ def _clear_current(**kwargs) -> None:
 request_started.connect(_clear_current, dispatch_uid="stapel_delegation_clear_started")
 request_finished.connect(_clear_current, dispatch_uid="stapel_delegation_clear_finished")
 
+
+def __getattr__(name: str):
+    if name == "DelegationAccessMiddleware":
+        from .delegation_access import DelegationAccessMiddleware
+
+        return DelegationAccessMiddleware
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

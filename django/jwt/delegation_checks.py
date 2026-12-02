@@ -11,7 +11,20 @@ W001  a rule matches ``/``, the empty path or an arbitrary sentinel path
 W002  a scope name is empty or contains whitespace; tokens carry scopes as a
       space-separated list, so such a scope can never be granted.
 
-All five are security-critical: ``SILENCED_SYSTEM_CHECKS`` cannot hide them.
+All five above are security-critical: ``SILENCED_SYSTEM_CHECKS`` cannot hide
+them. ``E003`` also covers a malformed ``ACCESS_TOPIC`` / ``ACCESS_QUERY_KEYS``.
+
+Access records (ordinary checks, silenceable):
+
+E004  ``ACCESS_TOPIC`` is set and ``DelegationAccessMiddleware`` is not in
+      ``MIDDLEWARE``: the host asked for access records and gets none.
+E005  the middleware is in ``MIDDLEWARE`` and ``ACCESS_TOPIC`` is not set: it
+      records nothing.
+W003  ``ACCEPT`` is on and ``ACCESS_TOPIC`` is not set: delegated reads leave
+      no record. The library does not force one; the host decides.
+W004  ``ACCESS_TOPIC`` is set and the service has no name
+      (``STAPEL_COMM["SERVICE"]`` / ``SERVICE_NAME``): records carry an empty
+      ``service``.
 Catastrophic backtracking is NOT detected: rules are operator-trusted, and the
 admission path caps the routed path at 2048 characters.
 """
@@ -49,6 +62,13 @@ W002_SCOPE_NAME = declare_security_critical(
     "stapel_core.delegation.W002",
     "a delegated-token scope name can never be granted",
 )
+
+E004_NO_ACCESS_MIDDLEWARE = "stapel_core.delegation.E004"
+E005_NO_ACCESS_TOPIC = "stapel_core.delegation.E005"
+W003_NO_ACCESS_RECORDS = "stapel_core.delegation.W003"
+W004_NO_SERVICE_NAME = "stapel_core.delegation.W004"
+
+ACCESS_MIDDLEWARE_PATH = "stapel_core.django.jwt.delegation.DelegationAccessMiddleware"
 
 #: Paths no real rule should match; a rule that matches one matches anything.
 _SENTINEL_PATHS = (
@@ -141,6 +161,8 @@ def check_delegation_settings(app_configs=None, **kwargs):
             id=E003_BAD_SHAPE,
         ))
 
+    findings.extend(_access_record_findings())
+
     usable = [
         rule for rules in scope_rules().values() for rule in rules if _compiles(rule)
     ]
@@ -155,7 +177,91 @@ def check_delegation_settings(app_configs=None, **kwargs):
     return findings
 
 
+def _access_middleware_installed() -> bool:
+    from django.conf import settings
+    from django.utils.module_loading import import_string
+
+    from .delegation_access import DelegationAccessMiddleware
+
+    for entry in getattr(settings, "MIDDLEWARE", None) or ():
+        if entry in (ACCESS_MIDDLEWARE_PATH, "stapel_core.django.jwt.delegation_access."
+                     "DelegationAccessMiddleware"):
+            return True
+        try:
+            found = import_string(entry)
+        except Exception:
+            continue
+        if isinstance(found, type) and issubclass(found, DelegationAccessMiddleware):
+            return True
+    return False
+
+
+def _access_record_findings():
+    from .delegation import delegation_accepted, delegation_settings
+
+    findings = []
+    topic = delegation_settings.ACCESS_TOPIC
+    if topic is not None and (not isinstance(topic, str) or not topic.strip()):
+        findings.append(SecurityCriticalError(
+            f"STAPEL_DELEGATION['ACCESS_TOPIC'] is {topic!r}; it must be a "
+            "non-empty topic name or None.",
+            id=E003_BAD_SHAPE,
+        ))
+        topic = None
+    keys = delegation_settings.ACCESS_QUERY_KEYS
+    if not isinstance(keys, (list, tuple)) or not all(
+        isinstance(k, str) and k for k in keys
+    ):
+        findings.append(SecurityCriticalError(
+            f"STAPEL_DELEGATION['ACCESS_QUERY_KEYS'] is {keys!r}; it must be a "
+            "list of query parameter names.",
+            id=E003_BAD_SHAPE,
+        ))
+
+    installed = _access_middleware_installed()
+    if topic and not installed:
+        findings.append(checks.Error(
+            "STAPEL_DELEGATION['ACCESS_TOPIC'] is set but "
+            "DelegationAccessMiddleware is not in MIDDLEWARE, so no access "
+            "record is ever published.",
+            hint=f"Add '{ACCESS_MIDDLEWARE_PATH}' to MIDDLEWARE.",
+            id=E004_NO_ACCESS_MIDDLEWARE,
+        ))
+    if installed and not topic:
+        findings.append(checks.Error(
+            "DelegationAccessMiddleware is in MIDDLEWARE but "
+            "STAPEL_DELEGATION['ACCESS_TOPIC'] is not set, so it records nothing.",
+            hint="Set ACCESS_TOPIC to the bus topic the access log consumes, "
+                 "or remove the middleware.",
+            id=E005_NO_ACCESS_TOPIC,
+        ))
+    if delegation_accepted() and not topic:
+        findings.append(checks.Warning(
+            "Delegated tokens are accepted and STAPEL_DELEGATION['ACCESS_TOPIC'] "
+            "is not set: delegated reads leave no access record.",
+            hint="Set ACCESS_TOPIC and add DelegationAccessMiddleware, or "
+                 "silence this check if the service keeps no such record.",
+            id=W003_NO_ACCESS_RECORDS,
+        ))
+    if topic:
+        from stapel_core.comm.config import service_name
+
+        if not service_name():
+            findings.append(checks.Warning(
+                "STAPEL_DELEGATION['ACCESS_TOPIC'] is set and this service has "
+                "no name, so its access records carry an empty 'service'.",
+                hint="Set SERVICE_NAME (or STAPEL_COMM['SERVICE']).",
+                id=W004_NO_SERVICE_NAME,
+            ))
+    return findings
+
+
 __all__ = [
+    "ACCESS_MIDDLEWARE_PATH",
+    "E004_NO_ACCESS_MIDDLEWARE",
+    "E005_NO_ACCESS_TOPIC",
+    "W003_NO_ACCESS_RECORDS",
+    "W004_NO_SERVICE_NAME",
     "E001_NO_RULES",
     "E002_BAD_RULE",
     "E003_BAD_SHAPE",
