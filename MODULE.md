@@ -3144,11 +3144,36 @@ whose job is printing the diagnosis could never print it.)
 
 `BOOT_GATE_TAGS` is an explicit allowlist, not "everything registered":
 `stapel_auth_backends`, `stapel_cors`, `stapel_conf`, `stapel_comm`,
-`stapel_bus`, `stapel_captcha`. DB-touching and
+`stapel_bus`, `stapel_captcha`, `stapel_check_guard`, `stapel_prodguard`,
+`stapel_storage`, `stapel_shadow_identity`, `stapel_delegation`. DB-touching and
 URLconf-resolving checks stay in `stapel_preflight` — a boot gate that needs
 the database up is a liveness probe, not a config gate. A project with a
 hand-rolled `MIDDLEWARE` that never picked up the middleware gets
 `stapel_core.boot.W002`.
+
+**A library's own checks at boot: `register_boot_gate_tag(tag, owner=...)`.**
+Call it from the library's `AppConfig.ready()`; the checks registered under
+`tag` then run in `BootGateMiddleware` (and `run_boot_gates()`) after core's,
+with the same enforce/warn/off semantics. The admission rule is core's:
+settings-only and DB-free. The database half is enforced: each contributed
+check runs with every connection refusing queries, and one that queries (even
+if it swallows the error) is reported as `stapel_core.boot.E001` naming the
+check, the tag and the owner, which refuses the worker under `enforce`. Not
+seen: a connection opened without a query, cache or network calls, and a
+raw DB-API cursor. A contribution only adds: `BOOT_GATE_TAGS` is a constant,
+a core tag is a no-op, and a tag core keeps off on purpose
+(`CORE_EXCLUDED_TAGS`) or a Django built-in tag raises `ValueError`. The same
+tag from several owners is one entry. A check carrying both a core and a
+contributed tag runs once. Readers: `boot_gate_tags()` (the whole roster) and
+`contributed_boot_gate_tags()` (`{tag: owners}`).
+
+```python
+class AcmeAuthConfig(AppConfig):
+    def ready(self):
+        from stapel_core.django.boot import register_boot_gate_tag
+        from . import checks  # registers @checks.register("acme_auth_boot")
+        register_boot_gate_tag("acme_auth_boot", owner="acme-auth")
+```
 
 `stapel_config` is deliberately absent: it resolves manifest-required keys out
 of `os.environ` alone (so a deployment whose secret arrives as

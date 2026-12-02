@@ -45,7 +45,8 @@ logger = logging.getLogger(__name__)
 #: Check tags run at worker boot.
 #:
 #: The roster is an explicit ALLOWLIST, never "everything registered", and the
-#: admission rule is: settings-only and DB-free. A boot gate that needs the
+#: admission rule is: settings-only and DB-free. Installed libraries add their
+#: own tags with :func:`register_boot_gate_tag`; they cannot remove these. A boot gate that needs the
 #: database up is not a config gate, it is a liveness probe wearing one —
 #: it would turn "Postgres is 3 seconds behind the app" into "the fleet
 #: refuses to start". DB-touching checks stay in ``stapel_preflight``.
@@ -118,6 +119,112 @@ BOOT_GATE_TAGS: tuple[str, ...] = (
     "stapel_delegation",
 )
 
+#: Tags core keeps OFF the roster on purpose (see the note above). A library
+#: cannot contribute them: each resolves URLconfs, walks models or views, or
+#: would start refusing deployments that boot today.
+CORE_EXCLUDED_TAGS = frozenset({
+    "stapel_mounts", "stapel_nav", "stapel_admin", "stapel_access",
+    "stapel_adoption", "stapel_cdn", "stapel_netintel", "stapel_secrets",
+    "stapel_templates", "stapel_blacklist", "stapel_config", "stapel_mandate",
+    "stapel_boot",
+})
+
+#: ``{tag: {owner, ...}}`` contributed by installed apps through
+#: :func:`register_boot_gate_tag`. Additive only: core's roster is a constant.
+_contributed: dict[str, set[str]] = {}
+
+E001_BOOT_CHECK_TOUCHED_DATABASE = "stapel_core.boot.E001"
+
+
+def register_boot_gate_tag(tag: str, *, owner: str) -> None:
+    """Run the checks registered under *tag* at worker boot, next to core's.
+
+    Call it from the contributing app's ``AppConfig.ready()``. The admission
+    rule is core's: every check under *tag* reads settings only and touches
+    no database. The boot gate enforces the database half: a contributed check
+    that runs a query while the gate runs it is reported as
+    ``stapel_core.boot.E001`` (which refuses the worker under ``enforce``),
+    naming the check, the tag and *owner*.
+
+    A contribution only adds: core's tags stay on the roster whatever is
+    registered. A core tag is already on it (no-op); a tag core keeps off on
+    purpose (:data:`CORE_EXCLUDED_TAGS`) or one of Django's own tags raises
+    ``ValueError``. The same tag from the same or another owner is idempotent.
+    """
+    if not isinstance(tag, str) or not tag.strip() or tag != tag.strip():
+        raise ValueError(f"boot-gate tag must be a non-empty string without surrounding spaces, got {tag!r}")
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError("register_boot_gate_tag needs owner= (the contributing app or library)")
+    if tag in BOOT_GATE_TAGS:
+        return
+    django_tags = {v for k, v in vars(checks.Tags).items() if not k.startswith("_")}
+    if tag in CORE_EXCLUDED_TAGS or tag in django_tags:
+        raise ValueError(
+            f"{tag!r} is kept off the boot roster on purpose (it is not settings-only "
+            "or DB-free); it cannot be contributed"
+        )
+    _contributed.setdefault(tag, set()).add(owner.strip())
+
+
+def contributed_boot_gate_tags() -> dict[str, tuple[str, ...]]:
+    """``{tag: (owner, ...)}`` for every contributed tag, sorted."""
+    return {tag: tuple(sorted(owners)) for tag, owners in sorted(_contributed.items())}
+
+
+def boot_gate_tags() -> tuple[str, ...]:
+    """The whole roster: :data:`BOOT_GATE_TAGS`, then contributed tags."""
+    return BOOT_GATE_TAGS + tuple(contributed_boot_gate_tags())
+
+
+class _DatabaseTouched(Exception):
+    pass
+
+
+def _run_contributed(tags) -> list:
+    """Run the checks under contributed *tags* that core's run did not cover,
+    each with every database connection refusing queries."""
+    from contextlib import ExitStack
+
+    from django.db import connections
+
+    wanted, core = set(tags), set(BOOT_GATE_TAGS)
+    owners = contributed_boot_gate_tags()
+    findings = []
+    for check in checks.registry.registry.get_checks():
+        check_tags = set(getattr(check, "tags", ()))
+        if not check_tags & wanted or check_tags & core:
+            continue
+        touched = []
+
+        def refuse(execute, sql, params, many, context, _touched=touched):
+            _touched.append(sql)
+            raise _DatabaseTouched()
+
+        try:
+            with ExitStack() as stack:
+                for alias in connections:
+                    stack.enter_context(connections[alias].execute_wrapper(refuse))
+                result = check(app_configs=None, databases=None)
+        except _DatabaseTouched:
+            result = []
+        if touched:
+            name = f"{getattr(check, '__module__', '?')}.{getattr(check, '__qualname__', check)}"
+            mine = sorted(check_tags & wanted)
+            by = sorted({o for t in mine for o in owners.get(t, ())})
+            findings.append(checks.Error(
+                f"Boot-gate check {name} (tag {', '.join(mine)}, contributed by "
+                f"{', '.join(by)}) queried the database. Checks on the worker boot "
+                "roster must read settings only and touch no database.",
+                hint="Move the check to a tag that is not on the boot roster "
+                     "(manage.py check and stapel_preflight still run it), or "
+                     "make it settings-only.",
+                id=E001_BOOT_CHECK_TOUCHED_DATABASE,
+            ))
+            continue
+        findings.extend(e for e in result if not e.is_silenced())
+    return findings
+
+
 #: Warnings on the roster that are logged at ERROR, once per worker process,
 #: with a stable key, because nothing else reads warnings under gunicorn.
 #: ``{check id: log key}``.
@@ -174,7 +281,10 @@ def run_boot_gates() -> list:
 
 
 def _roster_findings() -> list:
-    return checks.run_checks(tags=list(BOOT_GATE_TAGS))
+    findings = list(checks.run_checks(tags=list(BOOT_GATE_TAGS)))
+    if _contributed:
+        findings += _run_contributed(_contributed)
+    return findings
 
 
 def announce(findings) -> None:
@@ -317,12 +427,17 @@ __all__ = [
     "BOOT_ANNOUNCEMENTS_AT_WARNING",
     "BOOT_GATE_TAGS",
     "BOOT_GATES_SETTING",
+    "CORE_EXCLUDED_TAGS",
+    "E001_BOOT_CHECK_TOUCHED_DATABASE",
     "BootGateMiddleware",
     "MIDDLEWARE_PATH",
     "W001_BOOT_GATES_NOT_ENFORCED",
     "W002_BOOT_GATE_MIDDLEWARE_MISSING",
     "announce",
     "boot_gate_mode",
+    "boot_gate_tags",
+    "contributed_boot_gate_tags",
+    "register_boot_gate_tag",
     "format_findings",
     "check_boot_gate_middleware_installed",
     "check_boot_gates_enforced",
