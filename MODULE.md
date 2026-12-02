@@ -1210,6 +1210,8 @@ Class attributes a subclass sets:
   before a page exists both flags are `False` and both anchors `None`. Do not
   read `_has_next` or call `_anchor_of` from a host; a subclass that sets
   `_has_next`/`_has_prev`/`_items` itself is read correctly by the public API.
+  `page_items` (property) is the page just served, in display order, as a copy
+  (`[]` before a page exists); read it instead of `_items`.
 - **Malformed anchors are a 400** on the `anchor` field (DRF `ValidationError`,
   rendered by the error envelope as `error.400.field.invalid`): each part is
   converted by its model field before the query runs. A field the model does
@@ -1565,7 +1567,9 @@ public API sets `STAPEL_PUBLIC_API_SCHEMA=True`.
 Profile 2 (`contract.py`) binds error codes per operation from a static walk.
 Reaching DRF's generic lookup (`GenericAPIView.get_object`, the retrieve /
 update / destroy mixins, `get_object_or_404`) binds `error.404.not_found`;
-modules do not declare it with `@raises`.
+modules do not declare it with `@raises`. The walk remembers what it visited by
+function object, not by code object, so every function behind one
+`functools.wraps` decorator is followed (their wrappers share one code object).
 
 `@accepts_credentials(Credential(name, scheme), session=True, anonymous=False)`
 (handler or view class) declares a credential the operation checks in its own
@@ -1740,7 +1744,30 @@ first answer after an outage logs one INFO with the hidden total. The window is
 occurrence); the throttle is per process and holds at most 64 keys. `reason` is
 a bounded classification carried on the exception
 (`WorkspaceLookupUnavailable.reason`: `transport`, `path_skew`,
-`status_<code>`, `capability_call`); the message keeps ids and URLs.
+`status_<code>`, `capability_call`, `connectors_field`); the message keeps ids
+and URLs.
+
+**Delegated requests need the workspace's `connectors_allowed`.** While
+`current_delegation()` is set (a request admitted under a delegated token),
+`get_membership`, `require_role`, `require_capability` and the capability
+fallback require the boolean `connectors_allowed` in the workspaces answer
+(stapel-workspaces >= 0.42.0 sends it in the internal membership answer, 200
+and 404, and in `workspaces.check_capability`): `false` is "not a member" for
+that request; absent or not a bool is no verdict (`WorkspaceLookupUnavailable`
+with `reason="connectors_field"` under strict, `None` otherwise), so an older
+workspaces service fails closed for delegated reads. Delegated verdicts are
+cached for the same 30 s under their own keys,
+`workspaces:membership-delegated:v1:<ws>:<user>` and
+`workspaces:capability-delegated:v1:<ws>:<user>:<capability>`, as
+`{"v": 1, "role": <role or None>}`; any other value there is a miss. A
+different prefix rather than a suffix, so no id or capability string makes a
+first-party key equal a delegated one. First-party keys, values and behaviour
+are unchanged, and neither family is read for the other kind of request;
+`invalidate_membership_cache` drops both. Not covered: a process that answers
+membership in-process (`stapel_workspaces.permissions` in a monolith) does not
+go through these helpers; core consumes no batch Function
+(`check_memberships` / `check_capabilities`), and `workspaces.check_mandate` is
+workspace-agnostic and carries no switch.
 
 ### Silenced checks — `django/check_guard.py`
 
@@ -2651,14 +2678,21 @@ resource server that must never become the user.
 | `JWTCookieAuthentication` → `delegation.admit()` | the ONLY door. 401 unless `ACCEPT` is `True`; the token is in the `Authorization` header (scheme case-insensitive, any whitespace) with no JWT/session cookie beside it; claims `scope`/`act.sub`/`sid`/`user_id` are present; `exp - iat <= MAX_LIFETIME_SECONDS`; no `staff_roles` claim; every flag present is a real bool and none asserts staff/superuser/anonymous/inactive; and a local user row ALREADY exists that is none of those (plain lookup, plain truthiness) and whose `str(pk)` equals the `user_id` claim exactly (another spelling the primary key field would coerce is 401). A row under a reserved `shadow_<hex>` name is admitted like any other. The row is never written: no claim sync, no shadow-row creation (first contact is 401 in both modes), no re-key, no roles stamped on the request user. 403 `error.403.delegation_scope` unless the method is GET/HEAD and the path matches a scope rule. Success: `request.auth` is a `Delegation` |
 | Schema | `error.403.delegation_scope` is attached to operations (403, every method of a JWT-authenticated operation) only when the schema is generated with `ACCEPT` on; otherwise it is absent unless a view declares it with `@raises` |
 | `request_delegation(request)` / `is_read_only(request)` | readers for library code that must skip a write on a read path |
-| `stapel_core.delegation.E001/E002/E003`, `W001/W002` | boot checks, all on the worker boot gate (`BOOT_GATE_TAGS`): `ACCEPT` with no usable rule; a rule that does not compile; malformed settings; a rule that matches `/`, the empty path or any path (W001); a scope name with whitespace (W002). Security-critical (not silenceable) |
+| `current_delegation()` / `is_delegated()` | the same answer without a request object: a context variable set by `admit()` and cleared on `request_started` and `request_finished` (WSGI and ASGI, also after an exception; a streaming body is still served under it). `None`/`False` before DRF authentication ran. A stale value only narrows access. Code running in a thread or task the request spawned does not see it |
+| Workspace lookups | `stapel_core.django.workspaces` reads `current_delegation()`: a delegated verdict needs `connectors_allowed` from stapel-workspaces >= 0.42.0 (see "The workspace client answers three things") |
+| `DelegationAccessMiddleware` (`stapel_core.django.jwt.delegation`) | after the response, one bus event per admitted delegated request and per scope refusal (403); a 401 publishes nothing. Ids only: see "Access records" below |
+| `stapel_core.delegation.E001/E002/E003`, `W001/W002` | boot checks, all on the worker boot gate (`BOOT_GATE_TAGS`): `ACCEPT` with no usable rule; a rule that does not compile; malformed settings (also a malformed `ACCESS_TOPIC` / `ACCESS_QUERY_KEYS`); a rule that matches `/`, the empty path or any path (W001); a scope name with whitespace (W002). Security-critical (not silenceable) |
+| `stapel_core.delegation.E004/E005`, `W003/W004` | ordinary checks: `ACCESS_TOPIC` set without the middleware (E004) or the middleware without a topic (E005); `ACCEPT` on with no `ACCESS_TOPIC` (W003: the host decides, silence it if the service keeps no record); a topic with no service name (W004) |
 
 ```python
 STAPEL_DELEGATION = {
     "ACCEPT": True,                     # default False
     "SCOPES": {"files.read": {"paths": [r"/api/files", r"/api/files/[0-9a-f-]{36}"]}},
     "MAX_LIFETIME_SECONDS": 300,        # default 300
+    "ACCESS_TOPIC": "delegation.access",  # default None: no access records
+    "ACCESS_QUERY_KEYS": ["workspace_id"],  # default []: no query values
 }
+MIDDLEWARE += ["stapel_core.django.jwt.delegation.DelegationAccessMiddleware"]
 ```
 
 Path rules are matched with `re.fullmatch` against `request.path_info`, the
@@ -2680,6 +2714,27 @@ call site in the package and fails on a new one.
 Not guaranteed by the token: that an allowlisted GET never writes. That is a
 property of each view; library code with a lazy write on a read path checks
 `is_read_only(request)`.
+
+**Access records.** With `ACCESS_TOPIC` set, `DelegationAccessMiddleware`
+publishes with `stapel_core.bus.publish` (direct, not the outbox: a delegated
+request writes nothing) an `Event(event_type="delegation.access",
+key=<connection id>)` whose payload is:
+
+```json
+{"event_id": "<uuid4>", "occurred_at": "<iso8601 UTC>", "service": "<SERVICE_NAME>",
+ "connection_id": "<sid>", "actor": "<act.sub>", "user_id": "<id>", "jti": "<jti>",
+ "method": "GET", "route": "<resolver_match.view_name>",
+ "path_params": {"item_id": "<uuid>", "part": 7}, "query": {"workspace_id": "<uuid>"},
+ "status": 200}
+```
+
+`path_params` keeps URL kwargs whose value is a UUID or an integer (up to 18
+digits); `query` keeps only keys in `ACCESS_QUERY_KEYS` with exactly one UUID or
+integer value. Never a search text, a body or a header. A publish failure is
+swallowed, counted as `stapel_delegation_access_total{outcome="dropped"}`
+(successes as `outcome="published"`) and logged at WARNING at most once a
+minute; the response is never changed. Delivery is at-most-once; consumers
+deduplicate on `event_id`. The middleware is sync; under ASGI Django adapts it.
 
 ### OAuth providers & audience verification (`oauth.py`)
 

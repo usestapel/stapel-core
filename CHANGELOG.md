@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+Pre-1.0 minor. No migration, no new error code.
+
+### Upgrading
+
+1. **Delegated workspace reads need stapel-workspaces >= 0.42.0.** For a
+   request admitted under a delegated token, `get_membership`, `require_role`,
+   `require_capability` and the capability fallback now require the
+   workspace's `connectors_allowed` in the workspaces answer. An older
+   workspaces service does not send it, so those lookups **fail closed**:
+   `WorkspaceLookupUnavailable` (`reason="connectors_field"`, a 503 in
+   callers that map it) under `strict=True`, `None` otherwise. First-party
+   requests are unchanged against any workspaces version. Upgrade the
+   workspaces service before (or with) the services that accept delegated
+   tokens.
+2. **New check `stapel_core.delegation.W003`** when `STAPEL_DELEGATION["ACCEPT"]`
+   is on and `ACCESS_TOPIC` is not set. It is a warning and silenceable; a
+   deployment running `manage.py check --fail-level WARNING` sees it until it
+   either wires access records or silences it. E004/E005 are errors when the
+   topic and the middleware are configured without each other.
+
+### Added
+
+- `stapel_core.django.jwt.delegation.current_delegation()` and
+  `is_delegated()`: the delegation the current request was admitted under,
+  read from a context variable without a request object. Set by `admit()`,
+  cleared on `request_started` and `request_finished`.
+- Delegated workspace verdicts (`connectors_allowed: false` → not a member;
+  field absent → no verdict), cached under their own versioned keys
+  (`workspaces:membership-delegated:v1:…`, `workspaces:capability-delegated:v1:…`)
+  as `{"v": 1, "role": …}`; never shared with first-party verdicts.
+- `DelegationAccessMiddleware` and `STAPEL_DELEGATION["ACCESS_TOPIC"]` /
+  `["ACCESS_QUERY_KEYS"]`: one ids-only bus event per admitted delegated
+  request and per scope refusal; failures are swallowed and counted
+  (`stapel_delegation_access_total{outcome}`). Checks E004, E005, W003, W004;
+  E003 also covers the two new keys.
+- `AnchorPagination.page_items`: the page just served, as a public property
+  (`_items` keeps working).
+
+### Fixed
+
+- The OpenAPI error-code walk (`contract.py`) remembered visited functions by
+  code object, so of several functions wrapped by one `functools.wraps`
+  decorator only the first was followed and the others' error codes were
+  missing from the operation. It now keys by function object. Modules whose
+  operations reach two such functions gain the missing codes on their next
+  `make contract`.
+
 ## [0.100.0] — 2026-12-02
 
 Pre-1.0 minor: read this. Deployments in consumer mode change behaviour by

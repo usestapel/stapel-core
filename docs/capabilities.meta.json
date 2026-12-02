@@ -16,7 +16,7 @@
     {
       "name": "STAPEL_DELEGATION",
       "kind": "deploy_registry",
-      "summary": "Delegated tokens (read-only, scope-limited, short-lived): ACCEPT opts a service in (default off), SCOPES maps scope -> path regexes (re.fullmatch on path_info), MAX_LIFETIME_SECONDS (300). GET/HEAD via the Authorization header only."
+      "summary": "Delegated tokens (read-only): ACCEPT (default off); SCOPES = scope -> path regexes; MAX_LIFETIME_SECONDS (300); GET/HEAD via Authorization only. ACCESS_TOPIC + DelegationAccessMiddleware: ids-only access records; current_delegation() needs no request."
     },
     {
       "name": "AUTH_USER_MODEL",
