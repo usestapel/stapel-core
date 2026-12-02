@@ -119,3 +119,27 @@ class TestSubclassThatSetsTheFlagsItself:
         p.paginate_queryset(None, None)
         assert p.has_next is True and p.has_prev is False
         assert p.next_anchor() == 7 and p.prev_anchor() is None
+
+
+class TestPageItems:
+    def test_empty_before_paginating(self):
+        assert JoinedPagination().page_items == []
+
+    @pytest.mark.parametrize("direction", ["next", "prev", "center"])
+    def test_is_the_page_just_served(self, users, direction):
+        _, first = _page(users, limit=2)
+        anchor = JoinedPagination()
+        anchor.paginate_queryset(users, _request(limit=2))
+        params = {"limit": 2}
+        if direction != "next":
+            params.update(anchor=anchor.next_anchor(), direction=direction)
+        paginator, items = _page(users, **params)
+        assert paginator.page_items == items
+        # The private name keeps working and agrees.
+        assert paginator._items == items
+
+    def test_is_a_copy(self, users):
+        paginator, items = _page(users, limit=2)
+        paginator.page_items.clear()
+        assert paginator.page_items == items
+        assert paginator.next_anchor() is not None

@@ -389,6 +389,14 @@ class AnchorPagination(BasePagination):
     # runs there is no page: both flags are ``False`` and both anchors ``None``.
 
     @property
+    def page_items(self) -> List[Any]:
+        """The rows of the last page paginated, in display order; ``[]`` before.
+
+        A copy: changing it changes neither the page nor its anchors.
+        """
+        return list(getattr(self, '_items', None) or ())
+
+    @property
     def has_next(self) -> bool:
         """Is there a page after the last one paginated?"""
         return bool(getattr(self, '_has_next', False))
