@@ -571,8 +571,9 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
     """
     pk = user_data.get("user_id")
 
-    # Staff status sync-down (admin-suite AS-2, c.3).
-    updated = False
+    # Staff status sync-down (admin-suite AS-2, c.3). ``changed`` lists the
+    # columns this sync writes; only those are saved (see below).
+    changed: list[str] = []
     create_from_jwt = _create_users_from_token()
 
     if create_from_jwt:
@@ -584,10 +585,10 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
         jwt_is_superuser = bool(user_data.get("is_superuser", False))
         if user.is_staff != jwt_is_staff:
             user.is_staff = jwt_is_staff
-            updated = True
+            changed.append("is_staff")
         if user.is_superuser != jwt_is_superuser:
             user.is_superuser = jwt_is_superuser
-            updated = True
+            changed.append("is_superuser")
         # Roles: REPLACE only when the claim is present. Absence =
         # pre-AS-2 token = no information: never grant and never revoke
         # from silence (no downgrade AND no upgrade by an old token).
@@ -595,7 +596,7 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
             claim_roles = [str(r) for r in (user_data.get("staff_roles") or [])]
             if list(user.staff_roles or []) != claim_roles:
                 user.staff_roles = claim_roles
-                updated = True
+                changed.append("staff_roles")
         # Account lifecycle is NOT synced from the claim, in either
         # direction (0.43.0). A token carries the lifecycle state of the
         # moment it was minted and asserts it for the rest of its life,
@@ -620,30 +621,34 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
     jwt_email = user_data.get("email")
     if jwt_email and user.email != jwt_email:
         user.email = jwt_email
-        updated = True
+        changed.append("email")
 
     # Sync is_anonymous, auth_type, phone from JWT
     if hasattr(user, "is_anonymous") and "is_anonymous" in user_data:
         if user.is_anonymous != user_data["is_anonymous"]:
             user.is_anonymous = user_data["is_anonymous"]
-            updated = True
+            changed.append("is_anonymous")
     if hasattr(user, "auth_type") and "auth_type" in user_data:
         if user.auth_type != user_data["auth_type"]:
             user.auth_type = user_data["auth_type"]
-            updated = True
+            changed.append("auth_type")
     jwt_phone = user_data.get("phone") or None
     if jwt_phone and hasattr(user, "phone") and user.phone != jwt_phone:
         user.phone = jwt_phone
-        updated = True
+        changed.append("phone")
 
-    if updated:
-        # In a savepoint: an email or phone another local row holds under a
-        # host unique index must not poison the caller's transaction.
+    if changed:
+        # Only the columns this sync changed: the instance was read at the
+        # start of the request, and a full-row save would write its stale
+        # copy of every other column over whatever was written since (a
+        # merge by rekey_shadow_user, an admin edit). In a savepoint: an
+        # email or phone another local row holds under a host unique index
+        # must not poison the caller's transaction.
         try:
             with transaction.atomic():
-                user.save()
+                user.save(update_fields=_with_auto_now(user, changed))
         except IntegrityError:
-            _sync_keeping_local_identity(user, user_data)
+            _sync_keeping_local_identity(user, user_data, changed)
         else:
             logger.info(f"Updated user from JWT: {pk}")
 
@@ -658,7 +663,17 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
 _SYNC_IDENTITY_COLUMNS = ("email", "phone")
 
 
-def _sync_keeping_local_identity(user, user_data: Dict[str, Any]) -> None:
+def _with_auto_now(user, columns) -> list[str]:
+    """*columns* plus the model's ``auto_now`` columns (``updated_at``), which
+    ``update_fields`` would otherwise leave untouched."""
+    auto = [
+        f.name for f in user._meta.concrete_fields
+        if getattr(f, "auto_now", False) and f.name not in columns
+    ]
+    return list(dict.fromkeys(columns)) + auto
+
+
+def _sync_keeping_local_identity(user, user_data: Dict[str, Any], changed=()) -> None:
     """A sync collided on a value another local row holds.
 
     The row keeps its stored email and phone, every other claim (staff flags
@@ -675,23 +690,27 @@ def _sync_keeping_local_identity(user, user_data: Dict[str, Any]) -> None:
     wanted = {c: getattr(user, c) for c in columns}
     held = _holders(User, user.pk, wanted)
     stored = User._base_manager.filter(pk=user.pk).values(*columns).first() or {}
-    for column in (c for c in columns if c in held) if held else columns:
+    kept = [c for c in columns if c in held] if held else columns
+    for column in kept:
         setattr(user, column, stored.get(column))
+    remaining = [c for c in changed if c not in kept]
     try:
-        with transaction.atomic():
-            user.save()
+        if remaining:
+            with transaction.atomic():
+                user.save(update_fields=_with_auto_now(user, remaining))
     except IntegrityError:
         # Still colliding on something unattributed: write the privilege
-        # claims alone (a demotion must land) and keep every stored value.
-        concrete = {f.attname for f in User._meta.concrete_fields}
+        # claims this sync changed, alone (a demotion must land), and keep
+        # every stored value.
         privileges = {
             name: getattr(user, name)
             for name in ("is_staff", "is_superuser", "staff_roles")
-            if name in concrete
+            if name in changed
         }
         user.refresh_from_db()
-        with transaction.atomic():
-            User._base_manager.filter(pk=user.pk).update(**privileges)
+        if privileges:
+            with transaction.atomic():
+                User._base_manager.filter(pk=user.pk).update(**privileges)
         for name, value in privileges.items():
             setattr(user, name, value)
     mode = shadow_identity_conflict_mode()
