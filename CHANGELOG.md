@@ -5,6 +5,18 @@
 Pre-1.0 minor: read this. Deployments in consumer mode change behaviour by
 default (see the first section below).
 
+### Fixed — validated access-token claims carry `exp` and `iat`
+
+`jwt_provider.validate_token` stripped `exp` and `iat` from the claims it
+returned. As a result `scope["stapel_claims"]` had no expiry, and a socket
+consumer that closes on `stapel_claims["exp"]` never closed. stapel-realtime
+treats a missing `exp` as "not expired". The claims now carry both, as the
+integers in the verified payload, on every path through `validate_token`:
+HTTP middleware, the DRF class, the auth backend, the Channels handshake and
+`request_token_claims()`. No existing key changes, and `jti`/`token_type`
+stay stripped. A token minted from these claims gets fresh `exp`/`iat`,
+because minting overwrites both. Refresh-token validation is unchanged.
+
 ### Changed — the token seam never deletes another account's row (`STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`)
 
 When a mirrored row's INSERT collided with another local id's username,

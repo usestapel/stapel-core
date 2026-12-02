@@ -2221,6 +2221,13 @@ layer and reads the same list, so the two verdicts agree by construction;
 consumers should delegate to `ws_origin.websocket_origin_allowlist()` and
 `ws_origin.cookie_websocket_auth_reachable()` rather than re-read settings.
 
+**`scope["stapel_claims"]` carries `exp` and `iat`.** These are integers,
+copied from the verified payload by `jwt_provider.validate_token`, so a socket
+consumer can close itself when the credential it was admitted with expires.
+`jti` and `token_type` stay stripped. Minting overwrites `exp`/`iat`, so a
+token built from these claims gets its own. Core has no claims-based expiry
+helper; the `is_token_expired`/`is_near_expiry` helpers take the token string.
+
 **The sweep behind that fix** (`tests/test_ws_credential_sweep.py`, 0.44.2)
 proves what the per-case tests cannot — the *absence* of a second door, which
 is the half that let the original defect live for months. It asserts that

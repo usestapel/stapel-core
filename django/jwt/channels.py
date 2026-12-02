@@ -16,7 +16,8 @@ request:
                                already carrying the transient staff-roles claim
                                stamped by ``get_or_create_user_from_jwt``.
 * ``scope["stapel_claims"]`` — the validated token payload dict (the same dict
-                               HTTP auth derives ``request.user`` from).
+                               HTTP auth derives ``request.user`` from),
+                               including ``exp`` and ``iat`` as integers.
 
 On failure — missing, malformed, expired, blacklisted token, unknown/banned
 user, or any error during validation — the connection is **rejected before

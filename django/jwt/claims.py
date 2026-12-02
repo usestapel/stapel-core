@@ -53,8 +53,8 @@ def request_token_claims(request) -> Optional[Dict[str, Any]]:
 
     ``None`` when the request is not authenticated, carries no valid access
     token, or its token speaks for someone other than ``request.user``.
-    Registered claims (``exp``, ``iat``, ``jti``, ``token_type``) are not
-    included. Computed once per request.
+    ``exp`` and ``iat`` are included as integers; ``jti`` and
+    ``token_type`` are not. Computed once per request.
     """
     user = getattr(request, "user", None)
     if user is None or not getattr(user, "is_authenticated", False):

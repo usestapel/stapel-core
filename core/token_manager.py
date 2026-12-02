@@ -166,7 +166,14 @@ class TokenManager:
         if self._revoked(payload):
             return None
 
-        return self.jwt_handler.extract_user_data(payload)
+        user_data = self.jwt_handler.extract_user_data(payload)
+        # A long-lived consumer (a WebSocket) never sees the token again and
+        # needs to know when the credential it was admitted with expires.
+        # Minting overwrites both keys, so they never carry into a new token.
+        for claim in ("exp", "iat"):
+            if isinstance(payload.get(claim), (int, float)):
+                user_data[claim] = int(payload[claim])
+        return user_data
 
     def validate_refresh_token(self, refresh_token: str) -> Optional[Dict[str, Any]]:
         """
