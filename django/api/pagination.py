@@ -16,6 +16,7 @@ Usage:
         anchor_field = 'created_at'
         ordering = '-created_at'
 """
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 from rest_framework import serializers
 from rest_framework.exceptions import ErrorDetail
@@ -45,6 +46,21 @@ def _resolve_field(model, path: str):
     if getattr(field, 'is_relation', False):
         return None
     return field
+
+
+@dataclass(frozen=True)
+class AnchorPageState:
+    """Where the last :meth:`AnchorPagination.paginate_queryset` call left off.
+
+    The anchors are exactly what :meth:`AnchorPagination.get_paginated_response`
+    sends as ``next_anchor``/``prev_anchor``: opaque to the client, ``None``
+    when there is no page in that direction.
+    """
+
+    has_next: bool
+    has_prev: bool
+    next_anchor: Any
+    prev_anchor: Any
 
 
 class AnchorPagination(BasePagination):
@@ -365,25 +381,57 @@ class AnchorPagination(BasePagination):
         except (ValueError, TypeError):
             return self.page_size
 
+    # ── page state, for a host that builds its own answer ─────────────────
+    #
+    # Public readers of what ``paginate_queryset`` decided. A view that wraps
+    # the page in its own envelope (``{next_cursor, has_more}``) reads these
+    # instead of ``_has_next``/``_anchor_of``. Before ``paginate_queryset``
+    # runs there is no page: both flags are ``False`` and both anchors ``None``.
+
+    @property
+    def has_next(self) -> bool:
+        """Is there a page after the last one paginated?"""
+        return bool(getattr(self, '_has_next', False))
+
+    @property
+    def has_prev(self) -> bool:
+        """Is there a page before the last one paginated?"""
+        return bool(getattr(self, '_has_prev', False))
+
+    def next_anchor(self) -> Any:
+        """The anchor that fetches the next page (``direction=next``), or ``None``."""
+        items = getattr(self, '_items', None)
+        if not items or not self.has_next:
+            return None
+        return self._anchor_of(items[-1])
+
+    def prev_anchor(self) -> Any:
+        """The anchor that fetches the previous page (``direction=prev``), or ``None``."""
+        items = getattr(self, '_items', None)
+        if not items or not self.has_prev:
+            return None
+        return self._anchor_of(items[0])
+
+    def page_state(self) -> AnchorPageState:
+        """All four at once, as :meth:`get_paginated_response` sends them."""
+        return AnchorPageState(
+            has_next=self.has_next,
+            has_prev=self.has_prev,
+            next_anchor=self.next_anchor(),
+            prev_anchor=self.prev_anchor(),
+        )
+
     def get_paginated_response(self, data: List[Any]) -> Response:
         """
         Return paginated response with anchor metadata.
         """
-        next_anchor = None
-        prev_anchor = None
-
-        if self._items:
-            if self._has_next:
-                next_anchor = self._anchor_of(self._items[-1])
-            if self._has_prev:
-                prev_anchor = self._anchor_of(self._items[0])
-
+        state = self.page_state()
         return Response({
             'items': data,
-            'next_anchor': next_anchor,
-            'prev_anchor': prev_anchor,
-            'has_next': self._has_next,
-            'has_prev': self._has_prev,
+            'next_anchor': state.next_anchor,
+            'prev_anchor': state.prev_anchor,
+            'has_next': state.has_next,
+            'has_prev': state.has_prev,
             'count': len(data),
         })
 

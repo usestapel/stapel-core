@@ -1203,6 +1203,13 @@ Class attributes a subclass sets:
 - **Leave `tie_safe` off when the anchor column is unique** (an id, a gapless
   sequence): the plain value already identifies one row, and the anchor keeps
   its raw type (an integer stays an integer).
+- **A view with its own envelope** reads the page state through the public
+  API after `paginate_queryset`: `has_next`/`has_prev` (properties),
+  `next_anchor()`/`prev_anchor()`, or `page_state()` (an `AnchorPageState`
+  with all four). They return exactly what `get_paginated_response` sends;
+  before a page exists both flags are `False` and both anchors `None`. Do not
+  read `_has_next` or call `_anchor_of` from a host; a subclass that sets
+  `_has_next`/`_has_prev`/`_items` itself is read correctly by the public API.
 - **Malformed anchors are a 400** on the `anchor` field (DRF `ValidationError`,
   rendered by the error envelope as `error.400.field.invalid`): each part is
   converted by its model field before the query runs. A field the model does
