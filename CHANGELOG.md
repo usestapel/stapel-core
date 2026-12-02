@@ -54,6 +54,14 @@ replacing that row. An account whose email or phone matches another row
 under a unique index is refused at this service until the conflict is
 resolved.
 
+The event path follows the same setting, without ever deleting. Under
+`keep_both`, `ensure_shadow_user` and `create_shadow_row` create the row
+under the same fallback username when the payload's username belongs to
+another id. They log the same `shadow_identity_conflict` line and increment
+the same counter, with `outcome=fallback_username`. A taken fallback, or an
+email or phone collision, is still `None`. Under `rekey` the event path
+refuses a username collision (`None`), as in the section below.
+
 ### Added — `manage.py rekey_shadow_user <old_id> <new_id>`
 
 This is the explicit repair for a restored service database in which one
@@ -90,8 +98,9 @@ which is a sync and a re-key as well as a create. That caused two defects:
   at ERROR, which is its documented contract for "creation failed".
 
 Behaviour change for callers: an event whose username, email or phone
-belongs to another account now yields `None` instead of a row re-keyed to the
-event's id.
+belongs to another account no longer re-keys that account's row. A username
+collision gets the fallback name under `keep_both` (see above); anything else
+yields `None`.
 
 The token seam's non-pk collisions are covered in the section above.
 

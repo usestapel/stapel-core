@@ -91,3 +91,35 @@ def test_a_token_minted_from_validated_claims_gets_its_own_expiry(provider):
     assert payload["exp"] > time.time()
     assert payload["iat"] >= stale["iat"] + 7000
     assert provider.validate_token(fresh) is not None
+
+
+def _expired(scope, now):
+    """What a socket consumer's heartbeat does with the handshake claims."""
+    exp = (scope.get("stapel_claims") or {}).get("exp")
+    return exp is not None and float(exp) <= now
+
+
+def test_a_socket_admitted_with_a_token_sees_it_expire(provider):
+    access, _ = provider.create_tokens_from_data(_claims())
+    inner_scope = {}
+
+    async def inner(scope, receive, send):
+        inner_scope.update(scope)
+
+    async def receive():
+        return {"type": "websocket.connect"}
+
+    async def send(message):
+        pass
+
+    scope = {"type": "websocket", "query_string": b"",
+             "headers": [(b"authorization", f"Bearer {access}".encode())]}
+    with patch(
+        "stapel_core.django.jwt.utils.get_or_create_user_from_jwt",
+        lambda claims: SimpleNamespace(pk=claims["user_id"], is_authenticated=True),
+    ):
+        asyncio.run(ch.JWTAuthMiddleware(inner)(scope, receive, send))
+
+    exp = inner_scope["stapel_claims"]["exp"]
+    assert _expired(inner_scope, time.time()) is False
+    assert _expired(inner_scope, exp + 1) is True

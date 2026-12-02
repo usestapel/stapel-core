@@ -126,8 +126,17 @@ class TestALostRaceLeavesTheWinnerAlone:
         assert after["groups"] == ["Staff"]
 
 
+@pytest.fixture
+def rekey_mode():
+    """The event path refuses a username collision in "rekey" mode; in the
+    default "keep_both" it uses the fallback name
+    (tests/test_shadow_identity_conflict.py). It never deletes in either."""
+    with override_settings(STAPEL_JWT_SHADOW_IDENTITY_CONFLICT="rekey"):
+        yield
+
+
 @pytest.mark.django_db
-@pytest.mark.usefixtures("consumer_mode")
+@pytest.mark.usefixtures("consumer_mode", "rekey_mode")
 class TestACollisionDeletesNobody:
     def _other(self):
         other = User.objects.create_user(

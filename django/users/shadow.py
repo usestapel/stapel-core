@@ -125,7 +125,11 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
     """
     from django.contrib.auth import get_user_model
 
-    from stapel_core.django.jwt.utils import ShadowUserConflict
+    from stapel_core.django.jwt.utils import (
+        ShadowUserConflict,
+        _count_identity_conflict,
+        shadow_identity_conflict_mode,
+    )
 
     User = get_user_model()
     manager = User._default_manager
@@ -150,19 +154,50 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
         user.staff_roles = []
     user.set_unusable_password()
 
-    try:
+    def insert():
         with transaction.atomic(using=manager.db):
             user.save(force_insert=True, using=manager.db)
+
+    try:
+        insert()
+        return user
     except IntegrityError as exc:
         existing = manager.filter(pk=uid).first()
         if existing is not None:
             return existing
         held = _holders(User, uid, fields)
-        raise ShadowUserConflict(
-            f"shadow row for {uid} not inserted: "
-            f"{', '.join(held) or 'a constraint'} held by another account"
-        ) from exc
-    return user
+        collision = exc
+
+    fallback = _deterministic_username(uid, anonymous=bool(fields.get("is_anonymous")))
+    if (
+        "username" in held
+        and shadow_identity_conflict_mode() == "keep_both"
+        and fallback != user.username
+        and not manager.filter(username=fallback).exists()
+    ):
+        user.username = fallback
+        try:
+            insert()
+        except IntegrityError as retry:
+            existing = manager.filter(pk=uid).first()
+            if existing is not None:
+                return existing
+            collision = retry
+        else:
+            logger.warning(
+                "shadow_identity_conflict user_id=%s mode=keep_both "
+                "held_by_another=username outcome=fallback_username username=%s "
+                "path=event",
+                uid,
+                fallback,
+            )
+            _count_identity_conflict("keep_both", "fallback_username")
+            return user
+
+    raise ShadowUserConflict(
+        f"shadow row for {uid} not inserted: "
+        f"{', '.join(held) or 'a constraint'} held by another account"
+    ) from collision
 
 
 def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):

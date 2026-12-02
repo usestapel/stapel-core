@@ -2401,8 +2401,10 @@ writing a row with a foreign key to `users`. It never goes through
 existing row and re-keys rows on a username/email/phone collision. Its single
 write is `create_shadow_row(uid, identity)`: one INSERT with `is_staff`,
 `is_superuser` and `staff_roles` cleared. If the id was inserted by somebody
-else first, that row is returned untouched. A username/email/phone held by
-another id raises `ShadowUserConflict` and deletes nothing.
+else first, that row is returned untouched. A username held by another id
+gets the fallback name under `keep_both` (table below). Any other collision,
+or a username collision under `rekey`, raises `ShadowUserConflict` and
+deletes nothing.
 `ensure_shadow_user` reports that as `None` and logs it at ERROR. The tombstone
 and deactivation gates run first, and in authoritative mode it returns `None`.
 
@@ -2412,12 +2414,14 @@ first. This setting decides what happens when that INSERT collides with
 ANOTHER local id's username, email or phone. It applies to every caller of
 the seam, including event projections that apply issuer claims through it.
 
-| Collision with another id | `"keep_both"` (default) | `"rekey"` |
-|---|---|---|
-| username | new row under `user_<uid hex12>` (`anon_…` for a guest); the other row untouched | other row deleted (with its cascades), re-created under the token's id |
-| fallback username also taken | `ShadowUserConflict`, nothing deleted | n/a |
-| email or phone (host unique index) | `ShadowUserConflict`, nothing deleted | other row deleted and re-created |
-| primary key (first-contact race) | re-read and sync the winner's row | same |
+| Collision with another id | token seam, `"keep_both"` (default) | token seam, `"rekey"` | event path (`ensure_shadow_user`), `"keep_both"` | event path, `"rekey"` |
+|---|---|---|---|---|
+| username | new row under `user_<uid hex12>` (`anon_…` for a guest); the other row untouched | other row deleted (with its cascades), re-created under the token's id | new row under the same fallback name; the other row untouched | `None`, nothing deleted |
+| fallback username also taken | `ShadowUserConflict`, nothing deleted | n/a | `None`, nothing deleted | n/a |
+| email or phone (host unique index) | `ShadowUserConflict`, nothing deleted | other row deleted and re-created | `None`, nothing deleted | `None`, nothing deleted |
+| primary key (first-contact race) | re-read and sync the winner's row | same | re-read, returned untouched | same |
+
+The event path never deletes in either mode.
 
 A `ShadowUserConflict` makes the seam return `None` with the refusal reason
 `shadow row creation failed (ShadowUserConflict)`, so every authentication

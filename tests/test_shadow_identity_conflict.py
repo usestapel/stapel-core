@@ -34,6 +34,7 @@ from django.test.utils import CaptureQueriesContext
 from stapel_core.django.management.commands.rekey_shadow_user import (
     Command as RekeyShadowUser,
 )
+from stapel_core.django.users import ensure_shadow_user, shadow
 from stapel_core.django.jwt.utils import (
     get_or_create_user_from_jwt,
     resolve_jwt_user,
@@ -354,3 +355,141 @@ class TestRekeyShadowUserCommand:
                 pytest.raises(CommandError, match="consumer"):
             call_command(RekeyShadowUser(), old, str(uuid.uuid4()), "--apply")
         assert User.objects.filter(pk=old).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("consumer")
+class TestTheEventPathKeepsBoth:
+    """``ensure_shadow_user`` with a ``user.registered``-style payload."""
+
+    def _payload(self, uid, username="taken", email="new@example.com"):
+        return {"user_id": str(uid), "username": username, "email": email,
+                "auth_type": "email", "is_anonymous": False}
+
+    def test_a_held_username_falls_back_and_the_other_row_is_untouched(self, caplog):
+        other = _holder(is_staff=True)
+        before = _snapshot(other)
+        uid = uuid.uuid4()
+
+        with caplog.at_level(logging.WARNING), \
+                CaptureQueriesContext(connection) as ctx:
+            user = ensure_shadow_user(uid, self._payload(uid))
+
+        assert not _writes(ctx, ("DELETE", "UPDATE"))
+        assert _snapshot(other) == before
+        assert user is not None and str(user.pk) == str(uid)
+        stored = User.objects.get(pk=uid)
+        assert stored.username == _fallback(uid)
+        assert (stored.is_staff, stored.is_superuser) == (False, False)
+        assert any(
+            "shadow_identity_conflict" in r.getMessage()
+            and "outcome=fallback_username" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_the_second_call_writes_nothing(self):
+        _holder()
+        uid = uuid.uuid4()
+        assert ensure_shadow_user(uid, self._payload(uid)) is not None
+
+        with CaptureQueriesContext(connection) as ctx:
+            again = ensure_shadow_user(uid, self._payload(uid))
+
+        assert str(again.pk) == str(uid)
+        assert _writes(ctx) == []
+        assert ctx.captured_queries
+
+    def test_a_taken_fallback_is_a_conflict(self):
+        uid = uuid.uuid4()
+        first = _holder()
+        second = _holder(username=_fallback(uid), email="second@example.com")
+        snapshots = {pk: _snapshot(pk) for pk in (first, second)}
+
+        assert ensure_shadow_user(uid, self._payload(uid)) is None
+        assert {pk: _snapshot(pk) for pk in (first, second)} == snapshots
+        assert not User.objects.filter(pk=uid).exists()
+
+    def test_an_email_collision_is_a_conflict(self):
+        with connection.cursor() as cur:
+            cur.execute('CREATE UNIQUE INDEX users_email_uniq_t ON "users" (email)')
+        other = _holder(username="someone", email="shared@example.com")
+        before = _snapshot(other)
+        uid = uuid.uuid4()
+
+        assert ensure_shadow_user(
+            uid, self._payload(uid, username="fresh", email="shared@example.com")
+        ) is None
+        assert _snapshot(other) == before
+        with pytest.raises(Exception) as info:
+            shadow.create_shadow_row(
+                str(uid), {"username": "fresh", "email": "shared@example.com"}
+            )
+        assert type(info.value).__name__ == "ShadowUserConflict"
+
+    def test_rekey_mode_refuses_and_still_deletes_nothing(self):
+        other = _holder()
+        before = _snapshot(other)
+        uid = uuid.uuid4()
+        with override_settings(STAPEL_JWT_SHADOW_IDENTITY_CONFLICT="rekey"):
+            assert ensure_shadow_user(uid, self._payload(uid)) is None
+        assert _snapshot(other) == before
+        assert not User.objects.filter(pk=uid).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("consumer")
+class TestTheOtherAuthenticationPathsUnderAConflict:
+    @pytest.fixture(autouse=True)
+    def unique_email(self):
+        with connection.cursor() as cur:
+            cur.execute('CREATE UNIQUE INDEX users_email_uniq_t ON "users" (email)')
+
+    def test_the_auth_backend_authenticates_nobody(self, provider):
+        from stapel_core.django.jwt.backends import JWTAuthBackend
+
+        other = _holder(email="shared@example.com")
+        before = _snapshot(other)
+        access, _ = provider.create_tokens_from_data(
+            _claims(uuid.uuid4(), "fresh", email="shared@example.com")
+        )
+
+        assert JWTAuthBackend().authenticate(None, jwt_token=access) is None
+        assert _snapshot(other) == before
+
+    def test_the_socket_handshake_is_denied_4401(self, provider):
+        """The real ASGI middleware; the resolver runs in this thread so the
+        test transaction (and its unique index) is the one it sees."""
+        import asyncio
+        from unittest.mock import patch
+
+        from stapel_core.django.jwt import channels as ch
+
+        other = _holder(email="shared@example.com")
+        before = _snapshot(other)
+        access, _ = provider.create_tokens_from_data(
+            _claims(uuid.uuid4(), "fresh", email="shared@example.com")
+        )
+        sent, inner_called = [], []
+
+        async def inner(scope, receive, send):
+            inner_called.append(scope)
+
+        async def receive():
+            return {"type": "websocket.connect"}
+
+        async def send(message):
+            sent.append(message)
+
+        def in_thread(fn):
+            async def run(*args):
+                return fn(*args)
+            return run
+
+        scope = {"type": "websocket", "query_string": b"",
+                 "headers": [(b"authorization", f"Bearer {access}".encode())]}
+        with patch.object(ch, "database_sync_to_async", in_thread):
+            asyncio.run(ch.JWTAuthMiddleware(inner)(scope, receive, send))
+
+        assert inner_called == []
+        assert any(m.get("code") == 4401 for m in sent), sent
+        assert _snapshot(other) == before
