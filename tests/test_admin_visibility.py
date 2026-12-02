@@ -95,18 +95,25 @@ ADMIN_ENV = dict(
 
 
 def _ensure_tables(*models):
-    """Create tables of late-installed contrib apps (idempotent)."""
+    """Create tables of late-installed contrib apps; returns the ones it made."""
     existing = set(connection.introspection.table_names())
+    created = []
     for model in models:
         if model._meta.db_table not in existing:
             with connection.schema_editor() as editor:
                 editor.create_model(model)
+            created.append(model)
+    return created
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def _admin_tables(django_db_setup, django_db_blocker):
-    """LogEntry/Session tables — created once, outside any test transaction
-    (the SQLite schema editor refuses to run inside atomic())."""
+    """LogEntry/Session tables, created outside any test transaction (the
+    SQLite schema editor refuses to run inside atomic()) and dropped after
+    the module: the apps are not installed for the rest of the session, so a
+    transactional test's flush would not truncate django_admin_log, and
+    PostgreSQL refuses to truncate the user and content-type tables it
+    references."""
     with django_db_blocker.unblock():
         with override_settings(**ADMIN_ENV):
             # Late imports: these model classes only exist once their contrib
@@ -114,7 +121,12 @@ def _admin_tables(django_db_setup, django_db_blocker):
             from django.contrib.admin.models import LogEntry
             from django.contrib.sessions.models import Session
 
-            _ensure_tables(LogEntry, Session)
+            created = _ensure_tables(LogEntry, Session)
+    yield
+    with django_db_blocker.unblock():
+        with connection.schema_editor() as editor:
+            for model in reversed(created):
+                editor.delete_model(model)
 
 
 @pytest.fixture

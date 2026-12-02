@@ -118,3 +118,28 @@ def drop_eventstore_buffer():
         eventstore._buffer = None
         eventstore._backends.clear()
         eventstore._default_backend = None
+
+
+#: The skip reason every PostgreSQL-only test carries (``requires_postgres``
+#: in the shadow-user and first-contact suites). The CI job that sets
+#: STAPEL_TEST_DATABASE_URL runs them; tests/test_postgres_job_selection.py
+#: checks that every file carrying it is on that job's list.
+POSTGRES_ONLY_REASON = "needs a real Postgres"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """With STAPEL_TEST_DATABASE_URL set, a PostgreSQL-only test that skips
+    is an error: the PostgreSQL job cannot go green by not running them."""
+    outcome = yield
+    report = outcome.get_result()
+    if not report.skipped or not _os.environ.get("STAPEL_TEST_DATABASE_URL"):
+        return
+    longrepr = report.longrepr
+    reason = longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else str(longrepr)
+    if POSTGRES_ONLY_REASON in str(reason):
+        report.outcome = "failed"
+        report.longrepr = (
+            "a PostgreSQL-only test was skipped although STAPEL_TEST_DATABASE_URL "
+            f"is set: {reason}"
+        )

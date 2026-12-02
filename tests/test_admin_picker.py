@@ -92,20 +92,29 @@ PICKER_ENV = dict(
 
 def _ensure_tables(*models):
     existing = set(connection.introspection.table_names())
+    created = []
     for model in models:
         if model._meta.db_table not in existing:
             with connection.schema_editor() as editor:
                 editor.create_model(model)
+            created.append(model)
+    return created
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def _picker_tables(django_db_setup, django_db_blocker):
+    # Dropped after the module: see tests/test_admin_visibility.py.
     with django_db_blocker.unblock():
         with override_settings(**PICKER_ENV):
             from django.contrib.admin.models import LogEntry
             from django.contrib.sessions.models import Session
 
-            _ensure_tables(LogEntry, Session)
+            created = _ensure_tables(LogEntry, Session)
+    yield
+    with django_db_blocker.unblock():
+        with connection.schema_editor() as editor:
+            for model in reversed(created):
+                editor.delete_model(model)
 
 
 @pytest.fixture
