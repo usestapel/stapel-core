@@ -664,11 +664,11 @@ def _sync_keeping_local_identity(user, user_data: Dict[str, Any]) -> None:
     The row keeps its stored email and phone, every other claim (staff flags
     and roles above all) is still written, the other row is never touched,
     and the request authenticates. One WARNING per id per
-    ``SHADOW_REFUSAL_TTL`` names the fields and the holder's id.
+    ``shadow_refusal_ttl()`` seconds names the fields and the holder's id.
     """
     from django.core.cache import cache
 
-    from stapel_core.django.users.shadow import SHADOW_REFUSAL_TTL, _holders
+    from stapel_core.django.users.shadow import _holders, shadow_refusal_ttl
 
     User = type(user)
     columns = [c for c in _SYNC_IDENTITY_COLUMNS if hasattr(user, c)]
@@ -698,7 +698,7 @@ def _sync_keeping_local_identity(user, user_data: Dict[str, Any]) -> None:
     _count_identity_conflict(mode, "kept_local_value")
     try:
         first = cache.add(
-            f"stapel:shadow_sync_conflict:{user.pk}", 1, SHADOW_REFUSAL_TTL
+            f"stapel:shadow_sync_conflict:{user.pk}", 1, shadow_refusal_ttl()
         )
     except Exception:  # noqa: BLE001 — logging is the fallback
         first = True
@@ -713,7 +713,7 @@ def _sync_keeping_local_identity(user, user_data: Dict[str, Any]) -> None:
         )
 
 
-def _refuse_unless_present(User, pk, user_data, held, *, mode, fallback_taken=False):
+def _refuse_unless_present(User, pk, user_data, held, *, mode, reserved_holder=None):
     """Refuse the token, unless its row exists by now.
 
     The row is re-read first: a concurrent writer (an event handler, a
@@ -721,14 +721,14 @@ def _refuse_unless_present(User, pk, user_data, held, *, mode, fallback_taken=Fa
     request decided. That row is the account, so it is synced and returned
     like any primary-key hit. Otherwise the refusal is logged once at ERROR
     (field names and the holder's id, never values), counted, remembered for
-    ``SHADOW_REFUSAL_TTL`` seconds, and raised without the database's text.
+    ``shadow_refusal_ttl()`` seconds, and raised without the database's text.
     """
     from stapel_core.django.users.shadow import remember_shadow_refusal
 
     raced = User.objects.filter(pk=pk).first()
     if raced is not None:
         return _sync_user_from_jwt(raced, user_data)
-    fields = list(held) + (["fallback username"] if fallback_taken else [])
+    fields = list(held) + (["fallback username"] if reserved_holder is not None else [])
     other_ids = sorted(set(held.values()))
     logger.error(
         "shadow_identity_conflict user_id=%s mode=%s held_by_another=%s "
@@ -742,7 +742,12 @@ def _refuse_unless_present(User, pk, user_data, held, *, mode, fallback_taken=Fa
         pk,
     )
     _count_identity_conflict(mode, "refused")
-    remember_shadow_refusal("token", pk)
+    holders = dict(held)
+    if reserved_holder is not None:
+        from stapel_core.django.users.shadow import RESERVED_HOLDER
+
+        holders[RESERVED_HOLDER] = str(reserved_holder)
+    remember_shadow_refusal("token", pk, holders)
     conflict = ShadowUserConflict(
         f"shadow row for {pk} not inserted: "
         f"{', '.join(fields) or 'a constraint'} held by another account"
@@ -793,7 +798,7 @@ def _keep_both_on_identity_collision(
     """
     from stapel_core.django.users.shadow import (
         _holders,
-        _normalized_username,
+        _reserved_holder,
         shadow_reserved_username,
     )
 
@@ -803,12 +808,11 @@ def _keep_both_on_identity_collision(
         return _refuse_unless_present(User, pk, user_data, held, mode="keep_both")
 
     fallback = shadow_reserved_username(pk)
-    if (
-        fallback == _normalized_username(User, username)
-        or User.objects.filter(username=fallback).exclude(pk=pk).exists()
-    ):
+    reserved_holder = _reserved_holder(User.objects, pk, fallback)
+    if reserved_holder is not None:
         return _refuse_unless_present(
-            User, pk, user_data, held, mode="keep_both", fallback_taken=True
+            User, pk, user_data, held, mode="keep_both",
+            reserved_holder=reserved_holder,
         )
 
     try:
@@ -943,10 +947,24 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
             # and nothing is left behind; "rekey" keeps its original order.
             mode = shadow_identity_conflict_mode()
             legacy = mode == "rekey"
+            reserved_owner = None
             if not legacy:
-                from stapel_core.django.users.shadow import shadow_refusal_cached
+                from stapel_core.django.users.shadow import (
+                    _normalized_username,
+                    foreign_reserved_name,
+                    shadow_refusal_cached,
+                    shadow_reserved_username,
+                )
 
-                if shadow_refusal_cached("token", pk):
+                # Another id's reserved name is that id's, whether or not
+                # its row exists here yet: treated as a held username.
+                reserved_owner = foreign_reserved_name(
+                    _normalized_username(User, username), pk
+                )
+                if reserved_owner is not None:
+                    username = shadow_reserved_username(pk)
+                identity = {"username": username, "email": email, "phone": phone}
+                if shadow_refusal_cached("token", pk, identity):
                     _count_identity_conflict(mode, "refused_cached")
                     logger.debug("shadow row for %s refused from memory", pk)
                     reasons.append("shadow row creation failed (ShadowUserConflict)")
@@ -1087,6 +1105,10 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
 
             if legacy:
                 _finish_token_row(user, user_data, phone)
+            elif reserved_owner is not None:
+                from stapel_core.django.users.shadow import _log_foreign_reserved
+
+                _log_foreign_reserved(pk, reserved_owner, user.username, "token")
 
             # Auto-add staff users to Staff group
             if user.is_staff and not user.is_superuser:

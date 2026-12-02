@@ -178,60 +178,103 @@ class TestTheSameIdRacingPastAHeldUsername:
         assert _snapshot(holder) == before
 
 
+def _race(fns):
+    """Run *fns* in threads released together; ``(results, errors)``."""
+    out, errors = [None] * len(fns), []
+    barrier = threading.Barrier(len(fns))
+
+    def call(i, fn):
+        try:
+            connection.ensure_connection()
+            barrier.wait(timeout=10)
+            out[i] = fn()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=call, args=(i, f)) for i, f in enumerate(fns)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    return out, errors
+
+
+RACE_ROUNDS = 60
+RACE_SHAPES = ("tok+tok", "tok+evt", "evt+evt", "tok+evt-no-username", "tok+tok+evt+evt")
+
+
 @requires_postgres
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("outer_atomic", [False, True], ids=["autocommit", "atomic"])
 def test_token_and_event_on_one_id_with_a_held_username_postgres(outer_atomic):
-    rounds = 40
-    failures = []
+    """Tokens and events for ONE id race past a username another id holds
+    (a staff account). Every caller gets that id's row, the row is created
+    under the reserved name (or the default one for a username-less event),
+    it is staff only if a token said so, never superuser from an event, and
+    the holder is untouched. Two ids racing for one free name both land."""
+
+    def in_atomic(fn):
+        if not outer_atomic:
+            return fn
+
+        def inner():
+            with transaction.atomic():
+                got = fn()
+                User.objects.count()  # the caller's transaction is still usable
+                return got
+        return inner
+
+    stats = {}
     with override_settings(**CONSUMER):
-        for i in range(rounds):
-            name = f"held_{i}"
-            holder = _holder(username=name, email=f"h{i}@example.com")
-            uid = str(uuid.uuid4())
-            barrier = threading.Barrier(2)
-            results, errors = {}, []
+        for i in range(RACE_ROUNDS):
+            held = f"held_{i}"
+            holder = _holder(username=held, email=f"h{i}@example.com", is_staff=True)
+            for shape in RACE_SHAPES:
+                uid = uuid.uuid4()
 
-            def call(kind):
-                try:
-                    connection.ensure_connection()
-                    barrier.wait(timeout=10)
-                    with (transaction.atomic() if outer_atomic else _nullcontext()):
-                        if kind == "token":
-                            got = get_or_create_user_from_jwt(_claims(uid, name))
-                        else:
-                            got = ensure_shadow_user(uid, {"username": name})
-                        # The caller's transaction must still be usable.
-                        User.objects.filter(pk=uid).exists()
-                    results[kind] = got
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(repr(exc))
-                finally:
-                    connections.close_all()
+                def tok(uid=uid):
+                    return get_or_create_user_from_jwt(_claims(uid, held, is_staff=True))
 
-            threads = [threading.Thread(target=call, args=(k,)) for k in ("token", "event")]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=30)
-            clean = (
-                not errors
-                and all(results.get(k) is not None and str(results[k].pk) == uid
-                        for k in ("token", "event"))
-                and User.objects.filter(pk=uid).count() == 1
-                and User.objects.get(pk=holder).username == name
-            )
-            if not clean:
-                failures.append((i, errors, {k: getattr(v, "pk", v) for k, v in results.items()}))
-    assert not failures, f"{len(failures)}/{rounds} rounds not clean: {failures[:3]}"
+                def evt(uid=uid):
+                    return ensure_shadow_user(
+                        uid, {"username": held, "is_staff": True, "is_superuser": True})
 
+                def bare(uid=uid):
+                    return ensure_shadow_user(uid, {})
 
-class _nullcontext:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
+                fns = {"tok+tok": [tok, tok], "tok+evt": [tok, evt], "evt+evt": [evt, evt],
+                       "tok+evt-no-username": [tok, bare],
+                       "tok+tok+evt+evt": [tok, tok, evt, evt]}[shape]
+                out, errors = _race([in_atomic(f) for f in fns])
+                row = User.objects.filter(pk=uid).first()
+                kept = User.objects.get(pk=holder)
+                clean = (
+                    not errors
+                    and all(o is not None and str(o.pk) == str(uid) for o in out)
+                    and row is not None
+                    and row.username in (_reserved(uid), f"user_{uid.hex[:12]}")
+                    and kept.username == held and kept.is_staff
+                    and row.is_superuser is False
+                    and row.is_staff is shape.startswith("tok")
+                )
+                stats.setdefault(shape, []).append(
+                    None if clean else (errors[:1], row and (row.username, row.is_staff)))
+            a, b = uuid.uuid4(), uuid.uuid4()
+            name = f"same_{i}"
+            out, errors = _race([
+                in_atomic(lambda: get_or_create_user_from_jwt(_claims(a, name))),
+                in_atomic(lambda: ensure_shadow_user(b, {"username": name})),
+            ])
+            names = set(User.objects.filter(pk__in=[a, b]).values_list("username", flat=True))
+            stats.setdefault("two ids, one free name", []).append(
+                None if (not errors and all(o is not None for o in out) and len(names) == 2)
+                else errors[:1])
+    report = {shape: sum(r is not None for r in rounds) for shape, rounds in stats.items()}
+    failed = {shape: [r for r in rounds if r is not None][:2]
+              for shape, rounds in stats.items() if report[shape]}
+    assert not failed, f"unclean rounds per shape (of {RACE_ROUNDS}): {report}; {failed}"
 
 
 @pytest.mark.django_db
@@ -404,12 +447,14 @@ class TestARefusedIdRetrying:
         uid = str(uuid.uuid4())
         payload = {"username": "fresh", "email": "shared@example.com"}
         assert ensure_shadow_user(uid, payload) is None
-        User.objects.filter(pk=self.holder).update(email="moved@example.com")
-        assert ensure_shadow_user(uid, payload) is None  # still cached
+        assert shadow.shadow_refusal_cached("event", uid)
 
         shadow.forget_shadow_refusals(uid)
 
-        assert str(ensure_shadow_user(uid, payload).pk) == uid
+        assert not shadow.shadow_refusal_cached("event", uid)
+        with CaptureQueriesContext(connection) as ctx:
+            assert ensure_shadow_user(uid, payload) is None
+        assert len(_inserts(ctx)) == 1
 
     def test_the_fallback_outcome_is_counted(self, recorded_metrics):
         _holder(username="taken", email="other@example.com")

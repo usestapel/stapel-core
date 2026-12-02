@@ -48,17 +48,25 @@ username, the row is created under the reserved name
 ``shadow_<32 hex of the id>`` (``keep_both``, the default). Any other
 collision deletes nothing and raises :class:`ShadowUserConflict`.
 
-A refused id is remembered for :data:`SHADOW_REFUSAL_TTL` seconds in the
-default cache, per path (``token`` / ``event``): within that window a retry
-is refused without another INSERT and without another ERROR line. The memory
-is consulted only when there is no row, so a row that appears is returned at
-once; ``manage.py rekey_shadow_user`` and :func:`forget_shadow_refusals`
-clear it.
+A username of the reserved shape that is not the caller's OWN reserved name
+is treated as held by another account, so the row is created under the
+caller's own reserved name: no id can hold another id's reserved name here.
+
+A refused id is remembered for :func:`shadow_refusal_ttl` seconds (setting
+``STAPEL_JWT_SHADOW_REFUSAL_TTL``, default :data:`SHADOW_REFUSAL_TTL`) in the
+default cache, per path (``token`` / ``event``). The entry records which
+fields were held and by which id. A retry inside the window re-checks that
+with one primary-key query: while the holder still holds the value it is
+refused without an INSERT and without an ERROR line; once it does not, the
+entry is dropped and the retry proceeds. The memory is consulted only when
+there is no row, so a row that appears is returned at once;
+``manage.py rekey_shadow_user`` and :func:`forget_shadow_refusals` clear it.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from typing import Any, Mapping, Optional
 
@@ -77,8 +85,14 @@ _IDENTITY_FIELDS = ("email", "username", "phone", "auth_type")
 #: usernames with it cannot hand that name to anybody.
 RESERVED_USERNAME_PREFIX = "shadow_"
 
-#: Seconds a refused id is refused from memory, without a new INSERT.
-SHADOW_REFUSAL_TTL = 300
+#: Default seconds a refused id is refused from memory, without a new
+#: INSERT. ``STAPEL_JWT_SHADOW_REFUSAL_TTL`` overrides it; 0 turns it off.
+SHADOW_REFUSAL_TTL = 60
+
+_RESERVED_SHAPE = re.compile(r"shadow_[0-9a-f]{32}", re.IGNORECASE)
+
+#: Key of the reserved-name holder in a refusal's ``holders`` mapping.
+RESERVED_HOLDER = "reserved username"
 
 _REFUSAL_PATHS = ("token", "event")
 
@@ -112,6 +126,25 @@ def shadow_reserved_username(uid) -> str:
     return f"{RESERVED_USERNAME_PREFIX}{suffix}"
 
 
+def reserved_name_owner(username) -> Optional[str]:
+    """The id whose reserved name *username* is, or ``None`` when it does not
+    have the reserved shape (``shadow_<32 hex>``, any letter case)."""
+    if not username or not _RESERVED_SHAPE.fullmatch(str(username)):
+        return None
+    return str(uuid.UUID(str(username)[len(RESERVED_USERNAME_PREFIX):]))
+
+
+def foreign_reserved_name(username, uid) -> Optional[str]:
+    """The owning id when *username* is ANOTHER id's reserved name, else
+    ``None``. Compared after the caller has normalised the username."""
+    owner = reserved_name_owner(username)
+    if owner is None:
+        return None
+    if str(username).lower() == shadow_reserved_username(uid).lower():
+        return None
+    return owner
+
+
 def _is_uuid(value: Any) -> bool:
     try:
         uuid.UUID(str(value))
@@ -124,22 +157,110 @@ def _refusal_key(path: str, uid) -> str:
     return f"stapel:shadow_refused:{path}:{uid}"
 
 
-def shadow_refusal_cached(path: str, uid) -> bool:
-    """Was *uid* refused on *path* within the last :data:`SHADOW_REFUSAL_TTL`
-    seconds? An unreachable cache answers ``False``: the attempt is made."""
-    from django.core.cache import cache
+def shadow_refusal_ttl() -> int:
+    """Seconds a refusal is remembered: ``STAPEL_JWT_SHADOW_REFUSAL_TTL``, or
+    :data:`SHADOW_REFUSAL_TTL`. A value of 0 or less turns the memory off."""
+    from django.conf import settings
 
     try:
-        return bool(cache.get(_refusal_key(path, uid)))
+        return int(getattr(settings, "STAPEL_JWT_SHADOW_REFUSAL_TTL", SHADOW_REFUSAL_TTL))
+    except (TypeError, ValueError):
+        return SHADOW_REFUSAL_TTL
+
+
+def shadow_refusal_cached(path: str, uid, fields: Optional[Mapping[str, Any]] = None) -> bool:
+    """Is *uid* still refused on *path*?
+
+    ``False`` when nothing is remembered or the cache is unreachable (the
+    attempt is made). When the remembered refusal names its holders and the
+    caller passes the identity *fields* it is about to insert, the holders
+    are re-checked with one primary-key query: a holder that no longer holds
+    the value drops the entry and the answer is ``False``.
+    """
+    from django.core.cache import cache
+
+    key = _refusal_key(path, uid)
+    try:
+        entry = cache.get(key)
     except Exception:  # noqa: BLE001 — memory is an optimisation
         return False
+    if not entry:
+        return False
+    holders = entry.get("holders") if isinstance(entry, dict) else None
+    if not holders or fields is None:
+        return True
+    try:
+        held = _still_held(uid, holders, fields)
+    except Exception:  # noqa: BLE001 — an unreadable re-check keeps the refusal
+        logger.debug("shadow refusal re-check for %s failed", uid, exc_info=True)
+        return True
+    if held:
+        return True
+    try:
+        cache.delete(key)
+    except Exception:  # noqa: BLE001
+        pass
+    return False
 
 
-def remember_shadow_refusal(path: str, uid) -> None:
+def _still_held(uid, holders: Mapping[str, str], fields: Mapping[str, Any]) -> bool:
+    """Does the conflict a refusal recorded still stand for *fields*?
+
+    One query: the holders' rows by primary key. An email or phone still
+    held keeps it; a held username keeps it only while the reserved name is
+    held as well (when the refusal recorded that), because otherwise the
+    username collision now resolves to the reserved name.
+    """
+    from django.contrib.auth import get_user_model
+
+    User = get_user_model()
+    manager = User._default_manager
+    wanted = {}
+    for field in ("username", "email", "phone"):
+        value = fields.get(field)
+        if not value:
+            continue
+        if field == "username":
+            value = _normalized_username(User, value)
+        elif field == "email" and hasattr(manager, "normalize_email"):
+            value = manager.normalize_email(value)
+        wanted[field] = value
+    if RESERVED_HOLDER in holders:
+        wanted[RESERVED_HOLDER] = shadow_reserved_username(uid)
+    columns = [c for c in ("username", "email", "phone")
+               if any(c == f or (c == "username" and f == RESERVED_HOLDER) for f in holders)]
+    ids = {str(v) for f, v in holders.items() if f in wanted}
+    if not ids or not columns:
+        return False
+    rows = {str(r["pk"]): r for r in manager.filter(pk__in=ids).values("pk", *columns)}
+
+    def holds(field):
+        holder = holders.get(field)
+        if holder is None or field not in wanted:
+            return False
+        column = "username" if field == RESERVED_HOLDER else field
+        row = rows.get(str(holder))
+        return row is not None and row.get(column) == wanted[field]
+
+    if holds("email") or holds("phone"):
+        return True
+    if holds("username"):
+        return RESERVED_HOLDER not in holders or holds(RESERVED_HOLDER)
+    return False
+
+
+def remember_shadow_refusal(path: str, uid, holders: Optional[Mapping[str, str]] = None) -> None:
+    """Remember that *uid* was refused on *path*. *holders* is
+    ``{field: holding id}``; with it a later retry can tell that the conflict
+    is gone (see :func:`shadow_refusal_cached`)."""
     from django.core.cache import cache
 
+    ttl = shadow_refusal_ttl()
+    if ttl <= 0:
+        return
+    entry = {"holders": {str(k): str(v) for k, v in (holders or {}).items()}}
     try:
-        cache.set(_refusal_key(path, uid), 1, SHADOW_REFUSAL_TTL)
+        cache.set(_refusal_key(path, uid), entry, ttl)
     except Exception:  # noqa: BLE001
         logger.debug("shadow refusal for %s not remembered", uid, exc_info=True)
 
@@ -185,18 +306,40 @@ def _holders(User, uid, fields: Mapping[str, Any], manager=None) -> dict[str, st
     return held
 
 
-def _conflict(uid, held: Mapping[str, str], mode: str, *, fallback_taken=False):
+def _conflict(uid, held: Mapping[str, str], mode: str, *, reserved_holder=None):
     from stapel_core.django.jwt.utils import ShadowUserConflict
 
-    fields = list(held) + (["fallback username"] if fallback_taken else [])
+    holders = dict(held)
+    if reserved_holder is not None:
+        holders[RESERVED_HOLDER] = str(reserved_holder)
+    fields = list(held) + (["fallback username"] if reserved_holder is not None else [])
     conflict = ShadowUserConflict(
         f"shadow row for {uid} not inserted: "
         f"{', '.join(fields) or 'a constraint'} held by another account"
     )
     conflict.held = fields
+    conflict.holders = holders
     conflict.other_ids = sorted(set(held.values()))
     conflict.mode = mode
     return conflict
+
+
+def _reserved_holder(manager, uid, fallback):
+    """The pk of ANOTHER row holding *fallback*, or ``None``."""
+    return (manager.filter(username=fallback).exclude(pk=uid)
+            .values_list("pk", flat=True).first())
+
+
+def _log_foreign_reserved(uid, owner, own, path):
+    from stapel_core.django.jwt.utils import _count_identity_conflict
+
+    logger.warning(
+        "shadow_identity_conflict user_id=%s mode=keep_both "
+        "held_by_another=username reason=reserved_for_another_id other_id=%s "
+        "outcome=fallback_username username=%s path=%s",
+        uid, owner, own, path,
+    )
+    _count_identity_conflict("keep_both", "fallback_username")
 
 
 def create_shadow_row(uid: str, identity: Mapping[str, Any]):
@@ -251,6 +394,18 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
     if fields.get("username"):
         fields["username"] = User.normalize_username(fields["username"])
 
+    mode = shadow_identity_conflict_mode()
+    owner = foreign_reserved_name(fields.get("username"), uid)
+    if owner is not None:
+        # Another id's reserved name is held by that id, whether or not its
+        # row exists here yet: it is never inserted under this id.
+        if mode != "keep_both":
+            existing = manager.filter(pk=uid).first()
+            if existing is not None:
+                return existing
+            raise _conflict(uid, {"username": owner}, mode) from None
+        fields["username"] = shadow_reserved_username(uid)
+
     user = User(pk=uid, **fields)
     user.is_staff = False
     user.is_superuser = False
@@ -271,21 +426,21 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
         return manager.filter(pk=uid).first()
 
     if insert():
+        if owner is not None:
+            _log_foreign_reserved(uid, owner, user.username, "event")
         return user
     existing = present()
     if existing is not None:
         return existing
 
-    mode = shadow_identity_conflict_mode()
     held = _holders(User, uid, fields)
     fallback = shadow_reserved_username(uid)
-    fallback_taken = False
+    reserved_holder = None
     if "username" in held and mode == "keep_both":
-        fallback_taken = (
-            fallback == user.username
-            or manager.filter(username=fallback).exclude(pk=uid).exists()
-        )
-        if not fallback_taken:
+        reserved_holder = _reserved_holder(manager, uid, fallback)
+        if reserved_holder is None and fallback == user.username:
+            reserved_holder = held["username"]
+        if reserved_holder is None:
             user.username = fallback
             if insert():
                 logger.warning(
@@ -303,7 +458,7 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
     existing = present()
     if existing is not None:
         return existing
-    raise _conflict(uid, held, mode, fallback_taken=fallback_taken) from None
+    raise _conflict(uid, held, mode, reserved_holder=reserved_holder) from None
 
 
 def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
@@ -333,9 +488,10 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
       :class:`~stapel_core.django.jwt.utils.ShadowUserConflict` (see
       :func:`create_shadow_row`) is logged once at ERROR with the key
       ``shadow_identity_conflict``, the holder's id and the repair command,
-      counted, and remembered for :data:`SHADOW_REFUSAL_TTL` seconds; a
-      retry inside that window returns ``None`` without an INSERT and is
-      counted as ``outcome=refused_cached``. Any other failure is logged
+      counted, and remembered for :func:`shadow_refusal_ttl` seconds; a
+      retry inside that window while the holder still holds the value
+      returns ``None`` without an INSERT and is counted as
+      ``outcome=refused_cached``. Any other failure is logged
       with its traceback. Log lines name the payload's keys, never its
       values.
 
@@ -401,11 +557,6 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
         )
         return None
 
-    if shadow_refusal_cached("event", uid):
-        _count_identity_conflict(shadow_identity_conflict_mode(), "refused_cached")
-        logger.debug("ensure_shadow_user: %s refused from memory", uid)
-        return None
-
     data = dict(payload or {})
     for field in _PRIVILEGE_FIELDS:
         data.pop(field, None)
@@ -426,6 +577,11 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
         identity.setdefault("auth_type", "anonymous")
     identity.setdefault("username", _deterministic_username(uid, anonymous=anonymous))
 
+    if shadow_refusal_cached("event", uid, identity):
+        _count_identity_conflict(shadow_identity_conflict_mode(), "refused_cached")
+        logger.debug("ensure_shadow_user: %s refused from memory", uid)
+        return None
+
     try:
         user = create_shadow_row(uid, identity)
     except ShadowUserConflict as exc:
@@ -441,7 +597,7 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
             type(exc).__name__, ",".join(payload_keys), uid,
         )
         _count_identity_conflict(mode, "refused")
-        remember_shadow_refusal("event", uid)
+        remember_shadow_refusal("event", uid, getattr(exc, "holders", None))
         return None
     except Exception as exc:
         logger.error(
@@ -463,6 +619,9 @@ __all__ = [
     "SHADOW_REFUSAL_TTL",
     "create_shadow_row",
     "ensure_shadow_user",
+    "foreign_reserved_name",
     "forget_shadow_refusals",
+    "reserved_name_owner",
+    "shadow_refusal_ttl",
     "shadow_reserved_username",
 ]

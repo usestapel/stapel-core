@@ -119,7 +119,12 @@ BOOT_GATE_TAGS: tuple[str, ...] = (
 #: ``{check id: log key}``.
 BOOT_ANNOUNCEMENTS: dict[str, str] = {
     "stapel_core.jwt.W003": "shadow_identity_rekey_active",
+    "stapel_core.jwt.W004": "shadow_refusal_memory_inert",
 }
+
+#: Announcements logged at WARNING instead of ERROR: a condition worth one
+#: line per worker, not an alarm.
+BOOT_ANNOUNCEMENTS_AT_WARNING = frozenset({"stapel_core.jwt.W004"})
 
 #: Check ids already announced by this process.
 _announced: set[str] = set()
@@ -169,13 +174,17 @@ def _roster_findings() -> list:
 
 
 def announce(findings) -> None:
-    """Log each :data:`BOOT_ANNOUNCEMENTS` finding once per process at ERROR."""
+    """Log each :data:`BOOT_ANNOUNCEMENTS` finding once per process, at ERROR
+    (WARNING for :data:`BOOT_ANNOUNCEMENTS_AT_WARNING`)."""
     for finding in findings:
         key = BOOT_ANNOUNCEMENTS.get(finding.id)
         if key is None or finding.id in _announced:
             continue
         _announced.add(finding.id)
-        logger.error(
+        level = (logging.WARNING if finding.id in BOOT_ANNOUNCEMENTS_AT_WARNING
+                 else logging.ERROR)
+        logger.log(
+            level,
             "%s check=%s %s%s",
             key,
             finding.id,
@@ -301,6 +310,7 @@ def check_boot_gate_middleware_installed(app_configs=None, **kwargs):
 
 __all__ = [
     "BOOT_ANNOUNCEMENTS",
+    "BOOT_ANNOUNCEMENTS_AT_WARNING",
     "BOOT_GATE_TAGS",
     "BOOT_GATES_SETTING",
     "BootGateMiddleware",

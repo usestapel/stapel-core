@@ -257,31 +257,61 @@ SHADOW_IDENTITY_TAG = "stapel_shadow_identity"
 @checks.register(SHADOW_IDENTITY_TAG)
 def check_shadow_identity_conflict(app_configs=None, **kwargs):
     """E003 for an unknown ``STAPEL_JWT_SHADOW_IDENTITY_CONFLICT``; W003 for
-    ``"rekey"``, so a destructive mode stays visible.
+    ``"rekey"``, so a destructive mode stays visible; W004 when consumer mode
+    runs on a default cache that stores nothing (the refusal memory is inert).
 
     Settings-only and DB-free, so it runs at worker boot (tag
-    ``stapel_shadow_identity``). Both ids are security-critical: a blanket
-    ``SILENCED_SYSTEM_CHECKS`` line does not mute them."""
+    ``stapel_shadow_identity``). E003 and W003 are security-critical: a
+    blanket ``SILENCED_SYSTEM_CHECKS`` line does not mute them. W004 is an
+    ordinary warning."""
     from django.conf import settings
 
     from stapel_core.django.jwt.utils import SHADOW_IDENTITY_CONFLICT_MODES
 
+    findings = _inert_refusal_memory(settings)
     value = getattr(settings, "STAPEL_JWT_SHADOW_IDENTITY_CONFLICT", None)
     if value is None or value == "keep_both":
-        return []
+        return findings
     if value not in SHADOW_IDENTITY_CONFLICT_MODES:
-        return [SecurityCriticalError(
+        return findings + [SecurityCriticalError(
             f"STAPEL_JWT_SHADOW_IDENTITY_CONFLICT is {value!r}, which is not "
             f"one of {', '.join(SHADOW_IDENTITY_CONFLICT_MODES)}. The token "
             "seam is running keep_both.",
             hint='Set it to "keep_both" (the default) or "rekey", or remove it.',
             id=E003_SHADOW_IDENTITY_CONFLICT_UNKNOWN,
         )]
-    return [SecurityCriticalWarning(
+    return findings + [SecurityCriticalWarning(
         'STAPEL_JWT_SHADOW_IDENTITY_CONFLICT is "rekey": when a mirrored '
         "user's INSERT collides with another local id's username, email or "
         "phone, that row is deleted and re-created under the token's id.",
         hint='Remove the setting to use "keep_both". For a restored database, '
              "move rows explicitly with manage.py rekey_shadow_user.",
         id=W003_SHADOW_IDENTITY_CONFLICT_REKEY,
+    )]
+
+
+W004_SHADOW_REFUSAL_MEMORY_INERT = "stapel_core.jwt.W004"
+
+_INERT_CACHE_BACKENDS = ("django.core.cache.backends.dummy.DummyCache",)
+
+
+def _inert_refusal_memory(settings) -> list:
+    """W004: consumer mode with a default cache that stores nothing.
+
+    The shadow-row refusal memory lives in the default cache. Without it a
+    refused id retries its INSERT and logs its ERROR line on every request
+    or event. Settings-only: it reads the configured backend, not the cache.
+    """
+    if not getattr(settings, "JWT_CREATE_USERS_FROM_TOKEN", False):
+        return []
+    backend = (getattr(settings, "CACHES", None) or {}).get("default", {}).get("BACKEND", "")
+    if backend not in _INERT_CACHE_BACKENDS:
+        return []
+    return [checks.Warning(
+        f"The default cache is {backend}, so the shadow-row refusal memory "
+        "stores nothing: an id whose mirrored row is refused retries its "
+        "INSERT and logs one ERROR line on every request and every event.",
+        hint="Configure a shared default cache (Redis, Memcached), or accept "
+             "the log volume while a conflict lasts.",
+        id=W004_SHADOW_REFUSAL_MEMORY_INERT,
     )]
