@@ -19,33 +19,56 @@ default (see the sections below).
 3. **One log line per conflict**, key `shadow_identity_conflict`, with the
    field names, `other_id=<the holding row's id>` and the repair command
    (`manage.py rekey_shadow_user ...`); never an email, username or phone.
-4. **Refusal memory.** A refused id is remembered per path for
-   `STAPEL_JWT_SHADOW_REFUSAL_TTL` seconds (default 60; 0 turns it off): a
-   retry is refused without an INSERT or an ERROR line while the recorded
-   holder still holds the value (one primary-key query), and proceeds as
-   soon as it does not. With a `DummyCache` default the memory is inert and
+4. **Refusal memory.** A refused id is remembered per service and path for
+   `STAPEL_JWT_SHADOW_REFUSAL_TTL` seconds (default 60; 0 turns it off; a
+   value that is not a finite number of seconds up to a week gives the
+   default). The key carries `STAPEL_SERVICE_NAME`, else `SERVICE_NAME`, else
+   a hash of the default database and the user table, whatever the cache
+   `KEY_PREFIX`. A retry is refused without an INSERT or an ERROR line while
+   the recorded holder still holds the value (one primary-key query), and
+   proceeds as soon as it does not; a cache entry this module did not write is
+   ignored. With a `DummyCache` default the memory is inert and
    `stapel_core.jwt.W004` says so (once per worker at WARNING).
 5. **`ensure_shadow_user` only inserts.** An event handler never syncs,
    demotes or deletes a user row.
-6. **`manage.py rekey_shadow_user OLD NEW`** repairs a restored database. The
-   default is a dry run. It moves every foreign key, one-to-one and
+6. **The token sync writes only the concrete columns whose claim changed**
+   (a phone compared in its stored E.164 form). A demotion always lands: when
+   the email or phone cannot be written (held by another row, or too long for
+   its column) the staff flags and roles are written alone; a value too long
+   still refuses the token, as before.
+7. **`manage.py rekey_shadow_user OLD NEW`** repairs a restored database. The
+   default is a dry run that lists every reason `--apply` would refuse
+   (`--apply refuses: ...`). It moves every foreign key, one-to-one and
    many-to-many row that references OLD in this database, plus what
-   registered re-pointers move; it does not see user ids stored without a
-   foreign key and lists generic relations and columns named like a user id
+   registered re-pointers move, with one UPDATE per relation: `save()` is not
+   called and `pre_save`/`post_save` are not sent. Rows of a `RevisionMixin`
+   model get new revisions (sync clients receive them), and
+   `stapel_core.signals.post_repoint` is sent per relation after commit for
+   caches and search indexes. User ids stored without a foreign key are listed
    under "not moved — check by hand", with counts.
-7. **Privileges and lifecycle.** A merge (NEW has a row) keeps NEW's flags,
+8. **Privileges and lifecycle.** A merge (NEW has a row) keeps NEW's flags,
    staff roles, password, `is_active`, email, phone, groups and permissions
    and takes OLD's username; a fresh move creates NEW without privileges,
    groups, permissions or a usable password. `--carry-privileges` and
    `--carry-password` opt in; an inactive OLD on a fresh move needs
-   `--keep-inactive` or `--activate`.
-8. **Boot refusal.** A mistyped or empty `STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`
-   (`stapel_core.jwt.E003`) refuses the gunicorn/uvicorn worker; `"rekey"`
-   is logged once per worker at ERROR.
-9. **Reserved username shape.** `shadow_` followed by 32 hex digits, in any
-   letter case, is refused by `StapelUsernameValidator`, and a mirrored row
-   never takes another id's reserved name.
-10. **`exp` and `iat` in claims.** Validated access-token claims (and
+   `--keep-inactive` or `--activate`. A reserved-shaped OLD username is never
+   carried: a merge keeps NEW's, a fresh move gets NEW's own reserved name.
+9. **Locks.** On PostgreSQL the move waits at most `--lock-timeout` seconds
+   (default 10) for a row lock. A lock timeout, deadlock or serialization
+   failure changes nothing and says a re-run is safe.
+10. **Boot refusal.** A mistyped or empty `STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`
+    (`stapel_core.jwt.E003`) refuses the gunicorn/uvicorn worker; `"rekey"`
+    is logged once per worker at ERROR.
+11. **Reserved username shape.** `shadow_` followed by 32 hex digits, in any
+    letter case and after NFKC normalisation (what the row stores), is
+    refused by `StapelUsernameValidator`, and a mirrored row never takes
+    another id's reserved name. Before upgrading, check for existing rows
+    whose username has the reserved shape but whose hex is not their own id
+    (PostgreSQL, core's `users` table):
+    `SELECT id, username FROM users WHERE username ~* '^shadow_[0-9a-f]{32}$'
+    AND lower(substr(username, 8)) <> replace(id::text, '-', '');`
+    Such a row holds another account's reserved name; rename it.
+12. **`exp` and `iat` in claims.** Validated access-token claims (and
     `scope["stapel_claims"]`) carry them as integers.
 
 ### Fixed — validated access-token claims carry `exp` and `iat`
@@ -181,7 +204,7 @@ Column rules:
 
 | | MERGE (NEW has a row; `--merge-into-existing`) | FRESH (NEW has no row) |
 |---|---|---|
-| `username` | taken from OLD | taken from OLD |
+| `username` | taken from OLD; kept from NEW when OLD's has the reserved shape | taken from OLD; NEW's own reserved name when OLD's has the reserved shape |
 | `email`, `phone`, every other column | kept from NEW | taken from OLD |
 | first/last name, avatar, bio | OLD's where NEW's is empty | taken from OLD |
 | `date_joined` / `last_login` | the earlier / the later | OLD's |
@@ -217,6 +240,27 @@ Column rules:
   and table, never the values. Every refusal is a `CommandError`.
 - It re-points rows in THIS service's database only; each service runs it.
   It clears the refusal memory for both ids.
+- One UPDATE per relation: no `save()`, no `pre_save`/`post_save`. A
+  `RevisionMixin` model's moved rows get distinct new revisions
+  (`MAX+1..MAX+n` under the table's revision lock), so
+  `get_changes_since(cursor)` returns them. New signal
+  `stapel_core.signals.post_repoint` (sender: the model; `label`, `field`,
+  `old_id`, `new_id`, `rows`, `using`), once per relation after commit, never
+  on a dry run or an aborted move; `move_rows(queryset, field, new_value)` is
+  the revision-aware writer, for custom re-pointers.
+- The dry run lists every reason `--apply` would refuse
+  (`--apply refuses: ...`), and its "after" column is what `--apply` stores
+  (the merged permission count included). A unique index's INCLUDE columns
+  do not decide how the fresh copy is parked; its parking name is random and
+  retried once on a collision.
+- `--lock-timeout SECONDS` (default 10, PostgreSQL). A lock timeout, deadlock
+  or serialization failure is a `CommandError` that says a re-run is safe.
+- A registered re-pointer whose `count` or `repoint` raises is a
+  `CommandError` naming it; nothing changes. `register_user_id_column` and
+  `register_generic_user_relation` called again for the same model and field
+  under the same name return the existing entry. A char column registered
+  with `register_user_id_column` matches the dashed and the 32-hex form of the
+  id, and a moved row keeps its form.
 
 ### Fixed — the token sync writes only the columns it changed
 
@@ -228,7 +272,14 @@ column. It now saves `update_fields` = the changed columns plus the model's
 fallback writes only the remaining changed columns. The query count per
 request is unchanged. In issuer mode a sync save no longer re-announces
 `is_active` (the deactivation receiver skips saves whose `update_fields`
-leave it out), because the sync never changes it.
+leave it out), because the sync never changes it. `update_fields` carries
+concrete columns only (a host model exposing a claim as a property is not
+refused). The phone claim is compared in the stored form
+(`User.normalize_phone`, E.164), so an unchanged number is not rewritten.
+When the identity columns cannot be written (a held value, or a value too
+long for its column), the staff flags and roles the claims changed are
+written alone; a database error other than a collision still refuses the
+token.
 
 ### Fixed — an event handler no longer demotes or deletes user rows
 

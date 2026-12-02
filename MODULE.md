@@ -2417,18 +2417,27 @@ host unique index is a refusal: no row, the token authenticates nobody, the
 event handler gets `None`; an existing row keeps its stored value and still
 authenticates. (3) Each conflict logs one `shadow_identity_conflict` line with
 `other_id=` (the holder) and the repair command, never a value. (4) A refusal
-is remembered for `STAPEL_JWT_SHADOW_REFUSAL_TTL` seconds (default 60) and
-forgotten as soon as the holder no longer holds the value. (5)
-`ensure_shadow_user` only inserts. (6) `manage.py rekey_shadow_user` repairs
-a restored database: dry run by default; it moves foreign-key rows and what
-registered re-pointers move, and lists what it cannot see. (7) A merge keeps
-the live row's privileges, password, `is_active` and identity and takes the
-old username; a fresh move carries no privileges or password unless asked;
-an inactive old row needs an explicit choice. (8) A mistyped or empty
-`STAPEL_JWT_SHADOW_IDENTITY_CONFLICT` refuses the worker at boot (E003). (9)
-`shadow_<32 hex>` is reserved: the validator refuses it and no id takes
-another id's reserved name. (10) Validated claims carry `exp` and `iat`.
-Details below.
+is remembered per service for `STAPEL_JWT_SHADOW_REFUSAL_TTL` seconds (default
+60) and forgotten as soon as the holder no longer holds the value. (5)
+`ensure_shadow_user` only inserts. (6) The token sync writes only the
+concrete columns whose claim changed, and a demotion always lands, even when
+the email or phone cannot be written. (7) `manage.py rekey_shadow_user`
+repairs a restored database: dry run by default, listing every reason
+`--apply` would refuse; it moves foreign-key rows and what registered
+re-pointers move with one UPDATE per relation (no `save()`, no
+`post_save`; `RevisionMixin` rows get new revisions; `post_repoint` after
+commit), and lists what it cannot see. (8) A merge keeps the live row's
+privileges, password, `is_active` and identity and takes the old username
+(unless it has the reserved shape); a fresh move carries no privileges or
+password unless asked; an inactive old row needs an explicit choice. (9) The
+move waits at most `--lock-timeout` seconds (default 10, PostgreSQL) for a row
+lock; a lock timeout or deadlock changes nothing and says a re-run is safe.
+(10) A mistyped or empty `STAPEL_JWT_SHADOW_IDENTITY_CONFLICT` refuses the
+worker at boot (E003). (11) `shadow_<32 hex>` is reserved: the validator
+refuses it in any letter case and after NFKC normalisation, and no id takes
+another id's reserved name; before upgrading, check for rows whose username
+has the reserved shape but whose hex is not their own id (query in the
+CHANGELOG). (12) Validated claims carry `exp` and `iat`. Details below.
 
 **Token-seam identity collisions** (`STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`,
 `django/jwt/utils.py`). The token seam, `get_or_create_user_from_jwt`, inserts
@@ -2455,7 +2464,8 @@ hit whose sync keeps the row's phone (see "A sync that collides").
 deterministic default for a payload without a username stays `user_<hex12>`
 (`anon_<hex12>` for a guest); the reserved name is used only when that name,
 or the payload's username, belongs to another row. `StapelUsernameValidator`
-refuses `shadow_<32 hex>` in any letter case, so an issuer that validates
+refuses `shadow_<32 hex>` in any letter case, and a value whose NFKC form
+(what the user row stores) has that shape, so an issuer that validates
 usernames with it cannot register one. Validators run on forms and
 serializers, not on `save()`, so existing rows are unaffected. An issuer
 that does not run the validator can still hand out such a name; the token
@@ -2479,8 +2489,14 @@ without a traceback or database text (`ShadowUserConflict` is raised `from
 None`). Event log lines list the payload's keys, not its values. Every
 collision increments `jwt_shadow_identity_conflict_total{mode,outcome}`.
 
-A refused id is remembered per path (`token`, `event`) in the default cache for
-`STAPEL_JWT_SHADOW_REFUSAL_TTL` seconds (default 60; 0 or less turns it off).
+A refused id is remembered per service and path (`token`, `event`) in the
+default cache for `STAPEL_JWT_SHADOW_REFUSAL_TTL` seconds (default 60; 0 or
+less turns it off; a value that is not a finite number of seconds up to a
+week gives the default). The key carries `STAPEL_SERVICE_NAME`, else
+`SERVICE_NAME`, else a hash of the default database and the user table
+(`shadow.service_discriminator()`), so services sharing a cache without a
+`KEY_PREFIX` do not read each other's refusals; an entry this module did not
+write is a miss.
 The entry records the held fields and the holding ids. A retry inside the
 window re-checks them with one primary-key query: while a holder still holds
 the value the retry is refused without an INSERT and without a log line above
@@ -2508,7 +2524,12 @@ touched, and the request authenticates. One WARNING per id per refusal window
 `auto_now` columns) and does not save when nothing differed, so a request
 holding a row it read earlier cannot write stale values over a concurrent
 change (a merge, an admin edit). Receivers of the user's `post_save` see
-those `update_fields`.
+those `update_fields`. Only concrete columns are listed (a host model may
+expose a claim as a property), and the phone claim is compared in its stored
+form (`User.normalize_phone`, E.164). When the email or phone cannot be
+written (held by another row, or too long for its column), the staff flags
+and roles the claims changed are written alone; a database error other than
+a collision still refuses the token.
 
 **Where the mode is checked.** `stapel_core.jwt.E003` (an unknown value; the
 seam runs `keep_both`) and `stapel_core.jwt.W003` (`"rekey"` is active) carry
@@ -2547,7 +2568,7 @@ NEW's columns:
 
 | | MERGE (`--merge-into-existing`) | FRESH (NEW has no row) |
 |---|---|---|
-| `username` | OLD's | OLD's |
+| `username` | OLD's; NEW's when OLD's has the reserved shape | OLD's; NEW's own reserved name when OLD's has the reserved shape |
 | `email`, `phone`, other columns | NEW's | OLD's |
 | `first_name`, `last_name`, `avatar`, `bio` | OLD's where NEW's is empty | OLD's |
 | `date_joined` / `last_login` | earlier / later | OLD's |
@@ -2573,8 +2594,18 @@ twice, a missing OLD, an existing NEW without `--merge-into-existing`,
 `--carry-password`/`--keep-inactive`/`--activate` on a merge, and a NEW that
 is tombstoned, deactivated at the issuer or inactive here unless
 `--force-lifecycle` is given. A database failure names the constraint and
-table, never values. **It re-points rows in THIS service's database only;
-every service that holds the person under OLD runs it.**
+table, never values. Everything `--apply` refuses for a reason known in
+advance, the dry run prints as `--apply refuses: ...`. On PostgreSQL the
+transaction waits at most `--lock-timeout` seconds (default 10) for a lock; a
+lock timeout, deadlock or serialization failure changes nothing and says a
+re-run is safe. Rows move with one UPDATE per relation: `save()` is not
+called and `pre_save`/`post_save` are not sent. A `RevisionMixin` model's
+moved rows get distinct new revisions (`MAX+1..MAX+n` under the table's
+revision lock), so `get_changes_since(cursor)` returns them, and
+`stapel_core.signals.post_repoint` is sent once per relation after commit
+(sender: the model; `label`, `field`, `old_id`, `new_id`, `rows`, `using`)
+for caches and search indexes. **It re-points rows in THIS service's
+database only; every service that holds the person under OLD runs it.**
 
 **Ids the command cannot see: `stapel_core.django.users.rekey`.** A user id
 stored without a foreign key keeps OLD's value unless a re-pointer moves it.
@@ -2592,8 +2623,12 @@ register_user_repointer("search-index", count=count_fn, repoint=repoint_fn)
 ```
 
 `count(old_pk, using)` returns the rows holding OLD; `repoint(old_pk, new_pk,
-using)` moves them. The same name registered twice with the same callables
-is a no-op; with different ones it raises.
+using)` moves them (`rekey.move_rows(queryset, field, new_value)` is the
+revision-aware writer); if either raises, the command refuses naming it. The
+same name registered twice with the same callables, or the helpers called
+again for the same model and field, is a no-op; another target under the name
+raises. A char column registered with `register_user_id_column` matches the
+dashed and the 32-hex form of the id; a moved row keeps its form.
 
 ### OAuth providers & audience verification (`oauth.py`)
 
