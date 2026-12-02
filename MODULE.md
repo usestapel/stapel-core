@@ -2290,6 +2290,7 @@ STAPEL_JWT_REVOCATION_CACHE = "default"                  # alias to borrow
 STAPEL_JWT_REVOCATION_NAMESPACE = "stapel_revocation"    # the shared prefix
 STAPEL_JWT_TOMBSTONE_TTL = 604800   # optional; clamped to JWT_REFRESH_TOKEN_LIFETIME
 STAPEL_JWT_SHADOW_IDENTITY_CONFLICT = "keep_both"   # or "rekey" (legacy, destructive)
+STAPEL_JWT_SHADOW_REFUSAL_TTL = 60                  # seconds a refused shadow row is remembered; 0 = off
 ```
 
 System checks (tag `stapel_blacklist`): `stapel_core.revocation.E001` — the
@@ -2409,6 +2410,26 @@ refused. A username held by another id gets the reserved name under
 reports that as `None`. The tombstone and deactivation gates run first, and in
 authoritative mode it returns `None`.
 
+**Operator notes (consumer mode).** (1) An account whose username another
+local row holds gets a second row named `shadow_<32 hex of its id>`; the
+other row is never touched. (2) An email or phone another row holds under a
+host unique index is a refusal: no row, the token authenticates nobody, the
+event handler gets `None`; an existing row keeps its stored value and still
+authenticates. (3) Each conflict logs one `shadow_identity_conflict` line with
+`other_id=` (the holder) and the repair command, never a value. (4) A refusal
+is remembered for `STAPEL_JWT_SHADOW_REFUSAL_TTL` seconds (default 60) and
+forgotten as soon as the holder no longer holds the value. (5)
+`ensure_shadow_user` only inserts. (6) `manage.py rekey_shadow_user` repairs
+a restored database: dry run by default; it moves foreign-key rows and what
+registered re-pointers move, and lists what it cannot see. (7) A merge keeps
+the live row's privileges, password, `is_active` and identity and takes the
+old username; a fresh move carries no privileges or password unless asked;
+an inactive old row needs an explicit choice. (8) A mistyped or empty
+`STAPEL_JWT_SHADOW_IDENTITY_CONFLICT` refuses the worker at boot (E003). (9)
+`shadow_<32 hex>` is reserved: the validator refuses it and no id takes
+another id's reserved name. (10) Validated claims carry `exp` and `iat`.
+Details below.
+
 **Token-seam identity collisions** (`STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`,
 `django/jwt/utils.py`). The token seam, `get_or_create_user_from_jwt`, inserts
 first, with every claim (phone included) in one savepoint. This setting
@@ -2437,8 +2458,14 @@ or the payload's username, belongs to another row. `StapelUsernameValidator`
 refuses `shadow_<32 hex>` in any letter case, so an issuer that validates
 usernames with it cannot register one. Validators run on forms and
 serializers, not on `save()`, so existing rows are unaffected. An issuer
-that does not run the validator on registration can still hand out such a
-name; then the mirrored row is refused, not mis-assigned.
+that does not run the validator can still hand out such a name; the token
+seam and the event path then treat a reserved-shape username that is not
+the caller's OWN reserved name as held (`reason=reserved_for_another_id`,
+`other_id=` the owning id) and create the row under the caller's own
+reserved name. No id can hold another id's reserved name locally, so its
+owner is never refused for it. `user_<hex12>`/`anon_<hex12>` are ordinary
+registrable names and are not treated this way; when a username-less
+event's default name belongs to another row, the reserved name is used.
 
 **A refusal.** The token seam returns `None` with the reason
 `shadow row creation failed (ShadowUserConflict)`, so every authentication
@@ -2453,19 +2480,35 @@ None`). Event log lines list the payload's keys, not its values. Every
 collision increments `jwt_shadow_identity_conflict_total{mode,outcome}`.
 
 A refused id is remembered per path (`token`, `event`) in the default cache for
-`SHADOW_REFUSAL_TTL` (300 s). Within that window a retry is refused without an
-INSERT and without a log line above DEBUG, counted as
-`outcome=refused_cached`. The memory is consulted only when no row exists, so
-a row that appears is a primary-key hit at once. `rekey_shadow_user` clears it
-for both ids; `stapel_core.django.users.shadow.forget_shadow_refusals(uid)`
-clears it by hand. An unreachable cache means the attempt is made.
+`STAPEL_JWT_SHADOW_REFUSAL_TTL` seconds (default 60; 0 or less turns it off).
+The entry records the held fields and the holding ids. A retry inside the
+window re-checks them with one primary-key query: while a holder still holds
+the value the retry is refused without an INSERT and without a log line above
+DEBUG, counted as `outcome=refused_cached`; once none does (resolved by hand,
+or the claims now carry another value) the entry is dropped and the retry
+proceeds. A refusal with no attributable holder stays for the window. The
+memory is consulted only when no row exists, so a row that appears is a
+primary-key hit at once. `rekey_shadow_user` clears it for both ids;
+`stapel_core.django.users.shadow.forget_shadow_refusals(uid)` clears it by
+hand. An unreachable cache means the attempt is made. With a `DummyCache`
+default the memory stores nothing and every retry logs:
+`stapel_core.jwt.W004` names that (consumer mode only), and the boot
+middleware logs it once per worker at WARNING
+(`shadow_refusal_memory_inert`).
 
 **A sync that collides.** If a token for an EXISTING row carries an email or
 phone another row holds under a host unique index, the save runs in a
 savepoint: the row keeps its stored value for the held columns, every other
 claim (staff flags and roles included) is written, the other row is never
-touched, and the request authenticates. One WARNING per id per 300 s
+touched, and the request authenticates. One WARNING per id per refusal window
 (`outcome=kept_local_value path=sync`) names the fields and `other_id`.
+
+**The sync writes only what it changed.** `_sync_user_from_jwt` saves with
+`update_fields` = the columns whose claim differed (plus the model's
+`auto_now` columns) and does not save when nothing differed, so a request
+holding a row it read earlier cannot write stale values over a concurrent
+change (a merge, an admin edit). Receivers of the user's `post_save` see
+those `update_fields`.
 
 **Where the mode is checked.** `stapel_core.jwt.E003` (an unknown value; the
 seam runs `keep_both`) and `stapel_core.jwt.W003` (`"rekey"` is active) carry
@@ -2489,27 +2532,68 @@ python manage.py rekey_shadow_user OLD NEW --apply --merge-into-existing     # N
 python manage.py rekey_shadow_user OLD NEW --apply                           # NEW has none
 ```
 
-It re-points instead of deleting. In one transaction it creates NEW as a copy
-of OLD if NEW has no row, updates every foreign key, one-to-one and
+It moves data, in one transaction. It locks OLD's and NEW's rows (`SELECT ...
+FOR UPDATE`, primary-key order; on PostgreSQL a row another connection writes
+for OLD meanwhile waits and then fails its foreign key). It creates NEW from
+OLD if NEW has no row (every nullable column and the unique text columns of
+the user table, from the model and from the database's unique indexes, are
+parked until OLD is gone), updates every foreign key, one-to-one and
 many-to-many row in this database that references OLD to reference NEW
-(CASCADE, PROTECT and SET_NULL alike), adds OLD's groups and permissions to
-NEW's, deletes OLD (by then referenced by nothing) without a tombstone, and
-gives NEW OLD's columns. Column rules: `id` from NEW; `date_joined` the earlier
-of the two; `last_login` the later; groups and permissions the union; every
-other column (username, email, phone, password hash, flags, names, profile)
-from OLD. It aborts with nothing changed, listing table, constraint and counts,
-when OLD and NEW both hold the same unique slot of a related table; it never
+(CASCADE, PROTECT, SET_NULL, DO_NOTHING alike), runs the registered
+re-pointers, asks the deletion collector what deleting OLD would touch
+(anything but OLD's own group/permission links aborts the move, naming the
+model), deletes OLD without cascading and without a tombstone, and sets
+NEW's columns:
+
+| | MERGE (`--merge-into-existing`) | FRESH (NEW has no row) |
+|---|---|---|
+| `username` | OLD's | OLD's |
+| `email`, `phone`, other columns | NEW's | OLD's |
+| `first_name`, `last_name`, `avatar`, `bio` | OLD's where NEW's is empty | OLD's |
+| `date_joined` / `last_login` | earlier / later | OLD's |
+| `is_staff`, `is_superuser` | NEW's (`--carry-privileges`: OR) | false (`--carry-privileges`: OLD's) |
+| staff roles, groups, permissions | NEW's (`--carry-privileges`: union) | none (`--carry-privileges`: OLD's) |
+| password | NEW's, never carried | unusable (`--carry-password`: OLD's) |
+| `is_active` | NEW's, never carried | true; inactive OLD needs `--keep-inactive` or `--activate` |
+
+It aborts with nothing changed, listing table, constraint and counts, when
+OLD and NEW both hold the same unique slot of a related table; it never
 drops either row. A relation that does not target the user's primary key, a
 related model whose primary key is the user link, an unmanaged model, or one
 routed to another database is reported as unsupported and aborts the move.
-Generic relations (content type + object id) are not foreign keys and are not
-moved. The dry run writes nothing and prints the per-relation counts, the
-collisions and anything unsupported. It refuses: issuer mode, ids that are
-not valid ids, the same id twice, a missing OLD, an existing NEW without
-`--merge-into-existing`, and a NEW that is tombstoned, deactivated at the
-issuer or inactive here unless `--force-lifecycle` is given. **It re-points
-rows in THIS service's database only; every service that holds the person
-under OLD runs it.**
+The dry run writes nothing and prints OLD and NEW side by side (username,
+masked email, `is_active`, `is_staff`, `is_superuser`, staff roles, usable
+password, groups, permission count) with the outcome per column, the
+per-relation counts, the registered re-pointers, the collisions, anything
+unsupported, and "not moved — check by hand": generic relations and columns
+named like a user id (`user_id`, `owner_id`, `author_id`, `created_by*`,
+`*_user_id`; a heuristic) with the rows holding OLD's id, then a fixed LIMITS
+paragraph. It refuses: issuer mode, ids that are not valid ids, the same id
+twice, a missing OLD, an existing NEW without `--merge-into-existing`,
+`--carry-password`/`--keep-inactive`/`--activate` on a merge, and a NEW that
+is tombstoned, deactivated at the issuer or inactive here unless
+`--force-lifecycle` is given. A database failure names the constraint and
+table, never values. **It re-points rows in THIS service's database only;
+every service that holds the person under OLD runs it.**
+
+**Ids the command cannot see: `stapel_core.django.users.rekey`.** A user id
+stored without a foreign key keeps OLD's value unless a re-pointer moves it.
+Register one from `AppConfig.ready()`; it runs inside the command's
+transaction after the foreign keys move, and the dry run prints its count:
+
+```python
+from stapel_core.django.users.rekey import (
+    register_generic_user_relation, register_user_id_column, register_user_repointer,
+)
+
+register_user_id_column(AuditEntry, "actor_id")              # a plain UUID/char column
+register_generic_user_relation(Comment, "content_type", "object_id")
+register_user_repointer("search-index", count=count_fn, repoint=repoint_fn)
+```
+
+`count(old_pk, using)` returns the rows holding OLD; `repoint(old_pk, new_pk,
+using)` moves them. The same name registered twice with the same callables
+is a no-op; with different ones it raises.
 
 ### OAuth providers & audience verification (`oauth.py`)
 
