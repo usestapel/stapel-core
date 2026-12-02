@@ -31,8 +31,15 @@ class StapelUsernameValidator(validators.RegexValidator):
     # fall out of the shape <part>(/<part>)?. The lookahead refuses the
     # reserved ``shadow_<32 hex>`` name a mirrored row takes when its own
     # username is held by another row (stapel_core.django.users.shadow), in
-    # any letter case, so no account can be registered under it first.
-    regex = r"^(?!(?i:shadow_[0-9a-f]{32})\Z)[\w.@+-]+(?:/[\w.@+-]+)?\Z"
+    # any letter case, so no account can be registered under it first. The
+    # case-insensitivity is spelled as character classes, not ``(?i:...)``:
+    # this pattern is exported to OpenAPI schemas and compiled by ECMAScript
+    # engines, which do not all accept scoped modifiers. The NFKC refusal
+    # lives in ``__call__``.
+    regex = (
+        r"^(?![sS][hH][aA][dD][oO][wW]_[0-9a-fA-F]{32}\Z)"
+        r"[\w.@+-]+(?:/[\w.@+-]+)?\Z"
+    )
     message = _(
         "Enter a valid username. This value may contain only letters, "
         "numbers, and @/./+/-/_ characters, with at most one '/' as an "

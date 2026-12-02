@@ -197,7 +197,10 @@ window). The sync writes only the columns it changed (see below).
 `StapelUsernameValidator` refuses `shadow_` followed by 32 hex digits (any
 letter case), so an issuer that validates usernames with it cannot register
 the reserved name. Existing rows are unaffected: validators run on forms and
-serializers, not on save. Independently of the issuer, a username of that
+serializers, not on save. The pattern exported to OpenAPI schemas spells the
+case-insensitivity as character classes
+(`^(?![sS][hH][aA][dD][oO][wW]_[0-9a-fA-F]{32}$)...`), so it compiles in
+ECMAScript engines without flags; the NFKC refusal runs in Python only. Independently of the issuer, a username of that
 shape arriving at the token seam or the event path that is not the caller's
 OWN reserved name is treated as a held username: the row is created under
 the caller's own reserved name (WARNING line with
