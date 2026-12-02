@@ -232,3 +232,44 @@ def check_tombstone_ttl(app_configs=None, **kwargs):
              "it derive from JWT_REFRESH_TOKEN_LIFETIME automatically.",
         id=E002_TOMBSTONE_TTL_TOO_SHORT,
     )]
+
+
+E003_SHADOW_IDENTITY_CONFLICT_UNKNOWN = declare_security_critical(
+    "stapel_core.jwt.E003",
+    "an unrecognised shadow identity-conflict mode is a typo that looks like "
+    "a decision; the seam runs keep_both regardless",
+)
+W003_SHADOW_IDENTITY_CONFLICT_REKEY = declare_security_critical(
+    "stapel_core.jwt.W003",
+    "rekey mode deletes a local user row, and everything that cascades from "
+    "it, whenever a token's username, email or phone matches it",
+)
+
+
+@checks.register("stapel_blacklist")
+def check_shadow_identity_conflict(app_configs=None, **kwargs):
+    """E003 for an unknown ``STAPEL_JWT_SHADOW_IDENTITY_CONFLICT``; W003 for
+    ``"rekey"``, so a destructive mode stays visible at every boot."""
+    from django.conf import settings
+
+    from stapel_core.django.jwt.utils import SHADOW_IDENTITY_CONFLICT_MODES
+
+    value = getattr(settings, "STAPEL_JWT_SHADOW_IDENTITY_CONFLICT", None)
+    if value is None or value == "keep_both":
+        return []
+    if value not in SHADOW_IDENTITY_CONFLICT_MODES:
+        return [checks.Error(
+            f"STAPEL_JWT_SHADOW_IDENTITY_CONFLICT is {value!r}, which is not "
+            f"one of {', '.join(SHADOW_IDENTITY_CONFLICT_MODES)}. The token "
+            "seam is running keep_both.",
+            hint='Set it to "keep_both" (the default) or "rekey", or remove it.',
+            id=E003_SHADOW_IDENTITY_CONFLICT_UNKNOWN,
+        )]
+    return [SecurityCriticalWarning(
+        'STAPEL_JWT_SHADOW_IDENTITY_CONFLICT is "rekey": when a mirrored '
+        "user's INSERT collides with another local id's username, email or "
+        "phone, that row is deleted and re-created under the token's id.",
+        hint='Remove the setting to use "keep_both". For a restored database, '
+             "move rows explicitly with manage.py rekey_shadow_user.",
+        id=W003_SHADOW_IDENTITY_CONFLICT_REKEY,
+    )]

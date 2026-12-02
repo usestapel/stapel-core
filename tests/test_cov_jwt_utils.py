@@ -475,6 +475,7 @@ class TestGetOrCreateUserFromJWT:
         assert result.is_staff is True
         assert result.groups.filter(name="Staff").exists()
 
+    @override_settings(STAPEL_JWT_SHADOW_IDENTITY_CONFLICT="rekey")
     def test_existing_user_matched_by_email_gets_new_pk(self):
         User = get_user_model()
         old = User.objects.create_user(username="oldpk", email="match@example.com")
@@ -488,6 +489,7 @@ class TestGetOrCreateUserFromJWT:
         assert str(result.pk) == new_pk
         assert not User.objects.filter(pk=old_pk).exists()
 
+    @override_settings(STAPEL_JWT_SHADOW_IDENTITY_CONFLICT="rekey")
     def test_existing_user_matched_by_phone_gets_new_pk(self):
         User = get_user_model()
         old = User.objects.create_user(

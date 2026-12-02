@@ -191,6 +191,57 @@ def _create_users_from_token() -> bool:
     return bool(getattr(settings, "JWT_CREATE_USERS_FROM_TOKEN", False))
 
 
+#: ``STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`` values. ``keep_both`` is the
+#: default and the value an unknown setting falls back to.
+SHADOW_IDENTITY_CONFLICT_MODES = ("keep_both", "rekey")
+SHADOW_IDENTITY_CONFLICT_DEFAULT = "keep_both"
+
+#: Counter for every non-pk collision the token seam resolves or refuses,
+#: labelled by ``mode`` and ``outcome``.
+SHADOW_IDENTITY_CONFLICT_METRIC = "jwt_shadow_identity_conflict_total"
+
+
+def shadow_identity_conflict_mode() -> str:
+    """What the token seam does when a mirrored row's INSERT collides with
+    ANOTHER local id's username, email or phone.
+
+    ``"keep_both"`` (default): never delete or modify the other row. A
+    username collision creates the new row under the deterministic fallback
+    username; any other collision is :class:`ShadowUserConflict` and the
+    token authenticates nobody.
+
+    ``"rekey"``: delete the other row and re-create it under the token's id.
+    That treats a username, email or phone match as proof of identity, and
+    it deletes everything that cascades from the other row.
+
+    An unrecognised value resolves to ``"keep_both"``; the
+    ``stapel_core.jwt.E003`` boot check names it.
+    """
+    from django.conf import settings
+
+    value = getattr(
+        settings, "STAPEL_JWT_SHADOW_IDENTITY_CONFLICT", SHADOW_IDENTITY_CONFLICT_DEFAULT
+    )
+    if value in SHADOW_IDENTITY_CONFLICT_MODES:
+        return value
+    return SHADOW_IDENTITY_CONFLICT_DEFAULT
+
+
+def _count_identity_conflict(mode: str, outcome: str) -> None:
+    try:
+        from stapel_core.observability import metrics
+
+        metrics.counter(
+            SHADOW_IDENTITY_CONFLICT_METRIC, 1.0, {"mode": mode, "outcome": outcome},
+            description=(
+                "Mirrored user rows whose INSERT collided with another local "
+                "id's username, email or phone."
+            ),
+        )
+    except Exception:  # pragma: no cover — the facade already guards itself
+        logger.debug("shadow identity conflict not counted", exc_info=True)
+
+
 def load_user_by_uid(uid: str) -> Optional[Dict[str, Any]]:
     """
     Load fresh user data from the database by primary key.
@@ -592,6 +643,92 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
     return user
 
 
+def _identity_conflict(pk, held, collision, *, mode: str = "keep_both"):
+    """Log, count and build the refusal for a collision this seam keeps."""
+    logger.error(
+        "shadow_identity_conflict user_id=%s mode=%s held_by_another=%s "
+        "outcome=refused error=%s",
+        pk,
+        mode,
+        ",".join(held) or "none",
+        type(collision).__name__,
+    )
+    _count_identity_conflict(mode, "refused")
+    conflict = ShadowUserConflict(
+        f"shadow row for {pk} not inserted: "
+        f"{', '.join(held) or 'a constraint'} held by another account"
+    )
+    conflict.logged = True
+    return conflict
+
+
+def _keep_both_on_identity_collision(
+    User, pk, user_data, collision, *, email, username, phone
+):
+    """``keep_both``: the other row is never deleted or modified.
+
+    A username is a label, so a username collision creates this account
+    under the deterministic fallback username. Usernames are not synced, so
+    the next request is a plain primary-key hit. Email, phone, a taken
+    fallback or an unknown constraint raise :class:`ShadowUserConflict`.
+    """
+    from stapel_core.django.users.shadow import _deterministic_username
+
+    held = [
+        field
+        for field, value in (("username", username), ("email", email), ("phone", phone))
+        if value and User.objects.filter(**{field: value}).exclude(pk=pk).exists()
+    ]
+    if "username" not in held:
+        raise _identity_conflict(pk, held, collision) from collision
+
+    fallback = _deterministic_username(
+        str(pk), anonymous=bool(user_data.get("is_anonymous"))
+    )
+    if fallback == username or User.objects.filter(username=fallback).exists():
+        raise _identity_conflict(pk, held + ["fallback username"], collision) from collision
+
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(
+                pk=pk,
+                email=email,
+                username=fallback,
+                is_staff=user_data.get("is_staff", False),
+                is_superuser=user_data.get("is_superuser", False),
+                is_active=user_data.get("is_active", True),
+            )
+            _apply_jwt_fields(user, user_data, phone)
+            if "staff_roles" in user_data and hasattr(user, "staff_roles"):
+                user.staff_roles = [
+                    str(r) for r in (user_data.get("staff_roles") or [])
+                ]
+            user.set_unusable_password()
+            user.save()
+    except IntegrityError as retry:
+        raced = User.objects.filter(pk=pk).first()
+        if raced is not None:
+            return _sync_user_from_jwt(raced, user_data)
+        raise _identity_conflict(pk, held, retry) from retry
+
+    logger.warning(
+        "shadow_identity_conflict user_id=%s mode=keep_both "
+        "held_by_another=%s outcome=fallback_username username=%s",
+        pk,
+        ",".join(held),
+        fallback,
+    )
+    _count_identity_conflict("keep_both", "fallback_username")
+    if user.is_staff and not user.is_superuser:
+        _ensure_user_in_staff_group(user)
+    return user
+
+
+#: Non-pk collision handlers by mode. ``rekey`` is the inline legacy path in
+#: :func:`_get_or_create_user_from_jwt`; a new mode adds an entry here.
+_IDENTITY_CONFLICT_HANDLERS = {"keep_both": _keep_both_on_identity_collision}
+
+
 def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None):
     """Core get-or-create logic for :func:`get_or_create_user_from_jwt`.
 
@@ -734,8 +871,18 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
                     )
                     return _sync_user_from_jwt(raced, user_data)
 
-                # The collision was on an alternate unique key, so a row for
-                # this person exists under a DIFFERENT local id.
+                # The collision was on an alternate unique key: another local
+                # id holds this token's username, email or phone. Every mode
+                # but "rekey" has a handler; "rekey" continues below.
+                handler = _IDENTITY_CONFLICT_HANDLERS.get(
+                    shadow_identity_conflict_mode()
+                )
+                if handler is not None:
+                    return handler(
+                        User, pk, user_data, collision,
+                        email=email, username=username, phone=phone,
+                    )
+
                 existing_user = None
                 if phone:
                     existing_user = User.objects.filter(phone=phone).first()
@@ -822,7 +969,8 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
 
             return user
         except Exception as e:
-            logger.error(f"Error creating user: {e}", exc_info=True)
+            if not getattr(e, "logged", False):
+                logger.error(f"Error creating user: {e}", exc_info=True)
             reasons.append(f"shadow row creation failed ({type(e).__name__})")
             return None
     except Exception as e:

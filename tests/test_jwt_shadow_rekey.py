@@ -47,7 +47,13 @@ from stapel_core.django.management.commands.lift_tombstones import (
 LOCMEM = "django.core.cache.backends.locmem.LocMemCache"
 STORE = {"default": {"BACKEND": LOCMEM, "LOCATION": "d320-store", "KEY_PREFIX": "svc"}}
 
-CONSUMER = dict(JWT_CREATE_USERS_FROM_TOKEN=True, CACHES=STORE)
+# The re-key is the "rekey" identity-conflict mode, pinned here; the default
+# ("keep_both") never deletes. See tests/test_shadow_identity_conflict.py.
+CONSUMER = dict(
+    JWT_CREATE_USERS_FROM_TOKEN=True,
+    CACHES=STORE,
+    STAPEL_JWT_SHADOW_IDENTITY_CONFLICT="rekey",
+)
 ISSUER = dict(JWT_CREATE_USERS_FROM_TOKEN=False, CACHES=STORE)
 
 

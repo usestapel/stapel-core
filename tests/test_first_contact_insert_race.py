@@ -38,6 +38,13 @@ from stapel_core.django.jwt.utils import (
 
 CONSUMER = dict(JWT_CREATE_USERS_FROM_TOKEN=True)
 
+
+@pytest.fixture(autouse=True, params=["keep_both", "rekey"])
+def identity_conflict_mode(request):
+    """The pk race is resolved the same way whatever a non-pk collision does."""
+    with override_settings(STAPEL_JWT_SHADOW_IDENTITY_CONFLICT=request.param):
+        yield request.param
+
 requires_postgres = pytest.mark.skipif(
     connection.vendor != "postgresql",
     reason="needs a real Postgres: set STAPEL_TEST_DATABASE_URL (MODULE.md)",

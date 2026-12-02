@@ -2,6 +2,55 @@
 
 ## [Unreleased]
 
+Pre-1.0 minor: read this. Deployments in consumer mode change behaviour by
+default (see the first section below).
+
+### Changed — the token seam never deletes another account's row (`STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`)
+
+When a mirrored row's INSERT collided with another local id's username,
+email or phone, `get_or_create_user_from_jwt` took that row to be the same
+person under an old id. It deleted the row, with everything that cascades
+from it, and re-created it under the token's id. A username is not an
+identity: issuers rename accounts (`anon_` to `user_` on signup), consumers
+never sync usernames, and the deleted row could belong to somebody else.
+Event projections that apply issuer claims through this function inherited
+the same behaviour.
+
+New setting `STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`:
+
+- `"keep_both"` (**default**) never deletes or modifies the other row.
+  - A username collision creates the token's account under the fallback
+    username `user_<uid hex12>` (`anon_…` for a guest). The request
+    authenticates as the token's id, and later requests are plain
+    primary-key hits.
+  - An email or phone collision (under a host unique index), or a fallback
+    name that is also taken, raises `ShadowUserConflict`. The seam returns
+    `None` with the reason `shadow row creation failed (ShadowUserConflict)`,
+    so the request is unauthenticated, not a 500.
+- `"rekey"` keeps the previous delete-and-recreate. Choosing it reports
+  `stapel_core.jwt.W003` (security-critical) at every boot. An unknown value
+  runs `keep_both` and fails `stapel_core.jwt.E003`.
+
+Each collision logs one line with the stable key `shadow_identity_conflict`
+(ERROR when refused, WARNING when the fallback name is used) and increments
+`jwt_shadow_identity_conflict_total{mode,outcome}`. The first-contact race on
+the primary key is resolved the same way in both modes.
+
+What a consumer deployment may notice: an account whose username matches an
+existing local row now gets a second row under `user_<hex>` instead of
+replacing that row. An account whose email or phone matches another row
+under a unique index is refused at this service until the conflict is
+resolved.
+
+### Added — `manage.py rekey_shadow_user <old_id> <new_id>`
+
+This is the explicit repair for a restored service database in which one
+person has an old local id. It is a dry run by default and lists, per model,
+the rows the move deletes. With `--apply` it copies the columns, groups and
+permissions onto the new id and deletes the old row inside `shadow_rekey`,
+so no deletion tombstone is written. It refuses to run at the issuer, a
+missing old row, and an existing target id.
+
 ### Fixed — an event handler no longer demotes or deletes user rows
 
 `ensure_shadow_user` delegated the INSERT to `get_or_create_user_from_jwt`,
@@ -32,8 +81,7 @@ Behaviour change for callers: an event whose username, email or phone
 belongs to another account now yields `None` instead of a row re-keyed to the
 event's id.
 
-`get_or_create_user_from_jwt` (the token seam, and the `user.created`
-projections that call it directly) is unchanged.
+The token seam's non-pk collisions are covered in the section above.
 
 ## [0.99.8] — 2026-12-02
 

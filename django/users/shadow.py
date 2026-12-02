@@ -160,7 +160,7 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
         held = _holders(User, uid, fields)
         raise ShadowUserConflict(
             f"shadow row for {uid} not inserted: "
-            f"{', '.join(held) or 'a constraint'} held by another account ({exc})"
+            f"{', '.join(held) or 'a constraint'} held by another account"
         ) from exc
     return user
 

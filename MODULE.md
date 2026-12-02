@@ -2282,6 +2282,7 @@ namespace, which alias) and its public API is unchanged.
 STAPEL_JWT_REVOCATION_CACHE = "default"                  # alias to borrow
 STAPEL_JWT_REVOCATION_NAMESPACE = "stapel_revocation"    # the shared prefix
 STAPEL_JWT_TOMBSTONE_TTL = 604800   # optional; clamped to JWT_REFRESH_TOKEN_LIFETIME
+STAPEL_JWT_SHADOW_IDENTITY_CONFLICT = "keep_both"   # or "rekey" (legacy, destructive)
 ```
 
 System checks (tag `stapel_blacklist`): `stapel_core.revocation.E001` — the
@@ -2397,7 +2398,37 @@ else first, that row is returned untouched. A username/email/phone held by
 another id raises `ShadowUserConflict` and deletes nothing.
 `ensure_shadow_user` reports that as `None` and logs it at ERROR. The tombstone
 and deactivation gates run first, and in authoritative mode it returns `None`.
-The token seam keeps its sync and its re-key.
+
+**Token-seam identity collisions** (`STAPEL_JWT_SHADOW_IDENTITY_CONFLICT`,
+`django/jwt/utils.py`). The token seam, `get_or_create_user_from_jwt`, inserts
+first. This setting decides what happens when that INSERT collides with
+ANOTHER local id's username, email or phone. It applies to every caller of
+the seam, including event projections that apply issuer claims through it.
+
+| Collision with another id | `"keep_both"` (default) | `"rekey"` |
+|---|---|---|
+| username | new row under `user_<uid hex12>` (`anon_…` for a guest); the other row untouched | other row deleted (with its cascades), re-created under the token's id |
+| fallback username also taken | `ShadowUserConflict`, nothing deleted | n/a |
+| email or phone (host unique index) | `ShadowUserConflict`, nothing deleted | other row deleted and re-created |
+| primary key (first-contact race) | re-read and sync the winner's row | same |
+
+A `ShadowUserConflict` makes the seam return `None` with the refusal reason
+`shadow row creation failed (ShadowUserConflict)`, so every authentication
+path answers "not authenticated", not a 500. Each collision logs one line with
+the stable key `shadow_identity_conflict`: ERROR for `outcome=refused`,
+WARNING for `outcome=fallback_username`. Each one also increments the counter
+`jwt_shadow_identity_conflict_total{mode,outcome}`. Usernames are not synced
+from tokens, so a row created under the fallback name stays under it, and the
+account's next request is a plain primary-key hit. An unknown value runs
+`keep_both` and fails the boot check `stapel_core.jwt.E003`. `"rekey"` reports
+`stapel_core.jwt.W003` (security-critical) at every boot.
+
+A restored service database where the same person has an old local id is
+repaired explicitly, in consumer mode only:
+`manage.py rekey_shadow_user <old_id> <new_id>` lists the rows that would be
+deleted with the old row, per model. `--apply` moves the row: columns, groups
+and permissions are copied, and the delete runs inside `shadow_rekey`, so no
+tombstone is written. Cascaded rows are still deleted.
 
 ### OAuth providers & audience verification (`oauth.py`)
 
