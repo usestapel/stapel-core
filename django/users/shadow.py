@@ -33,14 +33,18 @@ account. An event is not a token: it may not assert ``is_staff``,
 to pass any of them on even when the payload carries them. Those fields
 arrive from the right authority the first time the person presents a JWT.
 
-WHY IT NEVER TOUCHES AN EXISTING ROW. ``get_or_create_user_from_jwt`` is a
-SYNC as well as a get-or-create: in consumer mode it REPLACES ``is_staff``
-and ``is_superuser`` from the claims on every call, because a token is the
-issuer speaking about the account right now. Feed it an event payload, which
-by the rule above carries no privileges, and it reads that silence as
-"``False``" and demotes a staff shadow row — from a handler whose only
-business was a foreign key. So the existing row is returned untouched and
-the creating seam is reached only when there is no row at all.
+WHY IT ONLY EVER INSERTS. The token seam,
+``get_or_create_user_from_jwt``, is a SYNC as well as a get-or-create: in
+consumer mode it REPLACES ``is_staff`` and ``is_superuser`` from the claims,
+because a token is the issuer speaking about the account right now. An event
+payload carries no privileges, so the seam reads that silence as ``False``.
+And when its INSERT collides on a username, email or phone held by another
+local id, it deletes that row and re-creates it under the new id. Neither is
+an event handler's business, so this module does not call it.
+:func:`create_shadow_row` is the whole write: one INSERT of a row with no
+privileges. If the id was inserted by somebody else in the meantime, that
+row is returned exactly as it is. If another account holds the username,
+email or phone, nothing is deleted and :class:`ShadowUserConflict` is raised.
 """
 
 from __future__ import annotations
@@ -48,6 +52,8 @@ from __future__ import annotations
 import logging
 import uuid
 from typing import Any, Mapping, Optional
+
+from django.db import IntegrityError, transaction
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +94,77 @@ def _is_uuid(value: Any) -> bool:
     return True
 
 
+def _holders(User, uid: str, fields: Mapping[str, Any]) -> list[str]:
+    """Which unique-looking identity values another local id already holds."""
+    held = []
+    for field in ("username", "email", "phone"):
+        value = fields.get(field)
+        if value and User._default_manager.filter(**{field: value}).exclude(pk=uid).exists():
+            held.append(field)
+    return held
+
+
+def create_shadow_row(uid: str, identity: Mapping[str, Any]):
+    """INSERT the shadow row for *uid*, or return the row already under it.
+
+    *identity* may carry ``email``, ``username``, ``phone``, ``auth_type`` and
+    ``is_anonymous``; every other key is ignored. The row is inserted with
+    ``is_staff``, ``is_superuser`` and ``staff_roles`` cleared, no groups, no
+    permissions and an unusable password, whatever *identity* says.
+
+    * Lost race on the id: the existing row is re-read and returned
+      untouched. No UPDATE is ever issued.
+    * Any other uniqueness collision (a username, email or phone that belongs
+      to another id): nothing is deleted or changed, and
+      :class:`~stapel_core.django.jwt.utils.ShadowUserConflict` (an
+      ``IntegrityError``) is raised naming the fields.
+
+    The INSERT runs in a savepoint, so a caller's transaction stays usable
+    after either outcome. *uid* is the string form, exactly as the token seam
+    receives it from a claim.
+    """
+    from django.contrib.auth import get_user_model
+
+    from stapel_core.django.jwt.utils import ShadowUserConflict
+
+    User = get_user_model()
+    manager = User._default_manager
+
+    fields: dict[str, Any] = {}
+    for field in _IDENTITY_FIELDS:
+        value = identity.get(field)
+        if value:
+            fields[field] = value
+    if "is_anonymous" in identity:
+        fields["is_anonymous"] = bool(identity["is_anonymous"])
+    if fields.get("email") and hasattr(manager, "normalize_email"):
+        fields["email"] = manager.normalize_email(fields["email"])
+    if fields.get("username"):
+        fields["username"] = User.normalize_username(fields["username"])
+
+    user = User(pk=uid, **fields)
+    user.is_staff = False
+    user.is_superuser = False
+    user.is_active = True
+    if hasattr(user, "staff_roles"):
+        user.staff_roles = []
+    user.set_unusable_password()
+
+    try:
+        with transaction.atomic(using=manager.db):
+            user.save(force_insert=True, using=manager.db)
+    except IntegrityError as exc:
+        existing = manager.filter(pk=uid).first()
+        if existing is not None:
+            return existing
+        held = _holders(User, uid, fields)
+        raise ShadowUserConflict(
+            f"shadow row for {uid} not inserted: "
+            f"{', '.join(held) or 'a constraint'} held by another account ({exc})"
+        ) from exc
+    return user
+
+
 def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
     """The local user row for *user_id*, created from *payload* if missing.
 
@@ -110,11 +187,16 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
     * ``JWT_CREATE_USERS_FROM_TOKEN`` is off — the deployment says its own
       user table is authoritative, and a background worker is the last place
       allowed to overrule that;
-    * creation failed, which is logged with the exception.
+    * creation failed, which is logged with the exception — including a
+      :class:`~stapel_core.django.jwt.utils.ShadowUserConflict`, when the
+      payload's username, email or phone belongs to another account. That
+      account's row is left as it is.
 
     A ``None`` is a decision, not a crash: the caller skips its write and
     says so. It is idempotent — a second call returns the first call's row
-    and writes nothing.
+    and writes nothing. A row that exists, including one another writer
+    inserted between this function's check and its INSERT, is returned
+    untouched.
     """
     uid = str(user_id).strip() if user_id is not None else ""
     if not uid or uid.lower() in ("none", "null"):
@@ -182,20 +264,22 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
         identity.setdefault("auth_type", "anonymous")
     identity.setdefault("username", _deterministic_username(uid, anonymous=anonymous))
 
-    from stapel_core.django.jwt.utils import get_or_create_user_from_jwt
-
-    user = get_or_create_user_from_jwt(identity)
-    if user is None:
+    try:
+        user = create_shadow_row(uid, identity)
+    except Exception as exc:
         logger.error(
             "ensure_shadow_user: could not materialise the shadow row for "
-            "user %s from the event (payload=%r)",
+            "user %s from the event: %s: %s (payload=%r)",
             uid,
+            type(exc).__name__,
+            exc,
             payload,
+            exc_info=True,
         )
         return None
 
-    logger.info("ensure_shadow_user: materialised the shadow row for user %s", uid)
+    logger.info("ensure_shadow_user: shadow row for user %s is present", uid)
     return user
 
 
-__all__ = ["ensure_shadow_user"]
+__all__ = ["create_shadow_row", "ensure_shadow_user"]

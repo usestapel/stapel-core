@@ -1,5 +1,40 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed — an event handler no longer demotes or deletes user rows
+
+`ensure_shadow_user` delegated the INSERT to `get_or_create_user_from_jwt`,
+which is a sync and a re-key as well as a create. That caused two defects:
+
+- **A lost race demoted the winner.** If the row appeared between the
+  handler's existence check and its INSERT (for example, the account's first
+  authenticated request), the token seam synced the event's privilege-free
+  payload onto it. In consumer mode that cleared `is_staff` and
+  `is_superuser` and overwrote `email`. This was reproduced on Postgres with
+  two concurrent transactions.
+- **A collision deleted another account.** An event whose username (or email
+  under a unique index) belonged to a different local id made the seam
+  delete that row and re-create it under the event's id.
+
+`ensure_shadow_user` now writes through a new insert-only primitive,
+`stapel_core.django.users.shadow.create_shadow_row`:
+
+- It does one INSERT in a savepoint and never issues an UPDATE or DELETE.
+- The new row has `is_staff`, `is_superuser` and `staff_roles` cleared and
+  `is_active=True`, whatever the payload carries.
+- If the id already exists after a lost race, that row is returned untouched.
+- Any other uniqueness collision raises `ShadowUserConflict` naming the
+  colliding fields. `ensure_shadow_user` returns `None` for it and logs it
+  at ERROR, which is its documented contract for "creation failed".
+
+Behaviour change for callers: an event whose username, email or phone
+belongs to another account now yields `None` instead of a row re-keyed to the
+event's id.
+
+`get_or_create_user_from_jwt` (the token seam, and the `user.created`
+projections that call it directly) is unchanged.
+
 ## [0.99.8] — 2026-12-02
 
 Patch. No migration.

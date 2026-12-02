@@ -2386,6 +2386,19 @@ writes to it, and a migration path for tokens already in the wild. Also:
 design (default off) — the tombstone closes resurrection, not elevation; the
 staff claim is still authoritative in that mode by construction.
 
+**Event-driven shadow rows are insert-only** (`django/users/shadow.py`).
+`ensure_shadow_user(user_id, payload)` is what an event handler calls before
+writing a row with a foreign key to `users`. It never goes through
+`get_or_create_user_from_jwt`, because that function syncs flags onto an
+existing row and re-keys rows on a username/email/phone collision. Its single
+write is `create_shadow_row(uid, identity)`: one INSERT with `is_staff`,
+`is_superuser` and `staff_roles` cleared. If the id was inserted by somebody
+else first, that row is returned untouched. A username/email/phone held by
+another id raises `ShadowUserConflict` and deletes nothing.
+`ensure_shadow_user` reports that as `None` and logs it at ERROR. The tombstone
+and deactivation gates run first, and in authoritative mode it returns `None`.
+The token seam keeps its sync and its re-key.
+
 ### OAuth providers & audience verification (`oauth.py`)
 
 `OAuthProvider` is the registry seam every stapel OAuth integration builds on: subclass it, implement `get_user_data`, `register_provider(MyProvider())` from your `AppConfig.ready()`.
