@@ -17,6 +17,25 @@ callers turn it into 503, never 403 — and the two places that used to swallow
 it (``require_capability`` on ``FunctionCallError``, and the degrade path's
 membership lookup) stopped in 0.47.0. A user locked out by an outage and a user
 correctly refused must not receive the same answer.
+
+Delegated requests
+------------------
+While the request being served was admitted under a delegated token
+(``stapel_core.django.jwt.delegation.current_delegation()``), every lookup
+here also needs the workspace's ``connectors_allowed`` switch in the answer
+(stapel-workspaces >= 0.42.0 sends it in every per-(workspace, user) answer):
+
+* ``false`` → not a member, for this request;
+* absent or not a bool → no verdict: :class:`WorkspaceLookupUnavailable`
+  under ``strict``, ``None`` otherwise. An older workspaces service therefore
+  fails closed for delegated requests and changes nothing for first-party ones.
+
+Delegated verdicts live under their own cache keys
+(``workspaces:membership-delegated:v1:<ws>:<user>`` and
+``workspaces:capability-delegated:v1:<ws>:<user>:<capability>``) and hold a
+structured value ``{"v": 1, "role": <role or None>}``; anything else found
+there is a miss. First-party keys and values are unchanged. Neither family is
+ever read for the other kind of request.
 """
 
 from __future__ import annotations
@@ -206,6 +225,83 @@ def _cache_key(workspace_id, user_id) -> str:
     return f"workspaces:membership:{workspace_id}:{user_id}"
 
 
+#: Version of the structured value stored under the delegated cache keys.
+DELEGATED_VERDICT_VERSION = 1
+
+#: Field of the workspaces answers a delegated verdict requires.
+CONNECTORS_FIELD = "connectors_allowed"
+
+
+def _delegated_cache_key(workspace_id, user_id) -> str:
+    # A different prefix, not a suffix: no workspace, user or capability
+    # string can make a first-party key equal a delegated one.
+    return (
+        f"workspaces:membership-delegated:v{DELEGATED_VERDICT_VERSION}:"
+        f"{workspace_id}:{user_id}"
+    )
+
+
+def _delegated_capability_cache_key(workspace_id, user_id, capability) -> str:
+    return (
+        f"workspaces:capability-delegated:v{DELEGATED_VERDICT_VERSION}:"
+        f"{workspace_id}:{user_id}:{capability}"
+    )
+
+
+def _is_delegated() -> bool:
+    """Is the request being served admitted under a delegated token?"""
+    from stapel_core.django.jwt.delegation import current_delegation
+
+    return current_delegation() is not None
+
+
+def _read_delegated(key: str) -> tuple[bool, Optional[str]]:
+    """``(hit, role)`` from a delegated cache key; anything unexpected is a miss."""
+    value = cache.get(key)
+    if not isinstance(value, dict) or value.get("v") != DELEGATED_VERDICT_VERSION:
+        return False, None
+    role = value.get("role")
+    if role is None or (isinstance(role, str) and role):
+        return True, role
+    return False, None
+
+
+def _store_delegated(key: str, role: Optional[str]) -> None:
+    cache.set(
+        key, {"v": DELEGATED_VERDICT_VERSION, "role": role}, CACHE_TTL_SECONDS
+    )
+
+
+def _connectors_allowed(body) -> Optional[bool]:
+    """The answer's ``connectors_allowed`` when it is a real bool, else ``None``."""
+    if not isinstance(body, dict):
+        return None
+    value = body.get(CONNECTORS_FIELD)
+    return value if isinstance(value, bool) else None
+
+
+def _json_body(resp):
+    try:
+        return resp.json()
+    except Exception:  # not JSON: no field to read
+        return None
+
+
+def _no_delegated_verdict(peer: str, detail: str, *, strict: bool):
+    """A delegated lookup whose answer lacks ``connectors_allowed``."""
+    _no_verdict_log.report(
+        peer, "connectors_field",
+        f"{detail}: the answer has no boolean {CONNECTORS_FIELD} "
+        "(stapel-workspaces < 0.42.0?); a delegated request gets no verdict",
+    )
+    if strict:
+        raise WorkspaceLookupUnavailable(
+            f"{detail}: no {CONNECTORS_FIELD} in the answer",
+            reason="connectors_field",
+        )
+    return None
+
+
 def _role_at_least(role: str, minimum: str) -> bool:
     try:
         return ROLE_HIERARCHY.index(role) >= ROLE_HIERARCHY.index(minimum)
@@ -284,6 +380,9 @@ def get_membership(workspace_id, user_id, *, strict: bool = False) -> Optional[M
     that a NON-answer is never cached and never silently equated with "not a
     member".
     """
+    if _is_delegated():
+        return _get_delegated_membership(workspace_id, user_id, strict=strict)
+
     key = _cache_key(workspace_id, user_id)
     cached = cache.get(key)
     if cached is not None:
@@ -324,6 +423,59 @@ def get_membership(workspace_id, user_id, *, strict: bool = False) -> Optional[M
     if not role:
         return None
     cache.set(key, role, CACHE_TTL_SECONDS)
+    return Membership(workspace_id=workspace_id, user_id=user_id, role=role)
+
+
+def _get_delegated_membership(
+    workspace_id, user_id, *, strict: bool
+) -> Optional[Membership]:
+    """:func:`get_membership` for a request under a delegated token."""
+    key = _delegated_cache_key(workspace_id, user_id)
+    hit, role = _read_delegated(key)
+    if hit:
+        if role is None:
+            return None
+        return Membership(workspace_id=workspace_id, user_id=user_id, role=role)
+
+    try:
+        resp = _internal_get(f"/{workspace_id}/members/{user_id}")
+    except WorkspaceLookupUnavailable as exc:
+        _no_verdict_log.report(
+            WORKSPACES_SERVICE_URL, exc.reason, f"membership lookup failed: {exc}"
+        )
+        if strict:
+            raise
+        return None
+
+    if resp.status_code not in (200, 404):
+        reason = f"status_{resp.status_code}"
+        _no_verdict_log.report(
+            WORKSPACES_SERVICE_URL, reason,
+            f"membership lookup returned {resp.status_code} for "
+            f"{workspace_id}/{user_id}",
+        )
+        if strict:
+            raise WorkspaceLookupUnavailable(
+                f"workspaces answered {resp.status_code}", reason=reason
+            )
+        return None
+
+    body = _json_body(resp)
+    allowed = _connectors_allowed(body)
+    if allowed is None:
+        return _no_delegated_verdict(
+            WORKSPACES_SERVICE_URL,
+            f"membership lookup for {workspace_id}/{user_id}",
+            strict=strict,
+        )
+    _no_verdict_log.recovered(WORKSPACES_SERVICE_URL)
+    if resp.status_code == 404 or allowed is False:
+        _store_delegated(key, None)
+        return None
+    role = body.get("role")
+    if not isinstance(role, str) or not role:
+        return None
+    _store_delegated(key, role)
     return Membership(workspace_id=workspace_id, user_id=user_id, role=role)
 
 
@@ -423,13 +575,26 @@ def require_capability(
     be refusal-with-a-reason rather than a fabricated verdict.
 
     A no-verdict is never cached either way: the next call retries.
+
+    Under a delegated token the answer must also carry ``connectors_allowed``
+    (see the module docstring); the degrade path goes through
+    :func:`get_membership`, which applies the same rule.
     """
-    key = _capability_cache_key(workspace_id, user_id, capability)
-    cached = cache.get(key)
-    if cached is not None:
-        if cached == "__deny__":
-            return None
-        return Membership(workspace_id=workspace_id, user_id=user_id, role=cached)
+    delegated = _is_delegated()
+    if delegated:
+        key = _delegated_capability_cache_key(workspace_id, user_id, capability)
+        hit, role = _read_delegated(key)
+        if hit:
+            if role is None:
+                return None
+            return Membership(workspace_id=workspace_id, user_id=user_id, role=role)
+    else:
+        key = _capability_cache_key(workspace_id, user_id, capability)
+        cached = cache.get(key)
+        if cached is not None:
+            if cached == "__deny__":
+                return None
+            return Membership(workspace_id=workspace_id, user_id=user_id, role=cached)
 
     from stapel_core.comm import call
     from stapel_core.comm.exceptions import (
@@ -482,6 +647,22 @@ def require_capability(
             ) from exc
         return None
 
+    if delegated:
+        connectors = _connectors_allowed(result)
+        if connectors is None:
+            return _no_delegated_verdict(
+                CAPABILITY_FUNCTION,
+                f"capability check for {workspace_id}/{user_id}",
+                strict=strict,
+            )
+        _no_verdict_log.recovered(CAPABILITY_FUNCTION)
+        role = result.get("role")
+        if connectors and result.get("allowed") is True and isinstance(role, str) and role:
+            _store_delegated(key, role)
+            return Membership(workspace_id=workspace_id, user_id=user_id, role=role)
+        _store_delegated(key, None)
+        return None
+
     _no_verdict_log.recovered(CAPABILITY_FUNCTION)
     allowed = bool((result or {}).get("allowed"))
     role = (result or {}).get("role")
@@ -507,7 +688,14 @@ def invalidate_membership_cache(
     write (join, provision, role change, suspension): it rarely holds a
     cached verdict of its own, so a miss there is the ordinary case and is
     logged at DEBUG instead of a warning per membership change.
+
+    The delegated verdict for the same pair (its own key) is dropped too; the
+    report describes the first-party key.
     """
+    try:
+        cache.delete(_delegated_cache_key(workspace_id, user_id))
+    except Exception as exc:  # the first-party drop below reports the cache state
+        logger.warning("could not drop the delegated membership verdict: %s", exc)
     return drop_cache_key(
         cache,
         _cache_key(workspace_id, user_id),

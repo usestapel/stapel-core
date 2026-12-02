@@ -46,6 +46,14 @@ is refused before any rule is tried. Rules are operator-trusted: nothing
 detects a catastrophically backtracking expression, the length cap bounds the
 input a token holder can feed one.
 
+Request context. :func:`admit` also records the delegation in a context
+variable, read with :func:`current_delegation` / :func:`is_delegated` by code
+that has no request object (the workspace membership lookups in
+``stapel_core.django.workspaces`` are the first consumer). It is cleared on
+``request_started`` and ``request_finished``, so a worker thread that served a
+delegated request starts the next one clean. A stale value can only narrow
+access, never widen it.
+
 Settings (``STAPEL_DELEGATION``)::
 
     STAPEL_DELEGATION = {
@@ -58,9 +66,11 @@ from __future__ import annotations
 
 import logging
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
+from django.core.signals import request_finished, request_started
 from rest_framework import exceptions
 
 from stapel_core.conf import AppSettings
@@ -81,8 +91,10 @@ __all__ = [
     "DelegationRefused",
     "DelegationScopeDenied",
     "admit",
+    "current_delegation",
     "delegation_max_lifetime",
     "delegation_settings",
+    "is_delegated",
     "is_read_only",
     "path_allowed",
     "privileged_reason",
@@ -117,6 +129,11 @@ DELEGATION_SAFE_METHODS = frozenset({"GET", "HEAD"})
 #: Attribute on the Django ``HttpRequest`` carrying the admitted delegation.
 _REQUEST_ATTR = "_stapel_delegation"
 
+#: The delegation the current request was admitted under. Set only by
+#: :func:`admit`; cleared at the start and the end of every request.
+_CURRENT: ContextVar[Optional["Delegation"]] = ContextVar(
+    "stapel_current_delegation", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -387,6 +404,15 @@ def admit(request, token: str):
     if reason:
         _refuse(f"{reason}", http)
 
+    delegation = Delegation(
+        user_id=str(user_id),
+        scopes=scopes,
+        actor=actor_sub.strip(),
+        session_id=sid.strip(),
+        jti=str(payload["jti"]),
+        expires_at=int(payload["exp"]),
+    )
+
     if http.method not in DELEGATION_SAFE_METHODS:
         _deny(f"method {http.method} is not read-only", http)
     if not path_allowed(_routed_path(http), scopes):
@@ -400,19 +426,16 @@ def admit(request, token: str):
         # upper case, braces) onto this row; only the canonical form is admitted.
         _refuse("user_id claim is not the row's canonical id", http)
 
-    delegation = Delegation(
-        user_id=str(user_id),
-        scopes=scopes,
-        actor=actor_sub.strip(),
-        session_id=sid.strip(),
-        jti=str(payload["jti"]),
-        expires_at=int(payload["exp"]),
-    )
+    _mark(http, _REQUEST_ATTR, delegation)
+    _CURRENT.set(delegation)
+    return user, delegation
+
+
+def _mark(http, attr: str, delegation: Delegation) -> None:
     try:
-        setattr(http, _REQUEST_ATTR, delegation)
+        setattr(http, attr, delegation)
     except AttributeError:  # a request object that refuses attributes
         pass
-    return user, delegation
 
 
 def is_delegated_token(token: Optional[str]) -> bool:
@@ -458,3 +481,35 @@ def is_read_only(request) -> bool:
     on a list endpoint) checks this and skips the write.
     """
     return request_delegation(request) is not None
+
+
+def current_delegation() -> Optional[Delegation]:
+    """The :class:`Delegation` the request being served was admitted under.
+
+    Read from a context variable, so it needs no request object: code deep
+    in a call chain (a membership lookup, a library helper) asks it directly.
+    ``None`` outside a request, for a first-party request, and before DRF
+    authentication has run for this request.
+    """
+    return _CURRENT.get()
+
+
+def is_delegated() -> bool:
+    """True while the request being served is admitted under a delegated token.
+
+    The request-free form of :func:`is_read_only`: a library that must skip a
+    write, or narrow an answer, for a delegated principal asks this instead of
+    depending on which view class it runs under.
+    """
+    return _CURRENT.get() is not None
+
+
+def _clear_current(**kwargs) -> None:
+    _CURRENT.set(None)
+
+
+# Connected at import: the variable is set only by admit() in this module, so
+# the receivers exist before any request can set it.
+request_started.connect(_clear_current, dispatch_uid="stapel_delegation_clear_started")
+request_finished.connect(_clear_current, dispatch_uid="stapel_delegation_clear_finished")
+
