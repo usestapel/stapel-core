@@ -1,6 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [0.99.8] — 2026-12-02
+
+Patch. No migration.
+
+Deployments can notice: anchors of the created_at/updated_at paginators are now opaque strings of the form `value~pk` (old anchors are still accepted), and a malformed anchor is a 400.
 
 ### Fixed — host `SPECTACULAR_SETTINGS` keys survive the import-order repair
 
