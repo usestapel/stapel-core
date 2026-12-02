@@ -2,7 +2,7 @@
 
 The Django substrate every Stapel module sits on: comm (Action/Function/Task/Signal/Projection inter-module communication over a transactional outbox), the transport-agnostic bus, AppSettings namespaces, step-up verification, self-documenting flows, i18n catalogs, the media/netintel/eventstore/captcha/secrets seams, the privilege gateway, the staff mandate, DRF API conventions (StapelResponse, error registry, permission classes, presenters, the serializer seam and thin-view base) and the URL-mount + cross-service navigation registries. No HTTP surface of its own worth cataloguing and no CTO-facing feature axes — the core is what the feature modules are made of.
 
-Contract: surface 58 · extension points 19 · error codes 44.
+Contract: surface 58 · extension points 21 · error codes 44.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Usage surface — call these before writing your own
@@ -176,6 +176,10 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   Register host-owned verification factors (subclass VerificationFactor) by dotted path — declaring is enough, CommonDjangoConfig.ready() calls load_configured_factors() at boot and pins the host's id over any library registration of the same name.
 - gdpr_registry [in_process_registry]
   GDPRProvider implementations a module registers for export/erasure; microservices mode consumes the same providers through GDPRServiceConsumerCommand.
+- register_boot_gate_tag [in_process_registry]
+  A library's settings-only, DB-free check tag joins the worker boot roster; additive only.
+- user_repointers [in_process_registry]
+  users.rekey: user ids without a foreign key that rekey_shadow_user moves.
 
 ## Error codes (44) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.

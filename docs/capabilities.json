@@ -90,6 +90,16 @@
       "summary": "GDPRProvider implementations a module registers for export/erasure; microservices mode consumes the same providers through GDPRServiceConsumerCommand."
     },
     {
+      "name": "register_boot_gate_tag",
+      "kind": "in_process_registry",
+      "summary": "A library's settings-only, DB-free check tag joins the worker boot roster; additive only."
+    },
+    {
+      "name": "user_repointers",
+      "kind": "in_process_registry",
+      "summary": "users.rekey: user ids without a foreign key that rekey_shadow_user moves."
+    },
+    {
       "name": "STAPEL_OBSERVABILITY[\"METRICS_BACKEND\"]",
       "kind": "dotted_path",
       "summary": "Where measurements land. Modules call stapel_core.observability.metrics.counter/gauge/histogram/timer and never import a client library; the deployment names a MetricsBackend subclass — PrometheusMetricsBackend (default, degrades to a no-op that check W002 reports when prometheus-client is absent), StatsdMetricsBackend, LoggingMetricsBackend, NoopMetricsBackend, or its own. A backend never raises into the caller: instrumentation that can fail a request fails exactly when the system is already unhappy."
