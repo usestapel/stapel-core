@@ -12,7 +12,9 @@ Opt-in, because it needs a second environment::
     uv venv /tmp/old && VIRTUAL_ENV=/tmp/old uv pip install stapel-core==0.99.5
     STAPEL_CROSS_VERSION_PYTHON=/tmp/old/bin/python pytest tests/test_delegation_cross_version.py -s
 
-Without the variable the test reports NOT ARMED and skips.
+Without the variable the test reports NOT ARMED and skips, unless
+``STAPEL_CROSS_VERSION_REQUIRED=1`` is set (CI sets both): then a missing
+interpreter is a failure, so the CI step cannot go green by skipping.
 """
 import json
 import os
@@ -55,9 +57,16 @@ print(json.dumps({
 '''
 
 
+REQUIRED = os.environ.get("STAPEL_CROSS_VERSION_REQUIRED") == "1"
+
+
 @pytest.mark.django_db
-@pytest.mark.skipif(not OLD_PYTHON, reason="NOT ARMED: set STAPEL_CROSS_VERSION_PYTHON")
+@pytest.mark.skipif(
+    not OLD_PYTHON and not REQUIRED, reason="NOT ARMED: set STAPEL_CROSS_VERSION_PYTHON"
+)
 def test_released_core_refuses_a_delegated_token():
+    if not OLD_PYTHON:
+        pytest.fail("STAPEL_CROSS_VERSION_REQUIRED=1 but STAPEL_CROSS_VERSION_PYTHON is unset")
     from stapel_core.django.jwt.provider import jwt_provider
     from stapel_core.django.jwt.utils import serialize_user_to_jwt_data
 

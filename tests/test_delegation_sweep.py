@@ -307,3 +307,131 @@ class TestNonDrfPathsRefuse:
         """Classified REVOCATION: a delegated token can be blacklisted, and then dies."""
         assert provider.blacklist_token(token) is True
         assert provider.validate_delegated_token(token) is None
+
+
+class TestOnlyOneModuleImportsPyJWT:
+    def test_only_jwt_handler_imports_jwt(self):
+        """A bare-name decode needs the module; only the handler may import it."""
+        importers = set()
+        for source in iter_own_sources(REPO):
+            rel = source.relative_to(REPO).as_posix()
+            if rel.startswith("tests/"):
+                continue
+            for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    if any(a.name == "jwt" or a.name.startswith("jwt.") for a in node.names):
+                        importers.add(rel)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    if node.module == "jwt" or node.module.startswith("jwt."):
+                        importers.add(rel)
+        assert importers == {"core/jwt_handler.py"}, importers
+
+
+# ---------------------------------------------------------------------------
+# HTTP-level: refresh, logout and the middleware's refresh path
+# ---------------------------------------------------------------------------
+
+pytest_urls = pytest.mark.urls("tests.delegation_urls")
+
+
+@pytest.mark.django_db
+@pytest_urls
+class TestRefreshAndLogoutViews:
+    def test_refresh_view_mints_nothing(self, settings, token):
+        from django.test import Client
+
+        from stapel_core.django.jwt.utils import jwt_cookie_names
+
+        settings.JWT_REFRESH_ALLOWED = True
+        client = Client()
+        client.cookies[jwt_cookie_names()[1]] = token
+        resp = client.post("/auth/refresh")
+        assert resp.status_code == 401
+        assert "access_token" not in resp.json()
+        assert not set(jwt_cookie_names()) & set(resp.cookies)
+
+    def test_logout_view_only_blacklists_that_token(self, provider, token, user):
+        from django.test import Client
+
+        from stapel_core.django.jwt.utils import jwt_cookie_names, serialize_user_to_jwt_data
+
+        access, refresh = provider.create_tokens_from_data(serialize_user_to_jwt_data(user))
+        other = provider.create_delegated_token(
+            user, scope="items.read", actor="client-2", session_id="sess-2"
+        )
+        from django.test import override_settings
+
+        with override_settings(
+            SESSION_ENGINE="django.contrib.sessions.backends.cache",
+            MIDDLEWARE=[
+                "django.contrib.sessions.middleware.SessionMiddleware",
+                "django.contrib.auth.middleware.AuthenticationMiddleware",
+                "stapel_core.django.jwt.middleware.JWTAuthMiddleware",
+                "django.middleware.common.CommonMiddleware",
+            ],
+        ):
+            resp = Client().post("/auth/logout", HTTP_AUTHORIZATION=f"Bearer {token}")
+        assert resp.status_code == 200
+        assert "access_token" not in resp.json()
+        for name in jwt_cookie_names():
+            if name in resp.cookies:  # only deletions, never a value
+                assert resp.cookies[name].value == ""
+        assert provider.validate_delegated_token(token) is None
+        assert provider.validate_delegated_token(other) is not None
+        assert provider.validate_token(access) is not None
+        assert provider.refresh_access_token(refresh) is not None
+
+
+@pytest.mark.django_db
+@pytest_urls
+class TestMiddlewareWithRefreshAllowed:
+    STACK = dict(
+        SESSION_ENGINE="django.contrib.sessions.backends.cache",
+        MIDDLEWARE=[
+            "django.contrib.sessions.middleware.SessionMiddleware",
+            "django.contrib.auth.middleware.AuthenticationMiddleware",
+            "stapel_core.django.jwt.middleware.JWTAuthMiddleware",
+            "django.middleware.common.CommonMiddleware",
+        ],
+    )
+
+    def _assert_anonymous_no_cookies(self, resp, settings):
+        from stapel_core.django.jwt.utils import jwt_cookie_names
+
+        assert resp.status_code == 200
+        assert resp.json() == {"authenticated": False}
+        set_cookies = {k for k, v in resp.cookies.items() if v.value}
+        assert not set_cookies & (set(jwt_cookie_names()) | {settings.SESSION_COOKIE_NAME})
+
+    def test_header(self, settings, token):
+        from django.test import Client, override_settings
+
+        settings.JWT_REFRESH_ALLOWED = True
+        with override_settings(**self.STACK):
+            resp = Client().get("/plain/whoami", HTTP_AUTHORIZATION=f"Bearer {token}")
+            self._assert_anonymous_no_cookies(resp, settings)
+
+    def test_cookies(self, settings, token):
+        from django.test import Client, override_settings
+
+        from stapel_core.django.jwt.utils import jwt_cookie_names
+
+        settings.JWT_REFRESH_ALLOWED = True
+        with override_settings(**self.STACK):
+            client = Client()
+            access_name, refresh_name = jwt_cookie_names()
+            client.cookies[access_name] = token
+            client.cookies[refresh_name] = token
+            self._assert_anonymous_no_cookies(client.get("/plain/whoami"), settings)
+
+    def test_control_access_token_is_authenticated(self, settings, provider, user):
+        """Control: the same stack authenticates a first-party token."""
+        from django.test import Client, override_settings
+
+        from stapel_core.django.jwt.utils import serialize_user_to_jwt_data
+
+        access, _ = provider.create_tokens_from_data(serialize_user_to_jwt_data(user))
+        settings.JWT_REFRESH_ALLOWED = True
+        with override_settings(**self.STACK):
+            resp = Client().get("/plain/whoami", HTTP_AUTHORIZATION=f"Bearer {access}")
+            assert resp.json() == {"authenticated": True}

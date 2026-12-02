@@ -26,6 +26,19 @@ pytest tests/
 mv __init__.py.hidden __init__.py
 ```
 
+### Cross-version gate (delegated tokens)
+
+`tests/test_delegation_cross_version.py` mints a delegated token with this
+tree and checks that a released core refuses it. CI arms it in its own step;
+locally it skips as NOT ARMED unless you point it at a second environment:
+
+```bash
+python -m venv /tmp/released-core
+/tmp/released-core/bin/pip install "stapel-core==0.99.5"
+STAPEL_CROSS_VERSION_PYTHON=/tmp/released-core/bin/python \
+STAPEL_CROSS_VERSION_REQUIRED=1 pytest tests/test_delegation_cross_version.py -v -rs
+```
+
 ## Lint
 
 ```bash

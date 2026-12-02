@@ -2638,12 +2638,12 @@ resource server that must never become the user.
 
 | Piece | What |
 |---|---|
-| `jwt_provider.create_delegated_token(user_or_claims, *, scope, actor, session_id, lifetime=None, extra=None)` | mint: `scope`, `act: {"sub": actor}`, `sid`, `jti`; lifetime clamped to `MAX_LIFETIME_SECONDS`; refuses a staff/superuser/anonymous/inactive principal; no refresh counterpart |
+| `jwt_provider.create_delegated_token(user_or_claims, *, scope, actor, session_id, lifetime=None, extra=None)` | mint: `scope`, `act: {"sub": actor}`, `sid`, `jti`; lifetime clamped to `MAX_LIFETIME_SECONDS`; a claims dict must state `is_staff`/`is_superuser`/`is_active` as bools and carry no `staff_roles`; `extra` may not set any registered, delegation, identity (`user_id`, the identifier field) or privilege claim (`ValueError`); the principal check runs on the merged claims; no refresh counterpart. `sid` is recorded, never checked: the minter records the `jti` against the session so the session's revocation blacklists it |
 | `jwt_provider.validate_delegated_token(token)` | signature, expiry, jti blacklist, user ban; only type `delegated`; requires `exp`/`iat`/`jti`; returns the full payload |
 | `jwt_provider.validate_token(token)` | unchanged: reaches `TokenManager.validate_access_token`, which refuses every type but `access` |
-| `JWTCookieAuthentication` → `delegation.admit()` | the ONLY door. 401 unless `ACCEPT` is `True`, the token is in the `Authorization` header with no JWT/session cookie beside it, claims `scope`/`act.sub`/`sid`/`user_id` are present, `exp - iat <= MAX_LIFETIME_SECONDS`, and neither claims nor local user are staff/superuser/anonymous/inactive. 403 `error.403.delegation_scope` unless the method is GET/HEAD and the path matches a scope rule. Success: `request.auth` is a `Delegation` |
+| `JWTCookieAuthentication` → `delegation.admit()` | the ONLY door. 401 unless `ACCEPT` is `True`; the token is in the `Authorization` header (scheme case-insensitive, any whitespace) with no JWT/session cookie beside it; claims `scope`/`act.sub`/`sid`/`user_id` are present; `exp - iat <= MAX_LIFETIME_SECONDS`; no `staff_roles` claim; every flag present is a real bool and none asserts staff/superuser/anonymous/inactive; and a local user row ALREADY exists that is none of those (plain lookup, plain truthiness). The row is never written: no claim sync, no shadow-row creation (first contact is 401 in both modes), no re-key, no roles stamped on the request user. 403 `error.403.delegation_scope` unless the method is GET/HEAD and the path matches a scope rule. Success: `request.auth` is a `Delegation` |
 | `request_delegation(request)` / `is_read_only(request)` | readers for library code that must skip a write on a read path |
-| `stapel_core.delegation.E001/E002/E003` | boot checks: `ACCEPT` with no usable rule; a rule that does not compile; malformed settings. Security-critical (not silenceable) |
+| `stapel_core.delegation.E001/E002/E003`, `W001/W002` | boot checks, all on the worker boot gate (`BOOT_GATE_TAGS`): `ACCEPT` with no usable rule; a rule that does not compile; malformed settings; a rule that matches `/`, the empty path or any path (W001); a scope name with whitespace (W002). Security-critical (not silenceable) |
 
 ```python
 STAPEL_DELEGATION = {
@@ -2655,8 +2655,12 @@ STAPEL_DELEGATION = {
 
 Path rules are matched with `re.fullmatch` against `request.path_info`, the
 string Django's resolver routes on (no `SCRIPT_NAME`, no query string,
-percent-decoded by the server). A path with an empty, `.` or `..` segment, a
-backslash, a literal `%` or a control character is refused before any rule.
+percent-decoded by the server). A path longer than 2048 characters, or with an
+empty, `.` or `..` segment, a backslash, a literal `%` or a control character
+is refused before any rule. Rules are **operator-trusted**: nothing detects a
+catastrophically backtracking expression such as `/(a+)+b`; the 2048-character
+cap bounds the input a token holder can feed one, and W001 flags rules that
+match everything.
 OPTIONS is not allowed: DRF's metadata answer lists the write actions the
 principal may perform. A token whose scopes name no rule on this service is 403.
 

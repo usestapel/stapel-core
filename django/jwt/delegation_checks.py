@@ -6,8 +6,14 @@ E002  a path rule is not a string or does not compile as a regular
       expression; that rule never matches.
 E003  ``SCOPES`` is not a mapping of name -> {"paths": [...]}, or
       ``MAX_LIFETIME_SECONDS`` is not a positive integer.
+W001  a rule matches ``/``, the empty path or an arbitrary sentinel path
+      (``.*``, ``/x|.*``, an empty rule): it grants the whole service.
+W002  a scope name is empty or contains whitespace; tokens carry scopes as a
+      space-separated list, so such a scope can never be granted.
 
-All three are security-critical: ``SILENCED_SYSTEM_CHECKS`` cannot hide them.
+All five are security-critical: ``SILENCED_SYSTEM_CHECKS`` cannot hide them.
+Catastrophic backtracking is NOT detected: rules are operator-trusted, and the
+admission path caps the routed path at 2048 characters.
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ from django.core import checks
 
 from stapel_core.django.check_guard import (
     SecurityCriticalError,
+    SecurityCriticalWarning,
     declare_security_critical,
 )
 
@@ -33,6 +40,33 @@ E003_BAD_SHAPE = declare_security_critical(
     "stapel_core.delegation.E003",
     "STAPEL_DELEGATION is malformed",
 )
+
+W001_RULE_TOO_BROAD = declare_security_critical(
+    "stapel_core.delegation.W001",
+    "a delegated-token path rule matches any path",
+)
+W002_SCOPE_NAME = declare_security_critical(
+    "stapel_core.delegation.W002",
+    "a delegated-token scope name can never be granted",
+)
+
+#: Paths no real rule should match; a rule that matches one matches anything.
+_SENTINEL_PATHS = (
+    "/",
+    "",
+    "/zz9-delegation-sentinel-4f1c",
+    "/zz9-delegation-sentinel-4f1c/a/b/c",
+)
+
+
+def _too_broad(rule: str) -> bool:
+    if not rule.strip():
+        return True
+    try:
+        pattern = re.compile(rule)
+    except re.error:
+        return False  # E002 reports it
+    return any(pattern.fullmatch(path) for path in _SENTINEL_PATHS)
 
 
 def _compiles(rule: str) -> bool:
@@ -65,6 +99,13 @@ def check_delegation_settings(app_configs=None, **kwargs):
                 id=E003_BAD_SHAPE,
             ))
             continue
+        if not name.strip() or any(ch.isspace() for ch in name):
+            findings.append(SecurityCriticalWarning(
+                f"STAPEL_DELEGATION['SCOPES'] name {name!r} is empty or contains "
+                "whitespace; a token's scope claim is space-separated, so this "
+                "scope can never be granted.",
+                id=W002_SCOPE_NAME,
+            ))
         for rule in paths:
             if not isinstance(rule, str):
                 findings.append(SecurityCriticalError(
@@ -73,6 +114,14 @@ def check_delegation_settings(app_configs=None, **kwargs):
                     id=E002_BAD_RULE,
                 ))
                 continue
+            if _too_broad(rule):
+                findings.append(SecurityCriticalWarning(
+                    f"STAPEL_DELEGATION['SCOPES'][{name!r}] path rule {rule!r} "
+                    "matches '/', the empty path or an arbitrary path, so the "
+                    "scope grants read access to the whole service.",
+                    hint="Write one rule per endpoint the scope is for.",
+                    id=W001_RULE_TOO_BROAD,
+                ))
             try:
                 re.compile(rule)
             except re.error as exc:
@@ -110,5 +159,7 @@ __all__ = [
     "E001_NO_RULES",
     "E002_BAD_RULE",
     "E003_BAD_SHAPE",
+    "W001_RULE_TOO_BROAD",
+    "W002_SCOPE_NAME",
     "check_delegation_settings",
 ]

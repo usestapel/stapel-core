@@ -255,29 +255,41 @@ class JWTProvider:
     ) -> str:
         """Mint a delegated token: read-only, scope-limited, short-lived.
 
-        ``user_data`` is a claims dict or a user instance. ``scope`` is a
-        space-separated string or a list of scope names; ``actor`` names the
-        third-party client (signed as ``act.sub``); ``session_id`` is the
-        issuer's session (``sid``) so revoking that session reaches the token.
+        ``user_data`` is a user instance or a claims dict. A dict must state
+        ``is_staff``, ``is_superuser`` and ``is_active`` as bools, may state
+        ``is_anonymous`` as a bool, and may not carry ``staff_roles``.
+        ``scope`` is a space-separated string or a list of scope names;
+        ``actor`` names the third-party client (signed as ``act.sub``).
+        ``session_id`` is signed as ``sid`` for the record only: core never
+        checks it, so revoking the session does NOT reach this token by
+        itself. The minter must record the returned token's ``jti`` against
+        the session so that the session's revocation blacklists it.
         ``lifetime`` (seconds) is clamped to
         ``STAPEL_DELEGATION["MAX_LIFETIME_SECONDS"]``; there is no refresh
-        counterpart. A staff, superuser or anonymous principal is refused here
-        as well as at every verifier.
+        counterpart. ``extra`` adds claims but may not set any identity,
+        privilege or registered claim. The principal check runs on the final
+        merged claims: a staff, superuser, anonymous or inactive principal is
+        refused here as well as at every verifier.
         """
-        from .delegation import delegation_max_lifetime, privileged_reason
+        from .delegation import claims_refusal, delegation_max_lifetime
 
         self._ensure_initialized()
-        if not isinstance(user_data, dict):
+        if isinstance(user_data, dict):
+            for flag in ("is_staff", "is_superuser", "is_active"):
+                if flag not in user_data:
+                    raise ValueError(f"user_data must state {flag!r} explicitly")
+        else:
             from .utils import serialize_user_to_jwt_data
 
             user_data = serialize_user_to_jwt_data(user_data)
-        reason = privileged_reason(user_data)
-        if reason:
-            raise ValueError(f"refusing to delegate for a {reason} principal")
         if self._config.user_identifier_field not in user_data:
             raise ValueError(
                 f"user_data must contain '{self._config.user_identifier_field}'"
             )
+        self._handler.check_delegated_extra(extra)
+        reason = claims_refusal({**user_data, **(extra or {})})
+        if reason:
+            raise ValueError(f"refusing to delegate: {reason}")
         if isinstance(scope, (list, tuple, set, frozenset)):
             scope = " ".join(sorted(str(s).strip() for s in scope if str(s).strip()))
         ceiling = delegation_max_lifetime()

@@ -334,8 +334,22 @@ The token seam's non-pk collisions are covered in the section above.
   principal, missing claims or over-long lifetime: 401. `request.auth` carries
   a `Delegation`; readers `request_delegation(request)`, `is_read_only(request)`
   in `stapel_core.django.jwt.delegation`.
+- The delegated path never writes a user row: the principal is a plain lookup
+  of an existing row, refused (401) when that row is staff, superuser,
+  anonymous or inactive. No claim sync, no shadow-row creation (no row is 401
+  in both modes), no re-key. A `staff_roles` claim or a non-bool privilege
+  flag is 401.
+- Minting: a claims dict must state `is_staff`, `is_superuser` and
+  `is_active`; `extra` may not set identity, privilege or registered claims;
+  the principal check runs on the merged claims. `sid` is recorded, not
+  checked: the minter records the `jti` against the session for revocation.
+- The Authorization scheme is read case-insensitively with any whitespace, so
+  no spelling routes a delegated token past its path to a later
+  authenticator. Paths over 2048 characters are 403.
 - Boot checks `stapel_core.delegation.E001` (accepting with no usable rule),
-  `E002` (a rule that does not compile), `E003` (malformed settings).
+  `E002` (a rule that does not compile), `E003` (malformed settings), `W001`
+  (a rule that matches any path), `W002` (a scope name with whitespace);
+  `stapel_delegation` is on the worker boot gate.
 
 ### Fixed — the session-status endpoint checks the token type
 

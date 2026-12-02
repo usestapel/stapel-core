@@ -380,10 +380,25 @@ class TestPrivilegedPrincipal:
         tok = _sign(provider, _claims(user, is_active=False))
         assert Client().get("/api/items", **_bearer(tok)).status_code == 401
 
+    @pytest.mark.parametrize("mode", ["consumer", "authoritative"])
     @pytest.mark.parametrize("field", ["is_staff", "is_superuser"])
-    def test_privileged_local_user_401(self, accept, token, user, field):
+    def test_privileged_local_user_401(self, accept, token, user, field, mode):
+        """The STORED row decides, in both modes, and it is never demoted to pass."""
+        accept.JWT_CREATE_USERS_FROM_TOKEN = mode == "consumer"
         assert Client().get("/api/items", **_bearer(token)).status_code == 200
         setattr(user, field, True)
+        user.save()
+        assert Client().get("/api/items", **_bearer(token)).status_code == 401
+        user.refresh_from_db()
+        assert getattr(user, field) is True, "the delegated path demoted the row"
+
+    @pytest.mark.parametrize("mode", ["consumer", "authoritative"])
+    @pytest.mark.parametrize("field,value", [
+        ("is_active", False), ("is_anonymous", True),
+    ])
+    def test_inactive_or_anonymous_local_user_401(self, accept, token, user, field, value, mode):
+        accept.JWT_CREATE_USERS_FROM_TOKEN = mode == "consumer"
+        setattr(user, field, value)
         user.save()
         assert Client().get("/api/items", **_bearer(token)).status_code == 401
 
@@ -444,12 +459,41 @@ class TestMint:
         with pytest.raises(ValueError):
             provider.create_delegated_token(user, **kwargs)
 
-    def test_extra_cannot_override_reserved_claims(self, provider, user):
+    @pytest.mark.parametrize("claim,value", [
+        ("token_type", "access"), ("exp", 1), ("iat", 1), ("jti", "j"), ("iss", "x"),
+        ("aud", "x"), ("scope", "x"), ("act", {"sub": "x"}), ("sid", "x"),
+        ("nbf", 1), ("user_id", "someone-else"), ("is_staff", True),
+        ("is_superuser", True), ("is_active", False), ("is_anonymous", True),
+        ("staff_roles", ["admin"]),
+    ])
+    def test_extra_cannot_override_reserved_claims(self, provider, user, claim, value):
         with pytest.raises(ValueError):
             provider.create_delegated_token(
                 user, scope=SCOPE, actor="c", session_id="s",
-                extra={"token_type": "access"},
+                extra={claim: value},
             )
+
+    def test_extra_may_carry_other_claims(self, provider, user):
+        tok = provider.create_delegated_token(
+            user, scope=SCOPE, actor="c", session_id="s", extra={"connection": "c-1"}
+        )
+        assert provider.handler.decode_token(tok)["connection"] == "c-1"
+
+    @pytest.mark.parametrize("missing", ["is_staff", "is_superuser", "is_active"])
+    def test_dict_user_data_must_state_privilege_flags(self, provider, user, missing):
+        data = {"user_id": str(user.pk), "is_staff": False, "is_superuser": False, "is_active": True}
+        data.pop(missing)
+        with pytest.raises(ValueError):
+            provider.create_delegated_token(data, scope=SCOPE, actor="c", session_id="s")
+
+    @pytest.mark.parametrize("override", [
+        {"staff_roles": []}, {"is_staff": 0}, {"is_active": 1}, {"is_anonymous": "no"},
+    ])
+    def test_dict_user_data_refuses_roles_and_non_bool_flags(self, provider, user, override):
+        data = {"user_id": str(user.pk), "is_staff": False, "is_superuser": False, "is_active": True}
+        data.update(override)
+        with pytest.raises(ValueError):
+            provider.create_delegated_token(data, scope=SCOPE, actor="c", session_id="s")
 
 
 # ---------------------------------------------------------------------------
@@ -535,3 +579,169 @@ class TestBootChecks:
         settings.SILENCED_SYSTEM_CHECKS = [E001_NO_RULES]
         found = [f for f in checks.run_checks(tags=["stapel_delegation"]) if not f.is_silenced()]
         assert E001_NO_RULES in _ids(found)
+
+
+# ---------------------------------------------------------------------------
+# Review findings: the delegated path never writes a user row (F1)
+# ---------------------------------------------------------------------------
+
+
+def _snapshot(user):
+    """Every concrete column of the stored row."""
+    fresh = type(user).objects.get(pk=user.pk)
+    return {f.attname: getattr(fresh, f.attname) for f in fresh._meta.concrete_fields}
+
+
+class TestNoUserWrites:
+    @pytest.mark.parametrize("mode", ["consumer", "authoritative"])
+    def test_delegated_get_does_not_write_user_row(self, accept, provider, user, mode):
+        accept.JWT_CREATE_USERS_FROM_TOKEN = mode == "consumer"
+        user.staff_roles = []
+        user.auth_type = "email"
+        user.save()
+        before = _snapshot(user)
+        # Claims that the first-party sync writer would replay onto the row.
+        tok = _sign(provider, _claims(
+            user, email="changed@example.com", auth_type="phone", phone="+14155550100",
+        ))
+        resp = Client().get("/api/items", **_bearer(tok))
+        assert resp.status_code == 200, resp.content
+        assert _snapshot(user) == before
+
+    @pytest.mark.parametrize("roles", [[], ["support"]])
+    def test_staff_roles_claim_401(self, accept, provider, user, roles):
+        tok = _sign(provider, _claims(user, staff_roles=roles))
+        assert Client().get("/api/items", **_bearer(tok)).status_code == 401
+
+    @pytest.mark.parametrize("override", [
+        {"is_staff": 0}, {"is_superuser": "false"}, {"is_anonymous": 1},
+        {"is_anonymous": 0}, {"is_active": 0}, {"is_active": "yes"}, {"is_staff": None},
+    ])
+    def test_non_bool_flag_claim_401(self, accept, provider, user, override):
+        tok = _sign(provider, _claims(user, **override))
+        assert Client().get("/api/items", **_bearer(tok)).status_code == 401
+
+    @pytest.mark.parametrize("mode", ["consumer", "authoritative"])
+    def test_first_contact_creates_nothing(self, accept, provider, mode):
+        """No local row: 401 in both modes, and no row appears (see the report
+        for why first-contact creation is not done on this path)."""
+        import uuid
+
+        accept.JWT_CREATE_USERS_FROM_TOKEN = mode == "consumer"
+        User = get_user_model()
+        stranger = type("U", (), {"pk": uuid.uuid4(), "email": "new@example.com", "username": "new"})
+        tok = _sign(provider, _claims(stranger))
+        before = User.objects.count()
+        for _ in range(2):
+            assert Client().get("/api/items", **_bearer(tok)).status_code == 401
+        assert User.objects.count() == before
+        assert not User.objects.filter(pk=stranger.pk).exists()
+
+    def test_never_rekeys_an_existing_row(self, accept, provider, user):
+        """Consumer mode, a token for a new id whose username/email collide
+        with an existing row: the first-party path would delete and re-create
+        that row. The delegated path refuses and leaves it alone."""
+        import uuid
+
+        accept.JWT_CREATE_USERS_FROM_TOKEN = True
+        before = _snapshot(user)
+        twin = type("U", (), {"pk": uuid.uuid4(), "email": user.email, "username": user.username})
+        tok = _sign(provider, _claims(twin))
+        assert Client().get("/api/items", **_bearer(tok)).status_code == 401
+        assert _snapshot(user) == before
+        assert not get_user_model().objects.filter(pk=twin.pk).exists()
+
+    def test_request_user_carries_no_claim_roles(self, accept, token):
+        from stapel_core.access.sources import CLAIM_ATTR
+
+        resp = Client().get("/api/items/claimattr", **_bearer(token))
+        assert resp.status_code == 200
+        assert resp.json()["claim_attr"] is None, CLAIM_ATTR
+
+
+# ---------------------------------------------------------------------------
+# F3: the checks run at worker boot
+# ---------------------------------------------------------------------------
+
+
+class TestBootGate:
+    def test_delegation_is_on_the_boot_gate_roster(self):
+        from stapel_core.django.boot import BOOT_GATE_TAGS
+
+        assert "stapel_delegation" in BOOT_GATE_TAGS
+
+    def test_run_boot_gates_refuses_accept_without_rules(self, settings):
+        from stapel_core.django.boot import run_boot_gates
+
+        settings.STAPEL_DELEGATION = {"ACCEPT": True}
+        assert E001_NO_RULES in _ids(run_boot_gates())
+
+
+# ---------------------------------------------------------------------------
+# F4: path length cap and rule-quality warnings
+# ---------------------------------------------------------------------------
+
+
+class TestRuleQuality:
+    def test_overlong_path_403(self, accept, token):
+        url = "/api/docs/" + "a" * 2048
+        assert Client().get(url, **_bearer(token)).status_code == 403
+
+    def test_path_at_the_cap_allowed(self, accept, token):
+        url = "/api/docs/" + "a" * (2048 - len("/api/docs/"))
+        assert len(url) == 2048
+        assert Client().get(url, **_bearer(token)).status_code == 200
+
+    @pytest.mark.parametrize("rule", [r".*", r"/.*", r"", r"/x|.*", r"/", r"/[^?]*"])
+    def test_w001_rule_matches_anything(self, settings, rule):
+        from stapel_core.django.jwt.delegation_checks import W001_RULE_TOO_BROAD
+
+        settings.STAPEL_DELEGATION = {"ACCEPT": True, "SCOPES": {"x": {"paths": [r"/api/items", rule]}}}
+        findings = check_delegation_settings()
+        assert W001_RULE_TOO_BROAD in _ids(findings)
+        assert all(f.level < checks.ERROR for f in findings if f.id == W001_RULE_TOO_BROAD)
+
+    def test_w001_silent_on_narrow_rules(self, accept):
+        from stapel_core.django.jwt.delegation_checks import W001_RULE_TOO_BROAD
+
+        assert W001_RULE_TOO_BROAD not in _ids(check_delegation_settings())
+
+    def test_w002_scope_name_with_whitespace(self, settings):
+        from stapel_core.django.jwt.delegation_checks import W002_SCOPE_NAME
+
+        settings.STAPEL_DELEGATION = {"SCOPES": {"items read": {"paths": [r"/api/items"]}}}
+        assert W002_SCOPE_NAME in _ids(check_delegation_settings())
+
+
+# ---------------------------------------------------------------------------
+# F5: scheme spelling cannot route a delegated token around the door
+# ---------------------------------------------------------------------------
+
+SESSION_STACK = dict(
+    SESSION_ENGINE="django.contrib.sessions.backends.cache",
+    MIDDLEWARE=[
+        "django.contrib.sessions.middleware.SessionMiddleware",
+        "django.contrib.auth.middleware.AuthenticationMiddleware",
+        "django.middleware.common.CommonMiddleware",
+    ],
+)
+
+
+class TestSchemeSpelling:
+    @pytest.mark.parametrize("prefix", ["bearer ", "Bearer  ", "BEARER ", "Bearer\t", " Bearer "])
+    def test_spelling_alone_is_admitted_as_delegated(self, accept, token, prefix):
+        resp = Client().get("/api/items", HTTP_AUTHORIZATION=prefix + token)
+        assert resp.status_code == 200, resp.content
+        assert resp.json()["read_only"] is True
+
+    @pytest.mark.parametrize("prefix", ["bearer ", "Bearer  "])
+    def test_spelling_with_session_cookie_401(self, accept, token, user, prefix):
+        with override_settings(**SESSION_STACK):
+            client = Client()
+            client.force_login(user)
+            # Control: the session alone is a full first-party login there.
+            control = client.get("/api/items/session")
+            assert control.status_code == 200, control.content
+            assert control.json()["read_only"] is False
+            resp = client.get("/api/items/session", HTTP_AUTHORIZATION=prefix + token)
+            assert resp.status_code == 401, resp.content

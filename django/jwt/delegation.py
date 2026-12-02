@@ -23,8 +23,13 @@ Where it is accepted, and where it is not:
   - it verifies (signature, expiry, jti blacklist, user ban), carries
     ``scope``, ``act.sub``, ``sid`` and ``user_id``, and lives no longer than
     ``MAX_LIFETIME_SECONDS`` (otherwise 401);
-  - neither its claims nor the resolved local user are staff, superuser,
-    anonymous or inactive (otherwise 401);
+  - its claims carry no ``staff_roles``, every flag present (``is_staff``,
+    ``is_superuser``, ``is_anonymous``, ``is_active``) is a real bool, and
+    none asserts staff, superuser, anonymous or inactive (otherwise 401);
+  - a local user row already exists for ``user_id`` and is not staff,
+    superuser, anonymous or inactive (otherwise 401). The row is read with a
+    plain lookup and never written: no claim sync, no shadow-row creation,
+    no re-key, no ``staff_roles`` stamped on the request user;
   - the method is GET or HEAD and the routed path matches a rule of one of
     the token's scopes configured on this service (otherwise 403
     ``error.403.delegation_scope``).
@@ -35,9 +40,11 @@ Where it is accepted, and where it is not:
 Path rules are regular expressions matched with ``re.fullmatch`` against
 ``request.path_info`` — the string Django's URL resolver routes on (without
 ``SCRIPT_NAME``, without the query string, already percent-decoded by the
-server). A path with an empty, ``.`` or ``..`` segment, a backslash, a literal
-``%`` (double encoding) or a control character is refused before any rule is
-tried.
+server). A path longer than 2048 characters, or with an empty, ``.`` or ``..``
+segment, a backslash, a literal ``%`` (double encoding) or a control character
+is refused before any rule is tried. Rules are operator-trusted: nothing
+detects a catastrophically backtracking expression, the length cap bounds the
+input a token holder can feed one.
 
 Settings (``STAPEL_DELEGATION``)::
 
@@ -110,8 +117,6 @@ DELEGATION_SAFE_METHODS = frozenset({"GET", "HEAD"})
 #: Attribute on the Django ``HttpRequest`` carrying the admitted delegation.
 _REQUEST_ATTR = "_stapel_delegation"
 
-#: Registered claims removed before the claims reach the user mirror.
-_REGISTERED = ("exp", "iat", "jti", "token_type", "nbf")
 
 
 @dataclass(frozen=True)
@@ -218,8 +223,35 @@ def _compiled(rule: str) -> Optional[re.Pattern]:
 # ---------------------------------------------------------------------------
 
 
+#: Flags a delegated token may carry, each only as a real bool.
+PRIVILEGE_FLAGS = ("is_staff", "is_superuser", "is_anonymous", "is_active")
+
+#: Longest routed path a delegated request may use. Rules are operator-trusted
+#: regular expressions; the cap bounds what a token holder can feed them.
+MAX_PATH_LENGTH = 2048
+
+
+def claims_refusal(claims: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Why these claims may not be delegated, or ``None``.
+
+    A ``staff_roles`` claim of any value, a flag that is present but not a
+    bool, or a privileged/anonymous/inactive flag refuses.
+    """
+    if not claims:
+        return None
+    if "staff_roles" in claims:
+        return "staff_roles claim"
+    for flag in PRIVILEGE_FLAGS:
+        if flag in claims and not isinstance(claims[flag], bool):
+            return f"non-bool {flag} claim"
+    return privileged_reason(claims)
+
+
 def privileged_reason(claims: Optional[Mapping[str, Any]]) -> Optional[str]:
-    """Why these claims (or this user) may not be delegated, or ``None``."""
+    """Which privilege these claims or this user row assert, or ``None``.
+
+    Plain truthiness, so a non-bool truthy value counts as asserted.
+    """
     if not claims:
         return None
     get = claims.get if isinstance(claims, Mapping) else (
@@ -229,28 +261,45 @@ def privileged_reason(claims: Optional[Mapping[str, Any]]) -> Optional[str]:
         return "superuser"
     if get("is_staff", False):
         return "staff"
-    if get("is_anonymous", False) is True:
+    if get("is_anonymous", False):
         return "anonymous"
-    if get("is_active", True) is False:
+    if not get("is_active", True):
         return "inactive"
     return None
 
 
-def _user_privileged_reason(user) -> Optional[str]:
-    if getattr(user, "is_superuser", False):
-        return "superuser"
-    if getattr(user, "is_staff", False):
-        return "staff"
-    if getattr(user, "is_anonymous", False) is True:
-        return "anonymous"
-    if getattr(user, "is_active", True) is False:
-        return "inactive"
-    return None
+def _stored_user(uid) -> Tuple[Optional[Any], Optional[str]]:
+    """The existing local row for *uid*, read and never written.
+
+    The first-party resolver (``get_or_create_user_from_jwt``) also syncs the
+    row from the claims and may re-key it; neither may happen on behalf of a
+    delegated token. No row is a refusal in both modes: a delegated request
+    does not create users.
+    """
+    from .utils import _create_users_from_token, _deactivated, _get_user_model, _tombstoned
+
+    if _create_users_from_token():
+        if _tombstoned(uid):
+            return None, "deleted at the issuer"
+        if _deactivated(uid):
+            return None, "deactivated at the issuer"
+    try:
+        user = _get_user_model().objects.filter(pk=uid).first()
+    except Exception as exc:  # a malformed id for this primary key type
+        return None, f"user id unreadable ({type(exc).__name__})"
+    if user is None:
+        return None, "no local user row (a delegated request creates none)"
+    reason = privileged_reason(user)
+    if reason:
+        return None, f"{reason} principal in the local user row"
+    return user, None
 
 
 def _canonical(path: str) -> bool:
     """Is *path* free of the shapes a rule could be fooled by?"""
     if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    if len(path) > MAX_PATH_LENGTH:
         return False
     if "\\" in path or "%" in path:
         return False
@@ -303,7 +352,6 @@ def admit(request, token: str):
     ``JWTCookieAuthentication.authenticate``.
     """
     from .provider import jwt_provider
-    from .utils import get_or_create_user_from_jwt
 
     http = getattr(request, "_request", request)
 
@@ -335,23 +383,18 @@ def admit(request, token: str):
     if lifetime <= 0 or lifetime > delegation_max_lifetime():
         _refuse(f"lifetime {lifetime}s exceeds this service's ceiling", http)
 
-    reason = privileged_reason(payload)
+    reason = claims_refusal(payload)
     if reason:
-        _refuse(f"{reason} principal in claims", http)
+        _refuse(f"{reason}", http)
 
     if http.method not in DELEGATION_SAFE_METHODS:
         _deny(f"method {http.method} is not read-only", http)
     if not path_allowed(_routed_path(http), scopes):
         _deny(f"path outside scopes {list(scopes)}", http)
 
-    user_data = {k: v for k, v in payload.items() if k not in _REGISTERED}
-    refusal: list = []
-    user = get_or_create_user_from_jwt(user_data, refusal)
-    if not user:
-        _refuse(refusal[0] if refusal else "user could not be resolved", http)
-    reason = _user_privileged_reason(user)
-    if reason:
-        _refuse(f"{reason} principal in the local user row", http)
+    user, reason = _stored_user(user_id)
+    if user is None:
+        _refuse(reason, http)
 
     delegation = Delegation(
         user_id=str(user_id),

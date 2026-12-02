@@ -67,6 +67,16 @@ jobs:
             -o junit_family=legacy \
             -v
 
+      - name: Cross-version (a released core refuses a delegated token)
+        # One wheel from PyPI in a throwaway venv; the test fails rather than
+        # skips when REQUIRED is set, so this step cannot pass unarmed.
+        run: |
+          python -m venv "$RUNNER_TEMP/released-core"
+          "$RUNNER_TEMP/released-core/bin/pip" install --quiet "stapel-core==0.99.5"
+          STAPEL_CROSS_VERSION_PYTHON="$RUNNER_TEMP/released-core/bin/python" \
+          STAPEL_CROSS_VERSION_REQUIRED=1 \
+            pytest tests/test_delegation_cross_version.py -v -rs
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         if: ${{ !cancelled() }}

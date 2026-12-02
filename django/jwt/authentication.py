@@ -263,6 +263,20 @@ def enforce_cookie_csrf(request) -> None:
     )
 
 
+def _bearer_credential(header: str):
+    """The credential of a ``Bearer`` Authorization header, or ``None``.
+
+    The scheme is case-insensitive and any run of whitespace may separate it
+    from the credential (RFC 9110 §11.1). Used to decide whether a header
+    carries a delegated token, so that no spelling can route one past the
+    delegated path to a later authenticator.
+    """
+    parts = (header or "").split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    return parts[1].strip() or None
+
+
 class JWTCookieAuthentication(authentication.BaseAuthentication):
     """
     DRF authentication class that uses JWT from cookies.
@@ -417,8 +431,7 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
             )
             raise DelegationRefused()
 
-        header = request.headers.get("authorization", "")
-        bearer = header[7:] if header.startswith("Bearer ") else None
+        bearer = _bearer_credential(request.headers.get("authorization", ""))
         if not is_delegated_token(bearer):
             return None
 

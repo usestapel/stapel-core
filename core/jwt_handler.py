@@ -185,6 +185,23 @@ class JWTHandler:
         signing_key = self.config.get_signing_key()
         return jwt.encode(payload, signing_key, algorithm=self.config.algorithm, headers=headers if headers else None)
 
+    def check_delegated_extra(self, extra: Optional[Dict[str, Any]]) -> None:
+        """Refuse ``extra`` claims that would set a reserved claim.
+
+        Reserved: the registered claims, the delegation claims, the identity
+        claim (``user_id`` and the configured identifier field) and every
+        privilege claim. An attempt raises; nothing is dropped silently.
+        """
+        reserved = {
+            "token_type", "exp", "iat", "nbf", "jti", "iss", "aud",
+            DELEGATION_SCOPE_CLAIM, DELEGATION_ACTOR_CLAIM, SESSION_CLAIM,
+            "user_id", self.config.user_identifier_field,
+            "is_staff", "is_superuser", "is_active", "is_anonymous", "staff_roles",
+        }
+        clash = reserved & set(extra or {})
+        if clash:
+            raise ValueError(f"extra claims may not set {sorted(clash)}")
+
     def generate_delegated_token(
         self,
         user_data: Dict[str, Any],
@@ -218,13 +235,7 @@ class JWTHandler:
         from datetime import timedelta
 
         now = datetime.now(timezone.utc)
-        reserved = {
-            "token_type", "exp", "iat", "jti", "iss", "aud",
-            DELEGATION_SCOPE_CLAIM, DELEGATION_ACTOR_CLAIM, SESSION_CLAIM,
-        }
-        clash = reserved & set(extra or {})
-        if clash:
-            raise ValueError(f"extra claims may not set {sorted(clash)}")
+        self.check_delegated_extra(extra)
         payload = {
             **user_data,
             **(extra or {}),

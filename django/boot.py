@@ -112,6 +112,10 @@ BOOT_GATE_TAGS: tuple[str, ...] = (
     # destructive mode, is active) never refuses; the middleware logs it once
     # per worker at ERROR (BOOT_ANNOUNCEMENTS).
     "stapel_shadow_identity",
+    # E: delegated tokens accepted with no usable path rule, a rule that does
+    # not compile, or malformed STAPEL_DELEGATION. Settings-only, DB-free:
+    # it reads the setting and compiles regular expressions.
+    "stapel_delegation",
 )
 
 #: Warnings on the roster that are logged at ERROR, once per worker process,
