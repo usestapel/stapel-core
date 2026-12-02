@@ -4,9 +4,11 @@ A service database restored from before an account's issuer id changed holds
 the person under OLD. Their first request with NEW meets OLD's username, and
 under ``keep_both`` the token seam creates a second, empty row under NEW. The
 command moves the person onto NEW by RE-POINTING every row in this database
-that references OLD, carrying OLD's columns onto NEW, and only then deleting
-OLD, which by then nothing references. Nothing that belonged to OLD is
-deleted or nulled, and neither id is tombstoned.
+that references OLD, giving NEW OLD's username (and, on a fresh id, OLD's
+columns without its privileges), and only then deleting OLD, which by then
+nothing references. Nothing that belonged to OLD is deleted or nulled, and
+neither id is tombstoned. Privilege and lifecycle rules are pinned in
+``tests/test_shadow_rekey_safety.py``.
 
 The related models below exist for this module only: a CASCADE, a PROTECT, a
 SET_NULL foreign key, a one-to-one (a unique slot) and a many-to-many to the
@@ -220,7 +222,7 @@ class TestTheRepairAfterAKeepBothConflict:
 
         old, new, claims = _restored_db_conflict(rel)
         rel.Profile.objects.filter(user=old).delete()
-        old_password = old.password
+        new_password = User.objects.get(pk=new).password
         User.objects.filter(pk=new).update(last_login=LATE)
 
         _run(str(old.pk), new, "--apply", "--merge-into-existing")
@@ -230,13 +232,14 @@ class TestTheRepairAfterAKeepBothConflict:
         assert moved.username == "restored"
         assert moved.email == "restored@example.com"
         assert moved.first_name == "Ada"
-        assert moved.password == old_password
-        assert moved.is_staff is True
-        assert list(moved.staff_roles) == ["support"]
+        # NEW keeps its own password, flags, roles, groups and permissions.
+        assert moved.password == new_password
+        assert moved.is_staff is False
+        assert list(moved.staff_roles) == []
         assert moved.date_joined == EARLY
         assert moved.last_login == LATE
-        assert sorted(moved.groups.values_list("name", flat=True)) == ["Editors", "Staff"]
-        assert list(moved.user_permissions.values_list("codename", flat=True)) == ["view_user"]
+        assert list(moved.groups.values_list("name", flat=True)) == []
+        assert list(moved.user_permissions.values_list("codename", flat=True)) == []
         state = _related_state(rel, old.pk, new)
         assert state["notes"] == sorted([(new, "one"), (new, "two"), (new, "new-side")])
         assert state["invoices"] == [new]
@@ -288,17 +291,18 @@ class TestMovingOntoAFreshId:
 
         old = _old_person(rel)
         new = str(uuid.uuid4())
-        old_password = old.password
 
         _run(str(old.pk), new, "--apply")
 
         assert not User.objects.filter(pk=old.pk).exists()
         moved = User.objects.get(pk=new)
-        assert (moved.username, moved.email, moved.password) == (
-            "restored", "restored@example.com", old_password)
+        assert (moved.username, moved.email, moved.first_name) == (
+            "restored", "restored@example.com", "Ada")
+        assert not moved.has_usable_password()
+        assert (moved.is_staff, list(moved.staff_roles)) == (False, [])
         assert moved.date_joined == EARLY
-        assert sorted(moved.groups.values_list("name", flat=True)) == ["Editors", "Staff"]
-        assert list(moved.user_permissions.values_list("codename", flat=True)) == ["view_user"]
+        assert list(moved.groups.values_list("name", flat=True)) == []
+        assert list(moved.user_permissions.values_list("codename", flat=True)) == []
         state = _related_state(rel, old.pk, new)
         assert state["notes"] == [(new, "one"), (new, "two")]
         assert state["invoices"] == [new]
