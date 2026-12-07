@@ -498,10 +498,110 @@ def test_a_shut_door_written_as_a_non_bool_is_not_narrower():
 
 
 def test_only_open_doors_carry_a_narrower_value():
-    for name in PRESETS:
+    # The two named shapes without explicit methods (the legacy spread); the
+    # explicit ``space`` axes are covered by test_space_* below.
+    for name in ("private_space", "public_space"):
         options = {"door": "requests"} if name == "private_space" else {}
         for key, item in posture_spec(name, **options)["STAPEL_AUTH"].items():
             if key.endswith("_REGISTRATION"):
                 assert item.narrower == ((False,) if item.value else ()), (name, key)
             else:
                 assert item.narrower == (), (name, key)
+
+
+# ── space(): methods x door x landing, every axis stated ────────────────────
+
+import pytest as _pytest  # noqa: E402
+
+from stapel_core.django.presets import space  # noqa: E402
+
+
+def _auth(**kw):
+    return space(**kw)["STAPEL_AUTH"]
+
+
+def test_space_states_every_axis_so_a_library_default_cannot_move_it():
+    auth = _auth(methods=("phone",), door="requests")
+    for method in ("email", "oauth", "sso", "password", "passkey", "magic_link", "qr"):
+        assert auth[f"AUTH_{method.upper()}_LOGIN"] is False, method
+    assert auth["AUTH_PHONE_LOGIN"] is True
+    assert auth["AUTH_ANONYMOUS"] is False
+
+
+def test_the_dom_shape_phone_door_for_requests_and_no_workspace():
+    values = space(methods=("phone",), door="requests", landing="none")
+    auth, ws = values["STAPEL_AUTH"], values["STAPEL_WORKSPACES"]
+    assert auth["AUTH_PHONE_REGISTRATION"] is True
+    for method in ("email", "oauth", "sso", "password"):
+        assert auth[f"AUTH_{method.upper()}_REGISTRATION"] is False
+    assert ws == {"STREET_LANDING_MODE": "none", "WORKSPACE_CREATE_POLICY": "closed"}
+
+
+def test_a_closed_door_registers_nobody_whatever_the_methods():
+    auth = _auth(methods=("email", "phone"), door="closed")
+    assert auth["AUTH_EMAIL_LOGIN"] is True and auth["AUTH_PHONE_LOGIN"] is True
+    assert not any(v for k, v in auth.items() if k.endswith("_REGISTRATION"))
+
+
+def test_an_open_door_registers_exactly_the_chosen_methods():
+    auth = _auth(methods=("email", "oauth"), door="open", landing="personal")
+    assert auth["AUTH_EMAIL_REGISTRATION"] and auth["AUTH_OAUTH_REGISTRATION"]
+    assert not auth["AUTH_PHONE_REGISTRATION"] and not auth["AUTH_SSO_REGISTRATION"]
+
+
+def test_guests_are_a_method_somebody_names():
+    assert _auth(methods=("email", "anonymous"))["AUTH_ANONYMOUS"] is True
+
+
+def test_the_landing_decides_who_may_create_a_workspace():
+    assert space(landing="personal", door="open")["STAPEL_WORKSPACES"]["WORKSPACE_CREATE_POLICY"] == "open"
+    assert space(landing="none")["STAPEL_WORKSPACES"]["WORKSPACE_CREATE_POLICY"] == "closed"
+    owner = space(landing="none", create="instance_owner")
+    assert owner["STAPEL_WORKSPACES"]["WORKSPACE_CREATE_POLICY"] == "instance_owner"
+
+
+@_pytest.mark.parametrize("kwargs", [
+    {"door": "requests", "landing": "personal"},      # a request is not a workspace of one's own
+    {"landing": "none", "create": "open"},            # a closed cloud whose members mint orgs
+    {"door": "ajar"},
+    {"landing": "everywhere"},
+    {"methods": ("carrier-pigeon",)},
+    {"methods": "phone"},
+])
+def test_incoherent_axes_are_refused_at_the_settings_line(kwargs):
+    with _pytest.raises(ValueError):
+        space(**kwargs)
+
+
+def test_space_is_a_known_preset_and_the_manifest_records_options_not_values():
+    manifest = space(methods=("phone",), door="requests")["STAPEL_POSTURE"]
+    assert manifest == {"PRESET": "space", "OPTIONS": {
+        "methods": ["phone"], "door": "requests", "landing": "none",
+        "create": None, "stage": "live",
+    }}
+    assert "space" in PRESETS
+
+
+def test_the_named_shapes_without_methods_are_exactly_what_they_were():
+    assert private_space(door="requests")["STAPEL_POSTURE"]["OPTIONS"] == {
+        "door": "requests", "stage": "live"}
+    assert "AUTH_PHONE_LOGIN" not in private_space()["STAPEL_AUTH"]
+    assert "AUTH_ANONYMOUS" not in public_space()["STAPEL_AUTH"]
+
+
+def test_the_named_shapes_with_methods_are_the_space_they_name():
+    assert private_space(door="requests", methods=("phone",))["STAPEL_AUTH"] == \
+        space(methods=("phone",), door="requests")["STAPEL_AUTH"]
+    assert public_space(methods=("email",))["STAPEL_WORKSPACES"]["STREET_LANDING_MODE"] == "personal"
+
+
+def test_a_deployment_that_reopens_guests_against_a_space_is_a_security_finding():
+    values = space(methods=("phone",), door="requests")
+    stale = {**values["STAPEL_AUTH"], "AUTH_ANONYMOUS": True}
+    with override_settings(
+        STAPEL_POSTURE=values["STAPEL_POSTURE"],
+        STAPEL_AUTH=stale,
+        STAPEL_WORKSPACES=values["STAPEL_WORKSPACES"],
+    ):
+        found = check_posture_coherence()
+    assert [f.id for f in found if "AUTH_ANONYMOUS" in f.msg] == [E001_POSTURE_VALUE_OVERRIDDEN]

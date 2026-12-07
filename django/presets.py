@@ -266,12 +266,19 @@ PRIVATE_DOORS = ("invite_only", "requests")
 
 
 def _private_spec(
-    *, door: str = "invite_only", stage: str = "live",
+    *, door: str = "invite_only", stage: str = "live", methods: Any = None,
 ) -> dict[str, dict[str, PresetValue]]:
     if door not in PRIVATE_DOORS:
         raise ValueError(
             f"private_space(door={door!r}) — admissible doors: "
             f"{', '.join(PRIVATE_DOORS)}"
+        )
+    if methods is not None:
+        return _space_spec(
+            methods=methods,
+            door="requests" if door == "requests" else "closed",
+            landing="none",
+            stage=stage,
         )
     spec = _floor(stage=stage)
     spec["STAPEL_WORKSPACES"] = {
@@ -295,7 +302,11 @@ def _private_spec(
     return spec
 
 
-def _public_spec(*, stage: str = "live") -> dict[str, dict[str, PresetValue]]:
+def _public_spec(
+    *, stage: str = "live", methods: Any = None,
+) -> dict[str, dict[str, PresetValue]]:
+    if methods is not None:
+        return _space_spec(methods=methods, door="open", landing="personal", stage=stage)
     spec = _floor(stage=stage)
     spec["STAPEL_WORKSPACES"] = {
         "STREET_LANDING_MODE": PresetValue(
@@ -312,6 +323,120 @@ def _public_spec(*, stage: str = "live") -> dict[str, dict[str, PresetValue]]:
     return spec
 
 
+#: Sign-in methods a deployment may declare. ``anonymous`` is the guest door
+#: (``AUTH_ANONYMOUS``); every other name is a ``AUTH_<NAME>_LOGIN`` axis.
+METHODS = (
+    "email", "phone", "oauth", "sso", "password", "passkey", "magic_link", "qr",
+    "anonymous",
+)
+#: The subset of :data:`METHODS` that also has an ``AUTH_<NAME>_REGISTRATION``.
+REGISTERING_METHODS = ("email", "phone", "oauth", "sso", "password")
+#: Who may register: nobody (entry by invitation), anybody who then holds no
+#: mandate (a request to join), or anybody.
+DOORS = ("closed", "requests", "open")
+#: Where a street signup lands: nowhere (a guest until invited) or a
+#: workspace of its own.
+LANDINGS = ("none", "personal")
+CREATE_POLICIES = ("closed", "instance_owner", "open")
+
+
+def _methods(methods: Any) -> tuple[str, ...]:
+    if isinstance(methods, str) or not isinstance(methods, (list, tuple, set, frozenset)):
+        raise ValueError(f"methods={methods!r} — a list of: {', '.join(METHODS)}")
+    unknown = sorted(set(methods) - set(METHODS))
+    if unknown:
+        raise ValueError(
+            f"methods {unknown!r} — admissible methods: {', '.join(METHODS)}"
+        )
+    return tuple(sorted(set(methods)))
+
+
+def _space_spec(
+    *, methods: Any, door: str, landing: str, create: str | None = None,
+    stage: str = "live",
+) -> dict[str, dict[str, PresetValue]]:
+    """The explicit deployment: methods x door x landing, every axis stated.
+
+    Three independent questions, answered once each: *how* a person signs in
+    (``methods``), *who* may register (``door``), *where* a registrant lands
+    (``landing``). Everything not in ``methods`` is written ``False`` — a
+    posture that stays silent about guests or SSO is one library default away
+    from having them.
+    """
+    chosen = _methods(methods)
+    if door not in DOORS:
+        raise ValueError(f"door={door!r} — admissible doors: {', '.join(DOORS)}")
+    if landing not in LANDINGS:
+        raise ValueError(
+            f"landing={landing!r} — admissible landings: {', '.join(LANDINGS)}"
+        )
+    if door == "requests" and landing != "none":
+        raise ValueError(
+            'door="requests" means an account that may only ask — it needs '
+            'landing="none"; with landing="personal" every request is a '
+            'workspace of its own, which is door="open"'
+        )
+    if create is not None and create not in CREATE_POLICIES:
+        raise ValueError(
+            f"create={create!r} — admissible policies: {', '.join(CREATE_POLICIES)}"
+        )
+    policy = create or ("open" if landing == "personal" else "closed")
+    if landing == "none" and policy == "open":
+        raise ValueError(
+            'create="open" with landing="none": members could each mint an '
+            "org the owner never agreed to (see WORKSPACE_CREATE_POLICY)"
+        )
+
+    spec = _floor(stage=stage)
+    auth = spec["STAPEL_AUTH"]
+    registers = door != "closed"
+    for method in METHODS:
+        on = method in chosen
+        if method == "anonymous":
+            auth["AUTH_ANONYMOUS"] = PresetValue(
+                on,
+                "guests are on this deployment's menu" if on else
+                "no guest door: an anonymous session is an account nobody "
+                "vouched for, and every endpoint a permission mistake leaves "
+                "open is open to it",
+                security_relevant=True,
+                narrower=(False,) if on else (),
+            )
+            continue
+        key = f"AUTH_{method.upper()}_LOGIN"
+        auth[key] = PresetValue(
+            on,
+            f"{method} sign-in is part of this deployment's methods" if on else
+            f"{method} sign-in is not one of this deployment's methods",
+            security_relevant=True,
+            narrower=(False,) if on else (),
+        )
+    for method in REGISTERING_METHODS:
+        open_ = registers and method in chosen
+        auth[f"AUTH_{method.upper()}_REGISTRATION"] = PresetValue(
+            open_,
+            f"door={door!r}: {method} registration is open" if open_ else
+            f"door={door!r}: {method} registration stays shut",
+            security_relevant=True,
+            narrower=(False,) if open_ else (),
+        )
+    spec["STAPEL_WORKSPACES"] = {
+        "STREET_LANDING_MODE": PresetValue(
+            landing,
+            "a street signup lands in a workspace of its own" if landing == "personal"
+            else "a street signup mints no mandate: an account off the street "
+                 "is harmless rather than forbidden",
+            security_relevant=True,
+        ),
+        "WORKSPACE_CREATE_POLICY": PresetValue(
+            policy,
+            f"who may create a workspace is stated, not derived: {policy}",
+            security_relevant=True,
+        ),
+    }
+    return spec
+
+
 def _flatten(name: str, options: Mapping[str, Any],
              spec: Mapping[str, Mapping[str, PresetValue]]) -> dict[str, dict]:
     values: dict[str, dict] = {
@@ -322,7 +447,34 @@ def _flatten(name: str, options: Mapping[str, Any],
     return values
 
 
-def private_space(*, door: str = "invite_only", stage: str = "live") -> dict[str, dict]:
+def space(
+    *, methods: Any = ("email",), door: str = "closed", landing: str = "none",
+    create: str | None = None, stage: str = "live",
+) -> dict[str, dict]:
+    """A deployment stated as three independent axes.
+
+    ``methods`` — how a person signs in (any of :data:`METHODS`); ``door`` —
+    who may register (``closed`` / ``requests`` / ``open``, see :data:`DOORS`);
+    ``landing`` — where a registrant lands (``none`` / ``personal``);
+    ``create`` — who may create a workspace (defaults from the landing).
+    ``requests`` is "register to ask": it needs ``landing="none"``.
+
+    Every axis is written out, so the generated values say what this
+    deployment is without reading a library default, and a default that moves
+    later moves nothing here. :func:`private_space` and :func:`public_space`
+    are the two named shapes of this.
+    """
+    return _flatten(
+        "space",
+        {"methods": list(_methods(methods)), "door": door, "landing": landing,
+         "create": create, "stage": stage},
+        _space_spec(methods=methods, door=door, landing=landing, create=create, stage=stage),
+    )
+
+
+def private_space(
+    *, door: str = "invite_only", stage: str = "live", methods: Any = None,
+) -> dict[str, dict]:
     """A private cloud: registration closed, and an account that gets in holds
     no mandate until the owner grants one.
 
@@ -341,14 +493,15 @@ def private_space(*, door: str = "invite_only", stage: str = "live") -> dict[str
     which is why it can live in the core without the core depending on the
     modules that own them.
     """
+    options: dict[str, Any] = {"door": door, "stage": stage}
+    if methods is not None:
+        options["methods"] = list(_methods(methods))
     return _flatten(
-        "private_space",
-        {"door": door, "stage": stage},
-        _private_spec(door=door, stage=stage),
+        "private_space", options, _private_spec(door=door, stage=stage, methods=methods),
     )
 
 
-def public_space(*, stage: str = "live") -> dict[str, dict]:
+def public_space(*, stage: str = "live", methods: Any = None) -> dict[str, dict]:
     """A public cloud: registration open on every address-verified method, and
     a street signup lands in a personal workspace.
 
@@ -357,12 +510,25 @@ def public_space(*, stage: str = "live") -> dict[str, dict]:
     picks by name rather than something it inherits by forgetting. ``stage``
     is the same option it is there.
     """
-    return _flatten("public_space", {"stage": stage}, _public_spec(stage=stage))
+    options: dict[str, Any] = {"stage": stage}
+    if methods is not None:
+        options["methods"] = list(_methods(methods))
+    return _flatten("public_space", options, _public_spec(stage=stage, methods=methods))
+
+
+def _space_spec_from_options(
+    *, methods: Any = ("email",), door: str = "closed", landing: str = "none",
+    create: str | None = None, stage: str = "live",
+) -> dict[str, dict[str, PresetValue]]:
+    return _space_spec(
+        methods=methods, door=door, landing=landing, create=create, stage=stage,
+    )
 
 
 #: Preset name → spec builder. The check re-derives from here, so a preset that
 #: is not listed cannot be declared (E002).
 PRESETS: dict[str, Callable[..., dict[str, dict[str, PresetValue]]]] = {
+    "space": _space_spec_from_options,
     "private_space": _private_spec,
     "public_space": _public_spec,
 }
@@ -695,6 +861,10 @@ __all__ = [
     "posture_spec",
     "private_space",
     "public_space",
+    "space",
+    "METHODS",
+    "DOORS",
+    "LANDINGS",
     "stage",
     "stage_finding",
 ]
