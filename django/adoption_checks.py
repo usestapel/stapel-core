@@ -153,7 +153,7 @@ def anonymous_axis_enabled() -> bool:
     """Is the ``AUTH_ANONYMOUS`` axis on in *this* deployment?
 
     The axis belongs to ``stapel-auth`` (``STAPEL_AUTH["AUTH_ANONYMOUS"]``,
-    default ``True``), and core must not depend on it: a deployment without
+    default ``False`` since 0.55, ``True`` before), and core must not depend on it: a deployment without
     ``stapel_auth`` installed simply has no guest sessions, so the premise of
     this whole check family is false and it stays quiet. When the module *is*
     installed its own settings object is the authority (it applies the
@@ -174,6 +174,8 @@ def anonymous_axis_enabled() -> bool:
         raw = getattr(settings, "STAPEL_AUTH", None) or {}
         if not isinstance(raw, dict):
             return True
+        # Unimportable module: assume the older, open default — a check that
+        # speaks when it need not is cheaper than one that stays silent.
         return bool(raw.get("AUTH_ANONYMOUS", True))
 
 
