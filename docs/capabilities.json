@@ -118,6 +118,12 @@
       "intent": "The admin shell that renders the cross-service navigation: STAPEL_SERVICES, the NAV_LINKS sections and the introspection-gated Swagger link. A project that ships its own admin/base_site.html instead of extending this one silently loses all three and gets no error — override blocks, do not replace the file."
     },
     {
+      "name": "stapel/admin/no_access.html",
+      "kind": "template",
+      "path": "django/templates/stapel/admin/no_access.html",
+      "intent": "The page a signed-in non-staff account gets on an admin path (HTTP 403): says the account has no admin access and offers to sign out. Rendered by AdminAccessMiddleware; override the template to restyle, do not bypass the middleware."
+    },
+    {
       "name": "background_task",
       "kind": "factory",
       "path": "stapel_core.background.background_task",

@@ -81,6 +81,19 @@ class JWTAuthMiddleware(MiddlewareMixin):
             return True
         return False
 
+    @staticmethod
+    def _session_auth() -> bool:
+        from stapel_core.django.admin.conf import session_auth_enabled
+
+        return session_auth_enabled()
+
+    def _session_admin_path(self, path: str) -> bool:
+        if not self._session_auth():
+            return False
+        from stapel_core.django.admin.access import is_admin_path
+
+        return is_admin_path(path)
+
     def process_request(self, request):
         """
         Process incoming request for JWT authentication.
@@ -96,6 +109,12 @@ class JWTAuthMiddleware(MiddlewareMixin):
 
         # Step 1: Skip paths that don't need auth
         if self._should_skip(path):
+            return None
+
+        # Session-auth admin (STAPEL_ADMIN["SESSION_AUTH"]): the admin runs on
+        # a plain Django session. A resident's JWT cookies must neither log
+        # the resident into that session nor replace the admin in it.
+        if self._session_admin_path(path):
             return None
 
         # Prevent recursion
@@ -208,6 +227,16 @@ class JWTAuthMiddleware(MiddlewareMixin):
         user = get_or_create_user_from_jwt(user_data)
         if not user:
             request._jwt_clear_cookies = True
+            return
+
+        # Session-auth admin: the JWT identity belongs to this request only.
+        # login() would flush the session, i.e. sign out an admin who holds a
+        # staff session in the same browser the moment a resident's cookie
+        # reaches any API path. DRF reads request.user, so setting it (and the
+        # cache AuthenticationMiddleware's lazy user uses) is enough.
+        if self._session_auth():
+            request.user = user
+            request._cached_user = user
             return
 
         # Skip login() if user is already authenticated via session —

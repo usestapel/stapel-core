@@ -42,6 +42,14 @@ admin_settings = AppSettings(
         # heuristic. At most one flagged link is expected per deployment
         # (stapel_core.nav.W003 warns on a duplicate).
         "NAV_LINKS": {},
+        # Admin signs in with a plain Django session instead of the fleet JWT
+        # (env ``STAPEL_ADMIN_SESSION_AUTH``). MONOLITH ONLY: a deployment
+        # whose admin login lives in a separate auth service
+        # (``STAPEL_AUTH_SERVICE_PREFIX`` non-empty) refuses to boot with
+        # this on (stapel_core.admin.E001). With it on, the JWT middleware
+        # ignores admin paths and never writes a JWT identity into the session,
+        # so a resident's cookies cannot displace the admin.
+        "SESSION_AUTH": False,
     },
     # MODELS and NAV_LINKS shape visibility/trust decisions — never from a
     # stray env var. SHOW_OPS_MODELS is a dev toggle and intentionally *does*
@@ -59,3 +67,11 @@ def show_ops_models() -> bool:
 
 
 __all__ = ["ADMIN_ONLY_MODEL_KEYS", "admin_settings", "show_ops_models"]
+
+
+def session_auth_enabled() -> bool:
+    """``SESSION_AUTH`` coerced to bool (env values arrive as strings)."""
+    value = admin_settings.SESSION_AUTH
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)

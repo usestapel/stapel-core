@@ -44,6 +44,12 @@ class AdminLoginRedirectMiddleware(MiddlewareMixin):
         if not request.path.endswith('/admin/') and '/admin/' not in request.path:
             return None
 
+        # Session-auth admin: Django's own login form is the login.
+        from stapel_core.django.admin.conf import session_auth_enabled
+
+        if session_auth_enabled():
+            return None
+
         # Skip if user is already authenticated
         if hasattr(request, 'user') and request.user.is_authenticated:
             return None

@@ -327,6 +327,8 @@ COMMON_MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "stapel_core.django.jwt.middleware.JWTAuthMiddleware",
     "stapel_core.django.admin.redirect.AdminLoginRedirectMiddleware",
+    # A signed-in non-staff user on an admin path: 403 page with sign-out.
+    "stapel_core.django.admin.access.AdminAccessMiddleware",
     "stapel_core.django.jwt.middleware.ServiceAPIKeyMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
