@@ -254,6 +254,9 @@ class CommonDjangoConfig(AppConfig):
         # the contract — a posture nobody re-derives goes stale the first time
         # a settings module overrides one line.
         from stapel_core.django import presets as _presets  # noqa: F401
+        # Config-gated URL surface (stapel_core.django.surface): a block is
+        # mounted while the configuration that owns it says it is off.
+        from stapel_core.django import surface as _surface  # noqa: F401
         # Production secret guards as checks (stapel_core.django.prodguard):
         # E-level for a placeholder/short SECRET_KEY or the shipped database
         # password. The guards existed for years as functions a settings
