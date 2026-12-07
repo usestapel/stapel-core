@@ -1,7 +1,7 @@
 """A signed-in resident on /admin/ gets a sentence and a way out; a session
 admin is not displaced by a resident's JWT cookies.
 
-The second half is the Dom defect (`88b6e66`): ``JWTAuthMiddleware`` called
+The second half is a defect a client project hit and worked around: ``JWTAuthMiddleware`` called
 ``login()`` for the cookie's user on the next request, so an admin who signed
 in over a resident's cookies landed back on the resident.
 """
