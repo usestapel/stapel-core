@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased] — next minor (0.102.0)
+## [0.102.0] — 2026-12-09
 
 Pre-1.0 minor: two behaviour changes a caller can observe (a refused
 `mutate_and_emit(using=...)` alias, and late Task outcomes no longer written).
