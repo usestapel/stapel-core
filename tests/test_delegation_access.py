@@ -394,3 +394,92 @@ def test_check_malformed_access_settings(settings, delegation):
 def test_checks_quiet_when_delegation_is_off(settings):
     settings.STAPEL_DELEGATION = {}
     assert _ids(settings) == []
+
+
+# ---------------------------------------------------------------------------
+# Admission after the middleware returned, and through real handlers
+# ---------------------------------------------------------------------------
+
+
+def _wsgi(method, path_, token):
+    from django.core.handlers.wsgi import WSGIHandler
+    from django.test import RequestFactory
+
+    app = WSGIHandler()
+    environ = RequestFactory()._base_environ(
+        PATH_INFO=path_, REQUEST_METHOD=method, HTTP_AUTHORIZATION=f"Bearer {token}",
+    )
+    got = {}
+    response = app(environ, lambda s, h, e=None: got.setdefault("status", int(s.split()[0])))
+    try:
+        b"".join(response)
+    finally:
+        response.close()
+    return got["status"]
+
+
+LATE_SCOPES = {SCOPE: {"paths": [
+    r"/api/ctx", r"/api/stream", r"/api/boom", r"/api/lazy-stream", r"/api/subdispatch",
+]}}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_A1_lazily_admitted_streaming_request_is_recorded_at_close(configure, token, user):
+    from tests import delegation_context_urls as urls
+
+    configure(SCOPES=LATE_SCOPES)
+    urls.SEEN.clear()
+    assert _wsgi("GET", "/api/lazy-stream", token) == 200
+    assert urls.SEEN["lazy_ctx"]["delegated"] is True
+    (_, payload), = published()
+    assert payload["route"] == "lazy-stream"
+    assert payload["status"] == 200
+    assert payload["user_id"] == str(user.pk)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("method, path_, status", [
+    ("GET", "/api/ctx", 200), ("HEAD", "/api/ctx", 200), ("GET", "/api/stream", 200),
+    ("GET", "/api/boom", 500), ("POST", "/api/ctx", 403), ("GET", "/api/lazy-stream", 200),
+])
+def test_exactly_one_record_per_admitted_request(configure, token, method, path_, status):
+    configure(SCOPES=LATE_SCOPES)
+    assert _wsgi(method, path_, token) == status
+    records = [p for _, p in published()]
+    assert [r["status"] for r in records] == [status]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_subdispatch_admission_is_recorded_on_the_top_level_request(
+    configure, provider, user, token
+):
+    from stapel_core.django.jwt.utils import serialize_user_to_jwt_data
+    from tests import delegation_context_urls as urls
+
+    configure(SCOPES=LATE_SCOPES)
+    urls.NESTED["token"] = token
+    first_party, _ = provider.create_tokens_from_data(serialize_user_to_jwt_data(user))
+    try:
+        assert _wsgi("GET", "/api/subdispatch", first_party) == 200
+    finally:
+        urls.NESTED.clear()
+    (_, payload), = published()
+    assert payload["route"] == "subdispatch"
+    assert payload["connection_id"] == "conn-42"
+
+
+def test_a_closer_that_finds_nothing_publishes_nothing(configure, client, provider, user):
+    from stapel_core.django.jwt.utils import serialize_user_to_jwt_data
+
+    configure()
+    access, _ = provider.create_tokens_from_data(serialize_user_to_jwt_data(user))
+    response = client.get(item_path(), **bearer(access))
+    response.close()
+    assert published() == []
+
+
+def test_one_record_even_when_the_middleware_is_installed_twice(configure, client, token, settings):
+    configure()
+    settings.MIDDLEWARE = [*settings.MIDDLEWARE, MIDDLEWARE_PATH]
+    assert client.get(item_path(), **bearer(token)).status_code == 200
+    assert len(published()) == 1

@@ -32,6 +32,14 @@ delegation context). Any failure is swallowed, counted as
 most once a minute; the response is never changed. Delivery is therefore
 at-most-once, and the consumer must treat ``event_id`` as its idempotency key.
 
+When the request is admitted only after the middleware returned (DRF's lazy
+authentication, first reading the user inside a streaming body), the record
+is published when the response is closed instead. A request that is never
+admitted itself but whose scope admitted a sub-request (a view dispatching a
+DRF view on a request object of its own) is recorded under the scope's most
+recent admission. One record per request either way. A nested in-process
+request served inside a delegated scope is recorded too, under that scope.
+
 Settings (``STAPEL_DELEGATION``): ``ACCESS_TOPIC`` (default ``None``: nothing
 is published) and ``ACCESS_QUERY_KEYS`` (default ``[]``).
 """
@@ -49,8 +57,12 @@ from .delegation import (
     _REFUSED_ATTR,
     _REQUEST_ATTR,
     Delegation,
+    current_delegation,
     delegation_settings,
 )
+
+#: Set on the request once its record is published (or dropped).
+_RECORDED_ATTR = "_stapel_delegation_recorded"
 
 logger = logging.getLogger(__name__)
 
@@ -143,14 +155,19 @@ def _service() -> str:
 
 
 def _attributed(request, response) -> Optional[Delegation]:
-    """The delegation this response is to be recorded under, or ``None``."""
+    """The delegation this response is to be recorded under, or ``None``.
+
+    The request's own admission first, then a scope refusal answered 403,
+    then the most recent admission in the request's scope (a sub-request
+    dispatched on another request object).
+    """
     admitted = getattr(request, _REQUEST_ATTR, None)
     if isinstance(admitted, Delegation):
         return admitted
     refused = getattr(request, _REFUSED_ATTR, None)
     if isinstance(refused, Delegation) and getattr(response, "status_code", None) == 403:
         return refused
-    return None
+    return current_delegation()
 
 
 def access_event(request, response, delegation: Delegation) -> dict:
@@ -223,15 +240,21 @@ def _count(outcome: str) -> None:
     )
 
 
-def record_access(request, response) -> None:
-    """Publish the access record for this request, if it needs one. Never raises."""
+def record_access(request, response) -> bool:
+    """Publish the access record for this request, if it needs one. Never raises.
+
+    ``False`` when the request is not (yet) attributable to a delegation:
+    the caller may try again once the response is closed. At most one record
+    per request.
+    """
     try:
         topic = access_topic()
-        if topic is None:
-            return
+        if topic is None or getattr(request, _RECORDED_ATTR, False):
+            return True
         delegation = _attributed(request, response)
         if delegation is None:
-            return
+            return False
+        setattr(request, _RECORDED_ATTR, True)
         from stapel_core.bus import Event, publish
 
         payload = access_event(request, response, delegation)
@@ -248,8 +271,22 @@ def record_access(request, response) -> None:
             _drop_log.report(exc)
         except Exception:  # the record is best-effort all the way down
             pass
-        return
+        return True
     _count("published")
+    return True
+
+
+def _record_at_close(request, response) -> None:
+    """Try once more when the response closes: admission may happen later
+    (DRF's lazy authentication inside a streaming body)."""
+    closers = getattr(response, "_resource_closers", None)
+    if not isinstance(closers, list):
+        return
+
+    def closer():
+        record_access(request, response)
+
+    closers.append(closer)
 
 
 class DelegationAccessMiddleware:
@@ -260,5 +297,6 @@ class DelegationAccessMiddleware:
 
     def __call__(self, request):
         response = self.get_response(request)
-        record_access(request, response)
+        if not record_access(request, response):
+            _record_at_close(request, response)
         return response
