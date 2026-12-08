@@ -196,15 +196,33 @@ class TaskContext:
         entry = _encode_checkpoint(self.kind, name, value)
         self.checkpoints[name] = entry
         try:
-            from ..django.taskstore.models import TaskRecord
-
-            TaskRecord.objects.filter(pk=self.id).update(checkpoints=self.checkpoints)
+            self._persist(f"checkpoint {name!r}")
         except Exception:  # pragma: no cover — belt and braces
             logger.warning(
                 "task %s (%s): checkpoint %r not persisted; the step will be "
                 "repeated on the next attempt", self.id, self.kind, name,
                 exc_info=True,
             )
+
+    def _persist(self, what: str) -> bool:
+        """Write the ledger to the row while this attempt still holds the claim.
+
+        The same ``(RUNNING, attempts)`` condition as every terminal
+        transition (see :func:`_claim`): an attempt that lost its claim must
+        not rewrite a row another party has finished, nor the ledger of the
+        attempt that now owns it. Zero rows updated is logged, never raised.
+        """
+        from ..django.taskstore.models import TaskRecord
+
+        updated = TaskRecord.objects.filter(
+            pk=self.id, state=TaskRecord.RUNNING, attempts=self.attempts
+        ).update(checkpoints=self.checkpoints)
+        if not updated:
+            logger.warning(
+                "task %s (%s): attempt %s no longer holds its claim — %s not "
+                "written to the row", self.id, self.kind, self.attempts, what,
+            )
+        return bool(updated)
 
     def resume(self, name: str, default: Any = None) -> Any:
         """What step *name* produced on an earlier attempt, or *default*."""
@@ -242,9 +260,7 @@ class TaskContext:
         ledger[key] = function
         self.checkpoints[CALLS_LEDGER] = ledger
         try:
-            from ..django.taskstore.models import TaskRecord
-
-            TaskRecord.objects.filter(pk=self.id).update(checkpoints=self.checkpoints)
+            self._persist(f"call ledger for {function}")
         except Exception:
             # The call still gets its key — the provider will persist the
             # reply and this attempt will read it back. Only the sweep's

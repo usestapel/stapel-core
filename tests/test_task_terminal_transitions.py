@@ -160,6 +160,50 @@ def test_old_attempt_finishing_after_a_recovered_attempt_is_late(world, monkeypa
     assert _late(world["metrics"]) == [{"kind": "t.paid", "outcome": "done"}]
 
 
+def test_late_attempt_checkpoint_does_not_rewrite_the_finished_row(world, monkeypatch):
+    """Attempt 1 loses its claim to recovery; attempt 2 finishes DONE and
+    clears the ledger; attempt 1 keeps running and checkpoints — into nothing."""
+    row = TaskRecord.objects.create(kind="t.paid", deadline=timezone.now(), max_attempts=3)
+    calls = {"n": 0}
+    monkeypatch.setattr(
+        sweep_tasks, "recoverable_replies",
+        lambda record: [("provider.call", "key")] if calls["n"] == 1 else [],
+    )
+
+    def handler(payload):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            call_command("sweep_tasks", verbosity=0)
+            tasks.execute(str(row.pk))  # attempt 2 completes
+            assert TaskRecord.objects.get(pk=row.pk).state == TaskRecord.DONE
+            tasks.checkpoint("late-step", {"v": 1})  # attempt 1 still working
+            tasks.reply_key_for("provider.call", {"late": True})
+            return {"attempt": 1}
+        return {"attempt": 2}
+
+    tasks.register_task("t.paid", handler)
+    tasks.execute(str(row.pk))
+
+    row.refresh_from_db()
+    assert row.state == TaskRecord.DONE
+    assert row.result == {"attempt": 2}
+    assert row.checkpoints == {}
+
+
+def test_the_claim_holder_still_checkpoints(world):
+    row = TaskRecord.objects.create(kind="t.steps")
+    seen = {}
+
+    def handler(payload):
+        tasks.checkpoint("step", {"v": 1})
+        seen["ledger"] = TaskRecord.objects.get(pk=row.pk).checkpoints
+        return {"ok": True}
+
+    tasks.register_task("t.steps", handler)
+    tasks.execute(str(row.pk))
+    assert seen["ledger"] == {"step": {"v": 1}}
+
+
 def test_the_claim_holder_still_finishes_normally(world):
     row = TaskRecord.objects.create(kind="t.quick")
     tasks.register_task("t.quick", lambda payload: {"ok": True})
