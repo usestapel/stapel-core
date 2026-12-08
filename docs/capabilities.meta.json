@@ -408,6 +408,9 @@
         "celery.shared_task"
       ],
       "kind": "factory"
+    },
+    "stapel/admin/no_access.html": {
+      "intent": "The page a signed-in non-staff account gets on an admin path (HTTP 403): says the account has no admin access and offers to sign out. Rendered by AdminAccessMiddleware; override the template to restyle, do not bypass the middleware."
     }
   },
   "requires": []

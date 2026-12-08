@@ -49,6 +49,54 @@ Pre-1.0 minor. No migration, no new error code.
   operations reach two such functions gain the missing codes on their next
   `make contract`.
 
+## [0.101.0] — 2026-12-07
+
+Minor. No migration. Nothing here changes a deployment that does not opt in,
+except two additions every project gets: the "no access" admin page and the
+session-aware docs authentication.
+
+### Added — config-gated URL surface (`stapel_core.django.surface`)
+
+`gated_urls(name, flags, patterns, settings=…)` mounts a block of routes only
+while its configuration flags are on; off, the routes do not exist (404, absent
+from OpenAPI). One registry (`SURFACE_REGISTRY`) records the full surface
+whether or not it is mounted. A block with no flags must say why it is always
+on. Boot checks: `stapel_core.surface.E001` (unsilenceable) when a `sensitive`
+block is mounted against its own flags, `W001` for any other. stapel-auth 0.55
+is the first user.
+
+### Added — session-auth admin for monoliths
+
+`STAPEL_ADMIN["SESSION_AUTH"]` (env `STAPEL_ADMIN_SESSION_AUTH`, default
+`False`): the admin signs in with Django's own session form instead of the
+fleet JWT. `JWTAuthMiddleware` then ignores admin paths and sets the cookie's
+user per request **without `login()`**, so a resident's cookies can neither log
+into the admin nor displace an admin's session. `stapel_core.admin.E003`
+(unsilenceable) refuses the combination with a separate auth service
+(`STAPEL_AUTH_SERVICE_PREFIX` non-empty).
+
+### Added — "no access" page for a signed-in non-staff user
+
+`AdminAccessMiddleware` (in `COMMON_MIDDLEWARE`, after `AdminLoginRedirect`):
+on an admin path, a signed-in account that is not staff gets a 403 page that
+says so and offers to sign out, instead of a login form that accepts the
+password and lands back on the same account. Both admin modes. Projects that
+build their own `MIDDLEWARE` add `stapel_core.django.admin.access.AdminAccessMiddleware`.
+
+### Added — `presets.space(methods, door, landing, create)`
+
+Three independent axes, every one written out: how people sign in
+(`methods`), who may register (`door`: `closed` / `requests` / `open`), where a
+registrant lands (`landing`: `none` / `personal`). `door="requests"` needs
+`landing="none"`. `private_space` and `public_space` take `methods=` and are
+named shapes of it; without `methods` they are unchanged.
+
+### Changed — docs views read the session too
+
+`SPECTACULAR_SETTINGS["SERVE_AUTHENTICATION"]` defaults to the JWT cookie **and**
+`SessionAuthentication` (a session-signed admin got 401 on Swagger). The
+staff-only `SERVE_PERMISSIONS` is unchanged.
+
 ## [0.100.0] — 2026-12-02
 
 Pre-1.0 minor: read this. Deployments in consumer mode change behaviour by

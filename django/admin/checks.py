@@ -10,8 +10,17 @@ from typing import Mapping
 
 from django.core import checks
 
+from stapel_core.django.check_guard import (
+    SecurityCriticalError,
+    declare_security_critical,
+)
+
 E001_BAD_MODEL_ENTRY = "stapel_core.admin.E001"
 E002_BAD_ADMIN_CLASS = "stapel_core.admin.E002"
+E003_SESSION_AUTH_WITH_EXTERNAL_AUTH = declare_security_critical(
+    "stapel_core.admin.E003",
+    "session-auth admin on a deployment whose sign-in is a separate auth service",
+)
 W001_UNKNOWN_MODEL_LABEL = "stapel_core.admin.W001"
 W002_SECRET_DOWNGRADED = "stapel_core.admin.W002"
 
@@ -119,3 +128,31 @@ __all__ = [
     "check_admin_models",
     "check_secret_downgrades",
 ]
+
+
+@checks.register("stapel_admin")
+def check_session_auth_is_monolith_only(app_configs=None, **kwargs):
+    """E003 — ``SESSION_AUTH`` with an external auth service refuses to boot.
+
+    A microservice admin signs in through the auth service and carries its
+    JWT. Turning on a local Django-session login there would be a second,
+    unmanaged door into the same admin (no lockout, no step-up, no audit), so
+    the combination is not "off by default", it is refused.
+    """
+    from django.conf import settings
+
+    from .conf import session_auth_enabled
+
+    if not session_auth_enabled():
+        return []
+    prefix = getattr(settings, "STAPEL_AUTH_SERVICE_PREFIX", "auth")
+    if not prefix:
+        return []
+    return [SecurityCriticalError(
+        'STAPEL_ADMIN["SESSION_AUTH"] is on, but STAPEL_AUTH_SERVICE_PREFIX = '
+        f"{prefix!r}: this admin signs in through the auth service.",
+        hint="Session-auth admin is for monoliths. Turn it off, or set "
+             'STAPEL_AUTH_SERVICE_PREFIX = "" if this deployment has no '
+             "separate auth service.",
+        id=E003_SESSION_AUTH_WITH_EXTERNAL_AUTH,
+    )]

@@ -59,10 +59,17 @@ class TestAxisDetection:
             assert anonymous_axis_enabled() is False
         with override_settings(STAPEL_AUTH={"AUTH_ANONYMOUS": True}):
             assert anonymous_axis_enabled() is True
-        # The axis defaults to True in stapel-auth: an installed module with
-        # no explicit setting still means guests exist.
+        # With no explicit setting the installed module's own default decides
+        # (False since stapel-auth 0.55, True before it); when its settings
+        # object cannot be imported the check assumes guests may exist.
+        try:
+            from stapel_auth.conf import DEFAULTS as auth_defaults
+
+            expected = bool(auth_defaults["AUTH_ANONYMOUS"])
+        except Exception:
+            expected = True
         with override_settings(STAPEL_AUTH={}):
-            assert anonymous_axis_enabled() is True
+            assert anonymous_axis_enabled() is expected
 
     @override_settings(ROOT_URLCONF=URLS)
     def test_axis_off_means_silence(self):

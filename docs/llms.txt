@@ -1,8 +1,8 @@
-# stapel-core 0.100.0
+# stapel-core 0.101.0
 
 The Django substrate every Stapel module sits on: comm (Action/Function/Task/Signal/Projection inter-module communication over a transactional outbox), the transport-agnostic bus, AppSettings namespaces, step-up verification, self-documenting flows, i18n catalogs, the media/netintel/eventstore/captcha/secrets seams, the privilege gateway, the staff mandate, DRF API conventions (StapelResponse, error registry, permission classes, presenters, the serializer seam and thin-view base) and the URL-mount + cross-service navigation registries. No HTTP surface of its own worth cataloguing and no CTO-facing feature axes — the core is what the feature modules are made of.
 
-Contract: surface 58 · extension points 21 · error codes 44.
+Contract: surface 59 · extension points 21 · error codes 44.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Usage surface — call these before writing your own
@@ -68,6 +68,8 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 ### template
 - admin/base_site.html — django/templates/admin/base_site.html
   The admin shell that renders the cross-service navigation: STAPEL_SERVICES, the NAV_LINKS sections and the introspection-gated Swagger link. A project that ships its own admin/base_site.html instead of extending this one silently loses all three and gets no error — override blocks, do not replace the file.
+- stapel/admin/no_access.html — django/templates/stapel/admin/no_access.html
+  The page a signed-in non-staff account gets on an admin path (HTTP 403): says the account has no admin access and offers to sign out. Rendered by AdminAccessMiddleware; override the template to restyle, do not bypass the middleware.
 ### predicate
 - current_trace — stapel_core.observability.context.current_trace
   The TraceContext in flight. Never None — an unbound context is empty, so callers never branch on presence.

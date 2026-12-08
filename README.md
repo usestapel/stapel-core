@@ -24,10 +24,10 @@ pip install stapel-core
 
 | Fact | Value |
 |---|---|
-| Version | `0.100.0` |
+| Version | `0.101.0` |
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
 | Django | `Django>=5.2,<7.0` |
-| Usage surface | 58 |
+| Usage surface | 59 |
 | Extension points | 21 |
 | Error codes | 44 |
 

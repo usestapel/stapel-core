@@ -563,3 +563,21 @@ class TestGenerateJwks:
     def test_b64url_no_padding(self):
         assert "=" not in _b64url(b"\x00\x01\x02")
         assert _b64url(b"hi") == "aGk"
+
+
+class TestDocsAuthentication:
+    """The docs views read the JWT cookie AND the Django session (staff only)."""
+
+    def test_defaults_read_both_and_admit_staff_only(self):
+        s = get_spectacular_settings("T", "D")
+        assert s["SERVE_AUTHENTICATION"] == [
+            "stapel_core.django.jwt.authentication.JWTCookieAuthentication",
+            "rest_framework.authentication.SessionAuthentication",
+        ]
+        assert s["SERVE_PERMISSIONS"] == [
+            "stapel_core.django.openapi.swagger.IsStaffUserForSwagger"
+        ]
+
+    def test_a_project_may_still_override(self):
+        s = get_spectacular_settings("T", "D", SERVE_AUTHENTICATION=[])
+        assert s["SERVE_AUTHENTICATION"] == []

@@ -203,6 +203,15 @@ SPECTACULAR_SETTINGS = {
         if env_bool('STAPEL_PUBLIC_API_SCHEMA', False)
         else ['stapel_core.django.openapi.swagger.IsStaffUserForSwagger']
     ),
+    # HOW the docs views read the caller. The DRF default (JWT cookie only)
+    # answered 401 to an admin who signed in with a Django session, so every
+    # session-auth project re-declared this list. Both are read here; the
+    # permission above still lets staff in and nobody else. The docs views are
+    # GET-only, so session authentication brings no CSRF surface with it.
+    'SERVE_AUTHENTICATION': [
+        'stapel_core.django.jwt.authentication.JWTCookieAuthentication',
+        'rest_framework.authentication.SessionAuthentication',
+    ],
 }
 
 #: Mirrors the SERVE_PERMISSIONS choice above as a plain flag, so a project (or
@@ -327,6 +336,8 @@ COMMON_MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "stapel_core.django.jwt.middleware.JWTAuthMiddleware",
     "stapel_core.django.admin.redirect.AdminLoginRedirectMiddleware",
+    # A signed-in non-staff user on an admin path: 403 page with sign-out.
+    "stapel_core.django.admin.access.AdminAccessMiddleware",
     "stapel_core.django.jwt.middleware.ServiceAPIKeyMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
