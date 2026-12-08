@@ -1763,11 +1763,17 @@ cached for the same 30 s under their own keys,
 different prefix rather than a suffix, so no id or capability string makes a
 first-party key equal a delegated one. First-party keys, values and behaviour
 are unchanged, and neither family is read for the other kind of request;
-`invalidate_membership_cache` drops both. Not covered: a process that answers
-membership in-process (`stapel_workspaces.permissions` in a monolith) does not
-go through these helpers; core consumes no batch Function
-(`check_memberships` / `check_capabilities`), and `workspaces.check_mandate` is
-workspace-agnostic and carries no switch.
+`invalidate_membership_cache` drops both. A switch flipped off is seen by a
+delegated request within the 30 s TTL of a cached "member" verdict, not at
+once: invalidation runs on membership writes, not on the switch. Not covered:
+a process that answers membership in-process (`stapel_workspaces.permissions`
+in a monolith) does not go through these helpers; code that calls the
+`workspaces.check_membership` Function directly (`comm.call`) gets the raw
+answer and must read `connectors_allowed` itself; core consumes no batch
+Function (`check_memberships` / `check_capabilities`), and
+`workspaces.check_mandate` is workspace-agnostic and carries no switch. A
+lookup with no delegation context is a first-party lookup (see "Delegated
+tokens": threads, pre-authentication code).
 
 ### Silenced checks — `django/check_guard.py`
 
@@ -2678,7 +2684,7 @@ resource server that must never become the user.
 | `JWTCookieAuthentication` → `delegation.admit()` | the ONLY door. 401 unless `ACCEPT` is `True`; the token is in the `Authorization` header (scheme case-insensitive, any whitespace) with no JWT/session cookie beside it; claims `scope`/`act.sub`/`sid`/`user_id` are present; `exp - iat <= MAX_LIFETIME_SECONDS`; no `staff_roles` claim; every flag present is a real bool and none asserts staff/superuser/anonymous/inactive; and a local user row ALREADY exists that is none of those (plain lookup, plain truthiness) and whose `str(pk)` equals the `user_id` claim exactly (another spelling the primary key field would coerce is 401). A row under a reserved `shadow_<hex>` name is admitted like any other. The row is never written: no claim sync, no shadow-row creation (first contact is 401 in both modes), no re-key, no roles stamped on the request user. 403 `error.403.delegation_scope` unless the method is GET/HEAD and the path matches a scope rule. Success: `request.auth` is a `Delegation` |
 | Schema | `error.403.delegation_scope` is attached to operations (403, every method of a JWT-authenticated operation) only when the schema is generated with `ACCEPT` on; otherwise it is absent unless a view declares it with `@raises` |
 | `request_delegation(request)` / `is_read_only(request)` | readers for library code that must skip a write on a read path |
-| `current_delegation()` / `is_delegated()` | the same answer without a request object: a context variable set by `admit()` and cleared on `request_started` and `request_finished` (WSGI and ASGI, also after an exception; a streaming body is still served under it). `None`/`False` before DRF authentication ran. A stale value only narrows access. Code running in a thread or task the request spawned does not see it |
+| `current_delegation()` / `is_delegated()` | the same answer without a request object: a context variable set by `admit()` that lasts until the admitted request's OWN response is closed (WSGI and ASGI, also after an exception; a streaming body is still served under it). Closing any other `HttpResponse` inside the view fires `request_finished` and does not end it. Every request starts clean on `request_started`; a request started inside a delegated one (an in-process test-client call) runs under its own credentials and gives the outer delegation back when it is done. **Missing context means first-party**: before DRF authentication ran (middleware, `process_view`), in a thread the request started (`ThreadPoolExecutor`, `threading.Thread`) unless it runs `contextvars.copy_context().run(...)`, and outside a request. A stale value only narrows access (a delegation first admitted after the response was built, e.g. by a first `request.user` read inside a streaming body, is not bound to that response and lingers in the worker's context until the request object is released). Tests: `stapel_core.testing.delegated_context()` and the `delegation_context_clean` fixture |
 | Workspace lookups | `stapel_core.django.workspaces` reads `current_delegation()`: a delegated verdict needs `connectors_allowed` from stapel-workspaces >= 0.42.0 (see "The workspace client answers three things") |
 | `DelegationAccessMiddleware` (`stapel_core.django.jwt.delegation`) | after the response, one bus event per admitted delegated request and per scope refusal (403); a 401 publishes nothing. Ids only: see "Access records" below |
 | `stapel_core.delegation.E001/E002/E003`, `W001/W002` | boot checks, all on the worker boot gate (`BOOT_GATE_TAGS`): `ACCEPT` with no usable rule; a rule that does not compile; malformed settings (also a malformed `ACCESS_TOPIC` / `ACCESS_QUERY_KEYS`); a rule that matches `/`, the empty path or any path (W001); a scope name with whitespace (W002). Security-critical (not silenceable) |
@@ -2734,7 +2740,16 @@ integer value. Never a search text, a body or a header. A publish failure is
 swallowed, counted as `stapel_delegation_access_total{outcome="dropped"}`
 (successes as `outcome="published"`) and logged at WARNING at most once a
 minute; the response is never changed. Delivery is at-most-once; consumers
-deduplicate on `event_id`. The middleware is sync; under ASGI Django adapts it.
+deduplicate on `event_id`. `path_params` or `query` is `null` when that part of
+the request cannot be read (a query string over
+`DATA_UPLOAD_MAX_NUMBER_FIELDS` reaches the record unparsed when the view's
+content negotiation reads no query); the record is published all the same.
+**Publishing is synchronous**, inside the request, after the view and before
+the response goes out: a stalled bus (a broker that blocks instead of failing)
+stalls every delegated response for as long as its client blocks, and the
+subscribers of an in-process bus run inside the request, under its delegation
+context. There is no bounded queue between the request and the bus. The
+middleware is sync; under ASGI Django adapts it.
 
 ### OAuth providers & audience verification (`oauth.py`)
 

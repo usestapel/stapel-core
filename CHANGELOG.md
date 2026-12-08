@@ -26,8 +26,14 @@ Pre-1.0 minor. No migration, no new error code.
 
 - `stapel_core.django.jwt.delegation.current_delegation()` and
   `is_delegated()`: the delegation the current request was admitted under,
-  read from a context variable without a request object. Set by `admit()`,
-  cleared on `request_started` and `request_finished`.
+  read from a context variable without a request object. Set by `admit()`;
+  it lasts until the admitted request's own response is closed (closing
+  another response inside the view does not end it), every request starts
+  clean, and a request started inside a delegated one gives the outer
+  delegation back when it is done. Missing context is first-party: threads
+  the request starts, code before DRF authentication.
+- `stapel_core.testing.delegated_context()` (run a block as a delegated
+  request) and the `delegation_context_clean` fixture.
 - Delegated workspace verdicts (`connectors_allowed: false` → not a member;
   field absent → no verdict), cached under their own versioned keys
   (`workspaces:membership-delegated:v1:…`, `workspaces:capability-delegated:v1:…`)
@@ -35,8 +41,11 @@ Pre-1.0 minor. No migration, no new error code.
 - `DelegationAccessMiddleware` and `STAPEL_DELEGATION["ACCESS_TOPIC"]` /
   `["ACCESS_QUERY_KEYS"]`: one ids-only bus event per admitted delegated
   request and per scope refusal; failures are swallowed and counted
-  (`stapel_delegation_access_total{outcome}`). Checks E004, E005, W003, W004;
-  E003 also covers the two new keys.
+  (`stapel_delegation_access_total{outcome}`). `path_params` / `query` is
+  `null` when that part of the request cannot be read; the record is still
+  sent. Publishing is synchronous inside the request: a stalled bus stalls
+  delegated responses. Checks E004, E005, W003, W004; E003 also covers the
+  two new keys.
 - `AnchorPagination.page_items`: the page just served, as a public property
   (`_items` keeps working).
 
