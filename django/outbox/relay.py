@@ -22,6 +22,10 @@ class DeliveryNotConfirmed(RuntimeError):
     """The transport still had the message when the flush timeout expired."""
 
 
+class DeliveryFailed(RuntimeError):
+    """The transport reported a delivery error for this message."""
+
+
 def _mark_failed(row: OutboxEvent, exc: Exception) -> None:
     row.attempts += 1
     row.next_attempt_at = timezone.now() + _backoff(row.attempts)
@@ -39,23 +43,25 @@ def _mark_dispatched(row: OutboxEvent) -> None:
     row.save(update_fields=["dispatched_at", "last_error"])
 
 
-def _publish_row(row: OutboxEvent) -> bool:
-    """Hand the row's event to the transport. Marks only FAILURE.
+def _publish_row(row: OutboxEvent) -> str | None:
+    """Hand the row's event to the transport; its event id, or None on failure.
 
-    Success is not known yet at this point — see :func:`_confirm_delivery`.
+    Marks only FAILURE. Success is not known yet at this point — see
+    :func:`_confirm_delivery`.
     """
     from stapel_core.bus.event import Event
     from stapel_core.comm.actions import deliver
 
     try:
-        deliver(Event.from_json(row.event_json))
+        event = Event.from_json(row.event_json)
+        deliver(event)
     except Exception as exc:
         _mark_failed(row, exc)
-        return False
-    return True
+        return None
+    return event.event_id
 
 
-def _confirm_delivery(rows: list[OutboxEvent]) -> bool:
+def _confirm_delivery(published, report) -> list[OutboxEvent]:
     """Wait for the transport's delivery reports before believing any of it.
 
     ``dispatched_at`` is the outbox's one claim about the outside world, and
@@ -68,35 +74,53 @@ def _confirm_delivery(rows: list[OutboxEvent]) -> bool:
     client host).
 
     So the mark waits for ``bus.flush()``, which returns once the delivery
-    reports are in. Anything still pending leaves its rows unsent: the relay
-    will send them again, and at-least-once with an idempotent subscriber is
-    the contract everywhere else in this file too.
+    reports are in — and then reads each row's OWN report. A drained queue is
+    not a delivered one: a message whose delivery failed for good (message
+    timeout, broker refusal) leaves librdkafka's queue too, so ``flush()``
+    returns 0 for it. Only a report without error confirms a row; a failed
+    or missing report leaves it unsent, and the relay sends it again —
+    at-least-once with an idempotent subscriber is the contract everywhere
+    else in this file too.
+
+    *published* is ``[(row, event_id)]``; returns the rows confirmed.
     """
     from stapel_core.bus import flush
+    from stapel_core.bus.delivery import DELIVERED, FAILED, UNTRACKED
 
     try:
         remaining = flush()
     except Exception as exc:  # a transport that cannot even be asked
-        for row in rows:
+        for row, _ in published:
             _mark_failed(row, exc)
-        return False
-    if remaining:
-        exc = DeliveryNotConfirmed(
-            f"{remaining} message(s) not confirmed by the transport before "
-            f"the flush timeout; {len(rows)} outbox row(s) stay unsent"
-        )
-        for row in rows:
-            _mark_failed(row, exc)
-        return False
-    return True
+        return []
+    confirmed = []
+    for row, event_id in published:
+        state, error = report.outcome(event_id)
+        if state == DELIVERED or (state == UNTRACKED and not remaining):
+            # UNTRACKED: a synchronous backend, whose publish() returning was
+            # the acknowledgement.
+            confirmed.append(row)
+        elif state == FAILED:
+            _mark_failed(row, DeliveryFailed(error))
+        else:
+            _mark_failed(row, DeliveryNotConfirmed(
+                f"delivery not confirmed by the transport before the flush "
+                f"timeout ({remaining} message(s) still queued); the row "
+                f"stays unsent"
+            ))
+    return confirmed
 
 
 def _deliver_row(row: OutboxEvent) -> bool:
     """Publish one row and mark it only once delivery is confirmed."""
-    if not _publish_row(row):
-        return False
-    if not _confirm_delivery([row]):
-        return False
+    from stapel_core.bus.delivery import track_delivery
+
+    with track_delivery() as report:
+        event_id = _publish_row(row)
+        if event_id is None:
+            return False
+        if not _confirm_delivery([(row, event_id)], report):
+            return False
     _mark_dispatched(row)
     return True
 
@@ -113,6 +137,8 @@ def dispatch_pending(limit: int = 100) -> tuple[int, int]:
     """Deliver due undispatched rows. Returns (delivered, failed)."""
     from django.db import connection
 
+    from stapel_core.bus.delivery import track_delivery
+
     now = timezone.now()
     qs = OutboxEvent.objects.filter(
         dispatched_at__isnull=True, next_attempt_at__lte=now
@@ -128,12 +154,15 @@ def dispatch_pending(limit: int = 100) -> tuple[int, int]:
         # a broker round-trip between every two messages of a sweep; a flush
         # per batch keeps the relay's throughput and still marks nothing
         # before the transport has reported on all of it.
-        published = [row for row in rows if _publish_row(row)]
-        failed = len(rows) - len(published)
-        if published and _confirm_delivery(published):
-            for row in published:
-                _mark_dispatched(row)
-            delivered = len(published)
-        else:
-            failed += len(published)
+        with track_delivery() as report:
+            published = []
+            for row in rows:
+                event_id = _publish_row(row)
+                if event_id is not None:
+                    published.append((row, event_id))
+            confirmed = _confirm_delivery(published, report) if published else []
+        for row in confirmed:
+            _mark_dispatched(row)
+        delivered = len(confirmed)
+        failed = len(rows) - delivered
     return delivered, failed

@@ -155,6 +155,12 @@ class FakeMessage:
     def topic(self):
         return self._topic
 
+    def partition(self):
+        return 0
+
+    def offset(self):
+        return 0
+
 
 class FakeConsumer:
     """Delivers one message, then stops the loop."""
