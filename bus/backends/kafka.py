@@ -13,6 +13,7 @@ import time
 from typing import Callable
 
 from ..base import DEFAULT_FLUSH_TIMEOUT, BusBackend
+from ..delivery import DELIVERED, UNTRACKED, expect_delivery, track_delivery
 from ..dlq import record_parked
 from ..event import Event
 from ..liveness import ConsumerLiveness
@@ -29,6 +30,14 @@ MAX_POLL_TIMEOUT = 1.0
 #: Bound on the metadata request that answers "are the brokers reachable?".
 BROKER_PROBE_TIMEOUT = 5.0
 
+#: Ceiling, in seconds, on the wait before retrying an offset whose DLQ copy
+#: could not be confirmed.
+MAX_PARK_RETRY_DELAY = 30
+
+#: Gauge: partitions held at a message whose DLQ copy is not confirmed. Any
+#: non-zero value means a consumer is stalled on parking, not on handling.
+PARKING_OUTSTANDING_METRIC = "bus_dlq_parking_outstanding"
+
 
 def _dlq_topic(topic: str) -> str:
     return topic + DLQ_SUFFIX
@@ -41,6 +50,9 @@ class KafkaBus(BusBackend):
         self._producer = None
         self._producer_lock = threading.Lock()
         self._unknown_topics_seen: set[str] = set()
+        #: Offsets the handler gave up on whose DLQ copy is not confirmed yet,
+        #: with the number of failed parking attempts.
+        self._unparked: dict[tuple, int] = {}
 
     def _log_once_per_topic(self, error) -> None:
         """One WARNING per distinct unknown topic, not one per poll."""
@@ -70,13 +82,32 @@ class KafkaBus(BusBackend):
     def publish(self, topic: str, event: Event) -> None:
         producer = self._get_producer()
         key_bytes = (event.key or event.event_id).encode("utf-8")
-        producer.produce(
-            topic,
-            key=key_bytes,
-            value=event.to_bytes(),
-            callback=self._delivery_callback,
-        )
+        # Registered in the caller's track_delivery() scope, if any: the
+        # callback below is the only place that knows whether THIS message
+        # reached the broker (stapel_core.bus.delivery).
+        resolve = expect_delivery(event.event_id)
+        try:
+            producer.produce(
+                topic,
+                key=key_bytes,
+                value=event.to_bytes(),
+                callback=self._callback_for(resolve),
+            )
+        except Exception as exc:
+            if resolve is not None:
+                resolve(repr(exc))
+            raise
         producer.poll(0)
+
+    def _callback_for(self, resolve):
+        if resolve is None:
+            return self._delivery_callback
+
+        def callback(err, msg):
+            self._delivery_callback(err, msg)
+            resolve(str(err) if err else None)
+
+        return callback
 
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Wait for librdkafka's queue to drain; return what is left in it.
@@ -87,6 +118,10 @@ class KafkaBus(BusBackend):
         nothing queued by construction — and must not be created here, since
         that would open a broker connection on the way out of a process that
         never published anything.
+
+        A drained queue is not a successful delivery: a message whose delivery
+        failed for good leaves the queue too. Callers that mark a message as
+        sent read its own outcome (stapel_core.bus.delivery).
         """
         producer = self._producer
         if producer is None:
@@ -242,8 +277,9 @@ class KafkaBus(BusBackend):
                     # Poison message: deserialization failure outside the
                     # retry loop would crash consume() and, with the offset
                     # uncommitted, wedge the partition on restart.
-                    if self._send_raw_to_dlq(msg.topic(), msg.value()):
-                        consumer.commit(msg)
+                    with liveness.handling():
+                        parked = self._send_raw_to_dlq(msg.topic(), msg.value())
+                        self._settle(consumer, msg, parked)
                     continue
 
                 # The whole attempt ladder — handler plus its backoff sleeps
@@ -251,14 +287,67 @@ class KafkaBus(BusBackend):
                 # that time back, so a slow message can never spend the
                 # stall window and get its own worker killed for it.
                 with liveness.handling():
-                    dlq_ok = self._deliver(msg, event, handler)
-                # Commit only when the message was handled or confirmed in
-                # the DLQ — otherwise the offset would advance past a
-                # message that exists nowhere else (silent loss).
-                if dlq_ok:
-                    consumer.commit(msg)
+                    if self._offset_key(msg) in self._unparked:
+                        # The handler already gave up on this offset; only
+                        # its parking is outstanding. Do not run it again.
+                        ok = self._send_to_dlq(msg.topic(), event)
+                    else:
+                        ok = self._deliver(msg, event, handler)
+                    self._settle(consumer, msg, ok)
         finally:
             consumer.close()
+
+    def _report_outstanding(self, topic: str) -> None:
+        """``bus_dlq_parking_outstanding{topic}``: offsets held at an unparked message."""
+        count = sum(1 for key in self._unparked if key[0] == topic)
+        try:
+            from ...observability import metrics
+
+            metrics.gauge(
+                PARKING_OUTSTANDING_METRIC,
+                count,
+                labels={"topic": topic},
+                description="Offsets held because their DLQ copy is not confirmed yet",
+            )
+        except Exception:  # pragma: no cover - the facade already guards itself
+            logger.debug("KafkaBus: parking gauge not recorded", exc_info=True)
+
+    @staticmethod
+    def _offset_key(msg) -> tuple:
+        return (msg.topic(), msg.partition(), msg.offset())
+
+    def _settle(self, consumer, msg, ok: bool) -> None:
+        """Commit a handled-or-parked offset; otherwise hold it for a retry.
+
+        Not committing is not enough on its own: the next message of the same
+        partition would be handled and committed, and a Kafka commit moves the
+        whole partition past every offset before it. So an offset that could
+        not be parked rewinds its partition to itself and is retried after a
+        backoff; nothing behind it on that partition is consumed meanwhile.
+        """
+        key = self._offset_key(msg)
+        if ok:
+            held = self._unparked.pop(key, None) is not None
+            consumer.commit(msg)
+            if held:
+                self._report_outstanding(key[0])
+            return
+        failures = self._unparked.get(key, 0) + 1
+        self._unparked[key] = failures
+        self._report_outstanding(key[0])
+        delay = min(2 ** failures, MAX_PARK_RETRY_DELAY)
+        logger.error(
+            "KafkaBus: offset %s[%s]@%s could not be parked in the DLQ "
+            "(attempt %s) — holding the partition at it, retrying in %ss",
+            key[0], key[1], key[2], failures, delay,
+        )
+        time.sleep(delay)
+        from confluent_kafka import TopicPartition
+
+        # A failed seek would let the next poll move past the message, so it
+        # ends the loop instead: a restart resumes from the last commit,
+        # which is still before this offset.
+        consumer.seek(TopicPartition(key[0], key[1], key[2]))
 
     def _deliver(self, msg, event: Event, handler) -> bool:
         """Run *handler* with the retry ladder; True when the offset may move."""
@@ -333,29 +422,55 @@ class KafkaBus(BusBackend):
         except Exception:
             return False
 
-    def _send_to_dlq(self, original_topic: str, event: Event) -> bool:
-        record_parked(original_topic, event)
+    def _park(self, original_topic: str, event: Event) -> bool:
+        """Publish *event* to the DLQ and wait for the broker to confirm it.
+
+        True only on a delivery report without error: the caller commits the
+        source offset on this answer, and a commit made on the strength of a
+        message still sitting in a local queue loses it when the producer or
+        the process dies before the queue drains.
+        """
+        from ..router import flush_timeout
+
+        dlq = _dlq_topic(original_topic)
         try:
-            self.publish(_dlq_topic(original_topic), event)
-            return True
+            with track_delivery() as report:
+                self.publish(dlq, event)
+                remaining = self.flush(flush_timeout())
         except Exception:
-            logger.exception("KafkaBus failed to send to DLQ")
+            logger.exception("KafkaBus failed to send to DLQ %s", dlq)
             return False
+        state, error = report.outcome(event.event_id)
+        if state == DELIVERED or (state == UNTRACKED and not remaining):
+            return True
+        logger.error(
+            "KafkaBus: DLQ copy on %s not confirmed (%s%s) — the source "
+            "offset is not committed",
+            dlq, state, f": {error}" if error else "",
+        )
+        return False
+
+    def _send_to_dlq(self, original_topic: str, event: Event) -> bool:
+        if not self._park(original_topic, event):
+            return False
+        record_parked(original_topic, event)
+        return True
 
     def _send_raw_to_dlq(self, original_topic: str, raw: bytes) -> bool:
         """DLQ a message that could not even be deserialized."""
-        record_parked(original_topic, reason="undecodable")
         try:
             event = Event(
                 event_type="__undecodable__",
                 service="bus",
                 payload={"raw": raw.decode("utf-8", errors="replace"), "topic": original_topic},
             )
-            self.publish(_dlq_topic(original_topic), event)
-            return True
         except Exception:
             logger.exception("KafkaBus failed to DLQ undecodable message")
             return False
+        if not self._park(original_topic, event):
+            return False
+        record_parked(original_topic, reason="undecodable")
+        return True
 
     # The in-process watchdog thread that used to live here is gone on
     # purpose. It read the very heartbeat file the loop refreshed after every

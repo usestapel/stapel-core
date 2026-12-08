@@ -14,7 +14,11 @@ from typing import Callable
 from ..bus.event import Event
 from .atomic import in_own_atomic_block, is_armed
 from .config import comm_setting, service_name
-from .exceptions import ActionDeliveryError, EmitOutsideAtomicError
+from .exceptions import (
+    ActionDeliveryError,
+    EmitOutsideAtomicError,
+    MultiDatabaseEmitError,
+)
 from .registry import ActionHandler, action_registry
 
 logger = logging.getLogger(__name__)
@@ -166,9 +170,23 @@ def mutate_and_emit(using: str | None = None, *, savepoint: bool = True):
 
     Delivery stays at-least-once (outbox relay retries) — subscribers must
     be idempotent, exactly as with plain ``emit()``.
-    """
-    from django.db import transaction
 
+    *using* accepts only the default database. The outbox row, the atomic
+    guard and the after-commit dispatch all live on the default connection,
+    so a mutation on another alias would commit or roll back independently
+    of its event; any other alias raises :class:`MultiDatabaseEmitError`
+    before anything is written.
+    """
+    from django.db import DEFAULT_DB_ALIAS, transaction
+
+    if using not in (None, DEFAULT_DB_ALIAS):
+        raise MultiDatabaseEmitError(
+            f"mutate_and_emit(using={using!r}): the outbox is written on the "
+            f"{DEFAULT_DB_ALIAS!r} database, so a mutation on {using!r} would "
+            "commit or roll back independently of its event. Only the default "
+            "database is supported; run the mutation there, or emit from a "
+            "transaction on the default database."
+        )
     emitter = _ScopedEmitter()
     try:
         with transaction.atomic(using=using, savepoint=savepoint):

@@ -156,3 +156,11 @@ class EmitOutsideAtomicError(CommError):
     ``STAPEL_COMM["EMIT_OUTSIDE_ATOMIC"] = "error"``; the default is a
     logged warning.
     """
+
+
+class MultiDatabaseEmitError(CommError):
+    """mutate_and_emit() was asked for a database other than the default.
+
+    The outbox lives on the default database; a mutation on another alias
+    would commit or roll back independently of its event.
+    """
