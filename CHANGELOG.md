@@ -26,14 +26,17 @@ Pre-1.0 minor. No migration, no new error code.
 
 - `stapel_core.django.jwt.delegation.current_delegation()` and
   `is_delegated()`: the delegation the current request was admitted under,
-  read from a context variable without a request object. Set by `admit()`;
-  it lasts until the admitted request's own response is closed (closing
-  another response inside the view does not end it), every request starts
-  clean, and a request started inside a delegated one gives the outer
-  delegation back when it is done. Missing context is first-party: threads
-  the request starts, code before DRF authentication.
+  read from a context variable without a request object. It lives in a scope
+  of one top-level request: a server handler's `request_started` opens it,
+  that handler's `request_finished` ends it, a bare `request_finished` (a
+  response closed inside a view) is ignored. Narrowing is sticky: once a
+  delegated admission happens in a scope, nothing inside it widens it again;
+  nested requests inherit it, the most recent admission is the identity. A
+  first-party view that dispatches a delegated sub-request is delegated for
+  the rest of its request. Missing context is first-party: threads the
+  request starts, code before DRF authentication.
 - `stapel_core.testing.delegated_context()` (run a block as a delegated
-  request) and the `delegation_context_clean` fixture.
+  scope) and the autouse `delegation_context_clean` fixture.
 - Delegated workspace verdicts (`connectors_allowed: false` → not a member;
   field absent → no verdict), cached under their own versioned keys
   (`workspaces:membership-delegated:v1:…`, `workspaces:capability-delegated:v1:…`)
@@ -43,8 +46,11 @@ Pre-1.0 minor. No migration, no new error code.
   request and per scope refusal; failures are swallowed and counted
   (`stapel_delegation_access_total{outcome}`). `path_params` / `query` is
   `null` when that part of the request cannot be read; the record is still
-  sent. Publishing is synchronous inside the request: a stalled bus stalls
-  delegated responses. Checks E004, E005, W003, W004; E003 also covers the
+  sent. A request admitted after the middleware returned (lazy authentication
+  in a streaming body) is recorded at response close; a sub-request admitted
+  on another request object is recorded on the top-level request. Publishing
+  is synchronous inside the request: a stalled bus stalls delegated
+  responses. Checks E004, E005, W003, W004; E003 also covers the
   two new keys.
 - `AnchorPagination.page_items`: the page just served, as a public property
   (`_items` keeps working).
