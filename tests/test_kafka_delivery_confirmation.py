@@ -409,6 +409,25 @@ def test_unavailable_dlq_holds_the_partition_at_the_poison_offset(consume_loop):
     assert calls.count("review.poison") == 4
 
 
+def test_outstanding_parking_is_a_gauge_that_returns_to_zero(consume_loop, monkeypatch):
+    from stapel_core.observability import metrics
+
+    gauges: list = []
+    monkeypatch.setattr(
+        metrics, "gauge",
+        lambda name, value, labels=None, **kw: gauges.append((name, value, labels)),
+    )
+
+    def handler(event):
+        raise RuntimeError("handler keeps failing")
+
+    consume_loop([_KMsg(_event().to_bytes(), 0)], handler, FakeProducer(fail_times=2))
+
+    parking = [(v, labels) for name, v, labels in gauges if name == "bus_dlq_parking_outstanding"]
+    assert [v for v, _ in parking] == [1, 1, 0]
+    assert {labels["topic"] for _, labels in parking} == {"a.topic"}
+
+
 def test_unavailable_dlq_holds_an_undecodable_offset(consume_loop):
     log = [_KMsg(b"\xff not an event", 0), _KMsg(_event("review.ok").to_bytes(), 1)]
     journal = consume_loop(log, lambda event: None, FakeProducer(fail_times=1))

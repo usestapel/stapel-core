@@ -34,6 +34,10 @@ BROKER_PROBE_TIMEOUT = 5.0
 #: could not be confirmed.
 MAX_PARK_RETRY_DELAY = 30
 
+#: Gauge: partitions held at a message whose DLQ copy is not confirmed. Any
+#: non-zero value means a consumer is stalled on parking, not on handling.
+PARKING_OUTSTANDING_METRIC = "bus_dlq_parking_outstanding"
+
 
 def _dlq_topic(topic: str) -> str:
     return topic + DLQ_SUFFIX
@@ -293,6 +297,21 @@ class KafkaBus(BusBackend):
         finally:
             consumer.close()
 
+    def _report_outstanding(self, topic: str) -> None:
+        """``bus_dlq_parking_outstanding{topic}``: offsets held at an unparked message."""
+        count = sum(1 for key in self._unparked if key[0] == topic)
+        try:
+            from ...observability import metrics
+
+            metrics.gauge(
+                PARKING_OUTSTANDING_METRIC,
+                count,
+                labels={"topic": topic},
+                description="Offsets held because their DLQ copy is not confirmed yet",
+            )
+        except Exception:  # pragma: no cover - the facade already guards itself
+            logger.debug("KafkaBus: parking gauge not recorded", exc_info=True)
+
     @staticmethod
     def _offset_key(msg) -> tuple:
         return (msg.topic(), msg.partition(), msg.offset())
@@ -308,11 +327,14 @@ class KafkaBus(BusBackend):
         """
         key = self._offset_key(msg)
         if ok:
-            self._unparked.pop(key, None)
+            held = self._unparked.pop(key, None) is not None
             consumer.commit(msg)
+            if held:
+                self._report_outstanding(key[0])
             return
         failures = self._unparked.get(key, 0) + 1
         self._unparked[key] = failures
+        self._report_outstanding(key[0])
         delay = min(2 ** failures, MAX_PARK_RETRY_DELAY)
         logger.error(
             "KafkaBus: offset %s[%s]@%s could not be parked in the DLQ "

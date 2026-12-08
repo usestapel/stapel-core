@@ -28,6 +28,19 @@ rewound to that offset and the parking is retried after a backoff (capped at
 30s) without re-running the handler; nothing later on the partition is
 consumed or committed meanwhile.
 
+What that costs, so nobody is surprised by it:
+
+- **Duplicate DLQ copies are possible.** A copy whose report timed out may
+  still have reached the broker; the retry writes another. DLQ consumers must
+  treat parked events as at-least-once (dedupe on `event_id`).
+- **The consume thread slows while parking fails.** Each attempt waits up to
+  `STAPEL_BUS_FLUSH_TIMEOUT` for the report, then backs off 2, 4, 8 … 30s
+  before the rewound offset is read again. Each failure logs at ERROR
+  `KafkaBus: offset <topic>[<partition>]@<offset> could not be parked in the
+  DLQ (attempt N) — holding the partition at it, retrying in Ns`, and the new
+  gauge `bus_dlq_parking_outstanding{topic}` counts the offsets held; it
+  returns to 0 when the copy is confirmed.
+
 ### Changed — a Task has exactly one terminal outcome
 
 The worker's completion overwrote a deadline FAILED set by `sweep_tasks` and
@@ -38,7 +51,21 @@ the same transaction as its event, so one party decides. An attempt that
 finishes after losing its claim is a late outcome: the row keeps the decided
 outcome, nothing is announced, no callback runs, and it is logged at ERROR and
 counted in `comm_task_late_outcome_total{kind, outcome}`. A stale handler
-failure no longer moves a failed task back to PENDING.
+failure no longer moves a failed task back to PENDING, and an attempt that lost
+its claim no longer writes checkpoints or call-ledger entries to the row
+(`checkpoint()` logs a WARNING and carries on; it never raises).
+
+The two cases a caller will meet:
+
+- **Late DONE after a deadline FAILED keeps FAILED.** `status()` reports
+  `failed` / `deadline_exceeded` with no result. The answer survives only as
+  the replies the attempt stored under its call ledger in the overflow store,
+  until their TTL; a re-run within it reads them instead of paying again.
+- **Recovery race.** When the sweep recovers a task (a finished reply was
+  waiting) while attempt N is still running, attempt N+1 owns the row. N's
+  DONE is dropped as late and N+1 re-runs the handler: calls recorded in the
+  ledger are read back from the store, but any paid work the handler does
+  outside `call()` / `checkpoint()` is paid again.
 
 ### Changed — `mutate_and_emit(using=...)` refuses a non-default database
 

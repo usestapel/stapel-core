@@ -309,7 +309,10 @@ that finishes after losing its claim (the sweep failed it, a recovered newer
 attempt took it) is a *late outcome*: the row keeps the decided outcome,
 nothing is announced, no callback runs; it is an ERROR log and
 `comm_task_late_outcome_total{kind, outcome}`. Replies that attempt paid for
-stay in the overflow store under the task's call ledger for a re-run.
+stay in the overflow store under the task's call ledger for a re-run (until
+their TTL). Checkpoint and call-ledger writes carry the same claim condition:
+a loser writes nothing to the row. After a recovery the newer attempt re-runs
+the handler; work outside `call()` / `checkpoint()` is paid again.
 
 Registration seams: `@on_action(name, schema=...)` / `subscribe_action()`
 (0..N subscribers per Action), `@function(name, schema=...)` /
@@ -682,7 +685,9 @@ queue`), and that message is *lost*, not delayed. So:
   only after the DLQ copy's delivery report came back clean. A copy that
   failed rewinds the partition to that offset (`seek`) and retries after a
   backoff without re-running the handler; nothing later on the partition is
-  consumed or committed meanwhile.
+  consumed or committed meanwhile. The retry may leave duplicate DLQ copies
+  (dedupe on `event_id`); `bus_dlq_parking_outstanding{topic}` counts the
+  offsets held.
 
 Every backend must also call `stapel_core.bus.dlq.record_parked(topic, event)`
 at the moment it gives up on an event (and with `reason="undecodable"` for a
