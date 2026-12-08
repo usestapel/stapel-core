@@ -13,7 +13,9 @@ import uuid
 
 import pytest
 from django.core.cache import cache
-from django.core.signals import request_started
+from django.core.handlers.wsgi import WSGIHandler
+from django.core.signals import request_finished, request_started
+from django.test.client import ClientHandler
 
 from stapel_core.comm import register_function
 from stapel_core.comm.registry import function_registry as comm_functions
@@ -274,62 +276,119 @@ def test_check_finds_a_subclass_of_the_access_middleware(settings):
 
 
 # ---------------------------------------------------------------------------
-# Context lifetime: what a request start keeps
+# Context lifetime: the second review's surviving mutants, in the scope model
 # ---------------------------------------------------------------------------
 
 
-class _Http:
-    """A request object: weak-referenceable, with a close() to be wrapped."""
-
-    def close(self):
-        pass
+def _scoped(fn):
+    return contextvars.copy_context().run(fn)
 
 
-@pytest.mark.django_db  # request_started closes stale DB connections
-def test_a_closed_delegation_is_not_restored_from_another_context():
-    http = _Http()
-    outer = contextvars.copy_context()
+def _client_close():
+    from django.db import close_old_connections
 
-    def admit_here():
-        delegation_module._enter_delegation(http, _delegation())
+    request_finished.disconnect(close_old_connections)
+    try:
+        request_finished.send(sender=None)
+    finally:
+        request_finished.connect(close_old_connections)
 
-    outer.run(admit_here)
-    # The response is closed in a copy of the context (an executor): the
-    # owner is done, the original context still holds the frame.
-    outer.copy().run(http.close)
 
-    def start_next():
-        request_started.send(sender=None, environ={})
+def _d(uid):
+    return Delegation(
+        user_id=uid, scopes=("s",), actor="a", session_id="sid-" + uid,
+        jti="j" + uid, expires_at=2**31 - 1,
+    )
+
+
+@pytest.mark.django_db  # request signals close stale DB connections
+def test_a_late_bare_close_of_another_response_does_not_strip_the_served_one():
+    # Review 2, m5: another request's response closed late, mid-request.
+    def scenario():
+        request_started.send(sender=WSGIHandler, environ={})
+        delegation_module._admitted(_d("B"))
+        request_finished.send(sender=None)
+        return current_delegation()
+
+    assert _scoped(scenario) == _d("B")
+
+
+@pytest.mark.django_db
+def test_nothing_from_an_ended_request_comes_back():
+    # Review 2, m7/m10: an ended scope is never restored into a later one.
+    def scenario():
+        request_started.send(sender=WSGIHandler, environ={})
+        delegation_module._admitted(_d("A"))
+        request_finished.send(sender=WSGIHandler)
+        request_started.send(sender=WSGIHandler, environ={})
+        request_finished.send(sender=None)
+        _client_close()
+        return current_delegation()
+
+    assert _scoped(scenario) is None
+
+
+@pytest.mark.django_db
+def test_the_top_level_finish_ends_what_was_admitted_inside_it():
+    # Review 2, m8: a sub-dispatch admitted on another request object.
+    def scenario():
+        request_started.send(sender=WSGIHandler, environ={})
+        delegation_module._admitted(_d("A"))
+        delegation_module._admitted(_d("B"))
+        request_finished.send(sender=WSGIHandler)
         return delegation_module._CURRENT.get()
 
-    assert outer.run(start_next) is None
+    assert _scoped(scenario) is None
 
 
-@pytest.mark.django_db  # request_started closes stale DB connections
-def test_a_start_after_a_dead_request_keeps_no_frame():
-    def run():
-        http = _Http()
-        delegation_module._enter_delegation(http, _delegation())
-        del http  # the server dropped the request without closing it
-        import gc
+@pytest.mark.django_db
+def test_a_nested_delegated_request_leaves_its_identity_and_the_scope_delegated():
+    # Review 2, m9: most recent admission wins, the scope stays narrowed.
+    def scenario():
+        request_started.send(sender=WSGIHandler, environ={})
+        delegation_module._admitted(_d("A"))
+        request_started.send(sender=ClientHandler, environ={})
+        delegation_module._admitted(_d("B"))
+        _client_close()
+        return current_delegation()
 
-        gc.collect()
-        request_started.send(sender=None, environ={})
-        return delegation_module._CURRENT.get(), current_delegation()
-
-    assert contextvars.copy_context().run(run) == (None, None)
+    assert _scoped(scenario) == _d("B")
 
 
-@pytest.mark.django_db  # request_started closes stale DB connections
-def test_a_start_inside_a_live_delegated_request_saves_it():
-    http = _Http()
+@pytest.mark.django_db
+def test_two_levels_of_nested_first_party_calls_keep_the_delegation():
+    # Review 2, m11.
+    def scenario():
+        request_started.send(sender=ClientHandler, environ={})
+        delegation_module._admitted(_d("A"))
+        request_started.send(sender=ClientHandler, environ={})
+        request_started.send(sender=ClientHandler, environ={})
+        _client_close()
+        _client_close()
+        return current_delegation()
 
-    def run():
-        delegation_module._enter_delegation(http, _delegation())
-        request_started.send(sender=None, environ={})
-        nested = current_delegation()
-        frame = delegation_module._CURRENT.get()
-        return nested, frame.parent.delegation
+    assert _scoped(scenario) == _d("A")
 
-    nested, saved = contextvars.copy_context().run(run)
-    assert nested is None and saved == _delegation()
+
+@pytest.mark.django_db(transaction=True)
+def test_a_raising_resource_closer_still_ends_the_scope(monkeypatch):
+    # Review 2, m12: the end does not depend on the request's own close().
+    from django.http import HttpResponse
+
+    def scenario():
+        request_started.send(sender=WSGIHandler, environ={})
+        delegation_module._admitted(_d("A"))
+        response = HttpResponse("x")
+        response._handler_class = WSGIHandler
+
+        def broken():
+            raise RuntimeError("upload cleanup failed")
+
+        response._resource_closers.append(broken)
+        try:
+            response.close()
+        except RuntimeError:
+            pass
+        return delegation_module._CURRENT.get()
+
+    assert _scoped(scenario) is None

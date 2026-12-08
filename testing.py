@@ -498,18 +498,23 @@ if _pytest is not None:
 # ``stapel_core.django.jwt.delegation.current_delegation()`` reads a context
 # variable that only ``admit()`` sets inside a real request. A unit test of
 # code that narrows for delegated requests (a lookup, a library helper) runs
-# the block under ``delegated_context()`` instead of faking the variable; a
-# suite that drives requests on the test's own thread imports the
-# ``delegation_context_clean`` fixture into conftest.py so no test starts or
-# ends inside another test's delegation.
+# the block under ``delegated_context()`` instead of faking the variable.
+#
+# Narrowing is sticky within a scope, and a scope opened outside a server
+# handler (the authenticator called directly, a test-client answer that was
+# never closed) lasts until the next server-handler start. A suite imports
+# the autouse ``delegation_context_clean`` fixture into conftest.py so that
+# no test starts inside the previous test's delegation; the import is the
+# installation.
 
 
 def delegated_context(delegation=None, **fields):
-    """Run a block as if the request being served were admitted delegated.
+    """Run a block as a scope admitted under a delegated token.
 
     ``with delegated_context(user_id="42"):`` makes ``current_delegation()``
     return a :class:`~stapel_core.django.jwt.delegation.Delegation` built from
-    *fields* (defaults fill the rest), or *delegation* itself when given. The
+    *fields* (defaults fill the rest), or *delegation* itself when given.
+    Test-client requests made inside it are nested and inherit it. The
     previous context is restored on exit, whatever the block did.
     """
     from contextlib import contextmanager
@@ -532,14 +537,10 @@ def delegated_context(delegation=None, **fields):
 
     @contextmanager
     def _scope():
-        frame = _delegation._Frame(
-            delegation, _delegation._CURRENT.get(), _delegation._Owner(None)
-        )
-        token = _delegation._CURRENT.set(frame)
+        token = _delegation._CURRENT.set(_delegation._Scope(delegation=delegation))
         try:
             yield delegation
         finally:
-            frame.owner.closed = True
             _delegation._CURRENT.reset(token)
 
     return _scope()
@@ -547,9 +548,9 @@ def delegated_context(delegation=None, **fields):
 
 if _pytest is not None:
 
-    @_pytest.fixture
+    @_pytest.fixture(autouse=True)
     def delegation_context_clean() -> Iterator[None]:
-        """Start and end the test with no delegation context in this thread."""
+        """Start and end each test with no delegation scope in this thread."""
         from stapel_core.django.jwt import delegation as _delegation
 
         _delegation._CURRENT.set(None)

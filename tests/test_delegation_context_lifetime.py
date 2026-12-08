@@ -1,20 +1,20 @@
-"""How long the delegation context lives inside one request.
+"""How long the delegation context lives inside one top-level request.
 
-The context is set by ``admit()`` and must hold until the admitted request's
-own response is closed. Pinned here, through real handlers:
+Pinned through real handlers (see ``test_delegation_scope`` for the boundary
+rules and the second review's cases):
 
 * closing some other ``HttpResponse`` inside the view (which fires
-  ``request_finished``) does not end it;
-* an in-process request made from inside the view (the test client) starts
-  clean and, when it is done, gives the outer request its context back, in
-  both directions (delegated outer / first-party inner and the reverse);
+  ``request_finished`` with no handler) does not end it;
+* an in-process request made from inside the view (the test client) is
+  nested: it inherits the scope's narrowing, and narrowing is sticky (a
+  delegated admission inside a first-party request narrows the rest of it);
 * a thread the request starts does not inherit it (missing context means
   first-party), ``contextvars.copy_context().run`` does;
-* a request whose response is never closed does not leak into the next one.
+* a request whose response is never closed does not reach the next request
+  through a server handler.
 """
 from __future__ import annotations
 
-import gc
 import importlib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -170,23 +170,31 @@ def test_nested_first_party_call_inside_a_delegated_request(client, delegated, f
     urls_module.NESTED["token"] = first_party
     body = client.get(f"/api/nested?ws={WS_ID}", **bearer(delegated)).json()
     assert body["before"]["delegated"] is True
-    # The inner request is its own request, under its own credentials.
+    # The nested request inherits the scope: it is served narrowed too.
     assert body["inner"]["status"] == 200
-    assert body["inner"]["body"]["delegated"] is False
-    # Back in the outer request: delegated again, same token, lookup narrowed.
+    assert body["inner"]["body"]["delegated"] is True
+    assert body["inner"]["body"]["jti"] == body["before"]["jti"]
+    # Back in the outer request: still delegated, same token, lookup narrowed.
     assert body["after"] == body["before"]
     assert body["member"] is None
     assert current_delegation() is None
 
 
 @pytest.mark.django_db
-def test_nested_delegated_call_inside_a_first_party_request(client, delegated, first_party):
+def test_nested_delegated_call_narrows_the_first_party_request_that_made_it(
+    client, delegated, first_party
+):
     urls_module.NESTED["token"] = delegated
     body = client.get(f"/api/nested?ws={WS_ID}", **bearer(first_party)).json()
     assert body["before"]["delegated"] is False
     assert body["inner"]["body"]["delegated"] is True
-    assert body["after"]["delegated"] is False
-    assert body["member"] == "member"
+    # Sticky: delegated for the rest of the outer request (fail closed).
+    assert body["after"] == {
+        k: body["inner"]["body"][k] for k in ("delegated", "jti", "user_id")
+    }
+    assert body["member"] is None
+    # ...and only for that request.
+    assert client.get("/api/ctx", **bearer(first_party)).json()["delegated"] is False
     assert current_delegation() is None
 
 
@@ -197,9 +205,10 @@ def test_nested_delegated_call_inside_a_delegated_request(client, provider, user
     )
     urls_module.NESTED["token"] = other
     body = client.get(f"/api/nested?ws={WS_ID}", **bearer(delegated)).json()
-    assert body["inner"]["body"]["delegated"] is True
-    assert body["inner"]["body"]["jti"] != body["before"]["jti"]
-    assert body["after"] == body["before"]
+    inner = body["inner"]["body"]
+    assert inner["delegated"] is True and inner["jti"] != body["before"]["jti"]
+    # The most recent admission is the identity for the rest of the request.
+    assert body["after"]["delegated"] is True and body["after"]["jti"] == inner["jti"]
     assert current_delegation() is None
 
 
@@ -246,6 +255,7 @@ def test_unclosed_delegated_response_does_not_leak_into_the_next_request(
     delegated, first_party
 ):
     app = WSGIHandler()
+    kept = []
 
     def unclosed():
         environ = RequestFactory()._base_environ(
@@ -253,8 +263,7 @@ def test_unclosed_delegated_response_does_not_leak_into_the_next_request(
         )
         response = app(environ, lambda status, headers, exc_info=None: None)
         body = b"".join(response)
-        del response  # the server drops it without close()
-        gc.collect()
+        kept.append(response)  # alive, and never closed
         return _json(body)
 
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -263,7 +272,6 @@ def test_unclosed_delegated_response_does_not_leak_into_the_next_request(
         after = worker.submit(current_delegation).result()
     assert first["delegated"] is True
     assert _json(second[1])["delegated"] is False
-    # The dead request's delegation is not given back after the next one.
     assert after is None
 
 
@@ -304,13 +312,16 @@ def test_delegated_context_helper_narrows_the_lookup():
 
 
 @pytest.mark.django_db
-def test_delegated_context_helper_survives_a_request_started_inside(client, first_party):
+def test_delegated_context_helper_scopes_test_client_requests_inside(client, first_party):
     from stapel_core.testing import delegated_context
 
     with delegated_context() as outer:
-        assert client.get("/api/ctx", **bearer(first_party)).json()["delegated"] is False
+        # A test-client request inside the block is nested: it inherits it.
+        assert client.get("/api/ctx", **bearer(first_party)).json()["delegated"] is True
         assert current_delegation() is outer
+    assert current_delegation() is None
 
 
-def test_delegation_context_clean_fixture(delegation_context_clean):
+def test_delegation_context_clean_fixture_is_autouse(request):
+    assert "delegation_context_clean" in request.fixturenames
     assert delegation_module._CURRENT.get() is None

@@ -49,19 +49,27 @@ input a token holder can feed one.
 Request context. :func:`admit` also records the delegation in a context
 variable, read with :func:`current_delegation` / :func:`is_delegated` by code
 that has no request object (the workspace membership lookups in
-``stapel_core.django.workspaces`` are the first consumer). Its lifetime:
+``stapel_core.django.workspaces`` are the first consumer). It lives in a scope
+of one top-level request, and narrowing is sticky:
 
-* it ends when the admitted request's OWN response is closed (the request's
-  ``close`` is among that response's closers), not on any
-  ``request_finished``: closing another ``HttpResponse`` inside the view fires
-  that signal and leaves the context as it is;
-* ``request_started`` starts every request clean; a request started while
-  another one is still being served in the same context (an in-process test
-  client call from a view) saves the outer context and gives it back when the
-  inner request is done;
+* a ``request_started`` from a server handler (``WSGIHandler``,
+  ``ASGIHandler`` and their subclasses) opens a fresh scope, dropping
+  whatever the context held; that handler's ``request_finished`` ends it;
+* once anything is admitted delegated inside a scope, the scope stays
+  delegated until it ends: a nested request (the test client called from a
+  view) inherits it, a nested first-party request does not clear it, a
+  nested delegated admission replaces the identity (most recent wins). A
+  first-party view that dispatches a delegated sub-request is delegated for
+  the rest of its request;
+* a ``request_finished`` with no handler (any ``HttpResponse.close()`` of a
+  response a view made) is ignored, and so is a signal from an unknown
+  sender. A test-client request ends when the test client closes its own
+  response; one whose answer is never closed leaves the scope narrowed;
+* an admission outside any request opens a scope that lasts until the next
+  server-handler start;
 * missing context means first-party: before DRF authentication ran, in a
   thread the request started (unless it copies the context), outside a
-  request. A stale value can only narrow access, never widen it.
+  request.
 
 Access records. :class:`DelegationAccessMiddleware` (in
 ``delegation_access``) publishes one event per admitted delegated request and
@@ -81,7 +89,6 @@ from __future__ import annotations
 
 import logging
 import re
-import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
@@ -158,9 +165,9 @@ _REQUEST_ATTR = "_stapel_delegation"
 #: nothing grants access on it.
 _REFUSED_ATTR = "_stapel_delegation_refused"
 
-#: The request frame being served in this context (see :class:`_Frame`), or
-#: ``None`` for "first-party, nothing to restore".
-_CURRENT: ContextVar[Optional["_Frame"]] = ContextVar(
+#: The scope of the top-level request served in this context (see
+#: :class:`_Scope`), or ``None`` outside one.
+_CURRENT: ContextVar[Optional["_Scope"]] = ContextVar(
     "stapel_current_delegation", default=None
 )
 
@@ -458,7 +465,7 @@ def admit(request, token: str):
         _refuse("user_id claim is not the row's canonical id", http)
 
     _mark(http, _REQUEST_ATTR, delegation)
-    _enter_delegation(http, delegation)
+    _admitted(delegation)
     return user, delegation
 
 
@@ -538,120 +545,101 @@ def is_delegated() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Context lifetime
+# Context lifetime: one scope per top-level request, narrowing is sticky
 # ---------------------------------------------------------------------------
 
 
-class _Owner:
-    """The request a delegation was admitted for; done once its response closed."""
+@dataclass
+class _Scope:
+    """The delegation context of one top-level request.
 
-    __slots__ = ("_request", "closed")
+    ``delegation`` is the most recent admission inside the scope; once set,
+    nothing inside the scope clears it. ``depth`` counts the test-client
+    requests open inside it. A scope opened by a real server handler ends
+    only with that handler's finish.
+    """
 
-    def __init__(self, http):
-        try:
-            self._request = weakref.ref(http)
-        except TypeError:  # a request object that takes no weak reference
-            self._request = None
-        self.closed = False
-
-    def owns(self, http) -> bool:
-        return self._request is not None and self._request() is http
-
-    def serving(self) -> bool:
-        """Is the request still being served (response not closed, object alive)?"""
-        if self.closed:
-            return False
-        return self._request is None or self._request() is not None
+    delegation: Optional[Delegation] = None
+    depth: int = 1
+    server: bool = False
 
 
-@dataclass(frozen=True)
-class _Frame:
-    """One request's context: its delegation (``None`` = first-party) and the
-    frame of the request it was started inside, restored when it is done."""
-
-    delegation: Optional[Delegation]
-    parent: Optional["_Frame"]
-    owner: Optional[_Owner] = None
-
-    def serving(self) -> bool:
-        """Does this frame, or one it would restore, hold a live delegation?"""
-        frame = self
-        while frame is not None:
-            if frame.delegation is not None and frame.owner is not None \
-                    and frame.owner.serving():
-                return True
-            frame = frame.parent
-        return False
+_SERVER, _CLIENT, _UNKNOWN = "server", "client", "unknown"
 
 
-def _live(frame: Optional[_Frame]) -> Optional[_Frame]:
-    return frame if frame is not None and frame.serving() else None
+def _handler_kind(sender) -> str:
+    """Who sent a request signal: a server handler, the test client, or unknown."""
+    from django.core.handlers.base import BaseHandler
+
+    if not isinstance(sender, type) or not issubclass(sender, BaseHandler):
+        return _UNKNOWN
+    if any(cls.__module__ == "django.test.client" for cls in sender.__mro__):
+        return _CLIENT
+    return _SERVER
 
 
-def _enter_delegation(http, delegation: Delegation) -> None:
-    """Bind *delegation* to the request *http* in the current context."""
-    current = _CURRENT.get()
-    if current is None:
-        parent = None
-    elif current.delegation is None or current.owner is None or current.owner.owns(http):
-        # This request's own frame (from request_started), or a second
-        # admission in the same request: keep what it restores.
-        parent = current.parent
-    else:
-        # Admitted while another delegated request is served in this context
-        # without a request_started in between.
-        parent = _live(current)
-    frame = _Frame(delegation, _live(parent), _Owner(http))
-    _CURRENT.set(frame)
+def _test_client_closing() -> bool:
+    """Is a bare ``request_finished`` the test client closing its own response?
 
-    # The request's own end: Django adds ``request.close`` to the closers of
-    # the response it serves for this request, after the middleware chain
-    # (so after authentication) has run.
-    original = getattr(http, "close", None)
+    The test client sends it with ``sender=None`` (it never sets the
+    response's handler class) and disconnects ``close_old_connections`` from
+    ``request_finished`` around exactly that ``close()``; a response closed
+    anywhere else finds it connected.
+    """
+    from django.db import close_old_connections
+    from django.dispatch.dispatcher import _make_id
 
-    def close():
-        try:
-            if original is not None:
-                original()
-        finally:
-            _leave(frame)
-
+    key = _make_id(close_old_connections)
     try:
-        http.close = close
-    except AttributeError:  # a request object that refuses attributes
-        pass
+        connected = any(entry[0][0] == key for entry in request_finished.receivers)
+    except Exception:  # an unknown receiver layout: not provably the test client
+        return False
+    return not connected
 
 
-def _leave(frame: _Frame) -> None:
-    """The admitted request's response closed: give back what it started inside."""
-    if frame.owner is not None:
-        frame.owner.closed = True
-    current = _CURRENT.get()
-    walk = current
-    while walk is not None and walk is not frame:
-        walk = walk.parent
-    if walk is frame:
-        _CURRENT.set(_live(frame.parent))
-
-
-def _on_request_started(**kwargs) -> None:
-    # Every request starts first-party. One started while a delegated request
-    # is still served in this context is nested: remember that request.
-    parent = _live(_CURRENT.get())
-    _CURRENT.set(_Frame(None, parent) if parent is not None else None)
-
-
-def _on_request_finished(**kwargs) -> None:
-    # Fired by EVERY HttpResponse.close(), including responses a view makes
-    # and discards; it cannot say whose request ended. A delegated frame ends
-    # only with its own response (_leave). A first-party frame nested inside
-    # a delegated request gives the outer delegation back: if this signal
-    # came from a response closed inside the nested request, the rest of it
-    # runs narrower, never wider.
-    current = _CURRENT.get()
-    if current is None or current.delegation is not None:
+def _on_request_started(sender=None, **kwargs) -> None:
+    kind = _handler_kind(sender)
+    if kind == _SERVER:
+        # A new top-level request: whatever this context held is over.
+        _CURRENT.set(_Scope(server=True))
         return
-    _CURRENT.set(_live(current.parent))
+    if kind == _CLIENT:
+        scope = _CURRENT.get()
+        if scope is None:
+            _CURRENT.set(_Scope())
+        else:
+            # Nested inside an open scope: it inherits the scope's narrowing.
+            scope.depth += 1
+    # An unknown sender cannot be matched to a finish: it changes nothing.
+
+
+def _on_request_finished(sender=None, **kwargs) -> None:
+    kind = _handler_kind(sender)
+    if kind == _SERVER:
+        _CURRENT.set(None)
+        return
+    if kind == _UNKNOWN and not (sender is None and _test_client_closing()):
+        # A response no handler returned (closed inside a view): ignored.
+        return
+    scope = _CURRENT.get()
+    if scope is None:
+        return
+    scope.depth -= 1
+    if scope.depth > 0:
+        return
+    if scope.server:
+        scope.depth = 1  # only the server handler's own finish ends it
+    else:
+        _CURRENT.set(None)
+
+
+def _admitted(delegation: Delegation) -> None:
+    """Record an admission in the current scope (opening one if none is open)."""
+    scope = _CURRENT.get()
+    if scope is None:
+        _CURRENT.set(_Scope(delegation=delegation))
+    else:
+        scope.delegation = delegation
 
 
 # Connected at import: the variable is set only by admit() in this module, so

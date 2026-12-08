@@ -7,7 +7,7 @@ Every view is a plain DRF view authenticated by the default
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
 
-from django.core.signals import request_finished
+from django.core.signals import request_finished, request_started
 from django.http import HttpResponse, StreamingHttpResponse
 from django.urls import path
 from rest_framework.negotiation import BaseContentNegotiation
@@ -91,6 +91,9 @@ class MembershipView(APIView):
 #: ``signal_only`` to send ``request_finished`` without a response.
 NESTED: dict = {}
 
+#: What views saw outside the response body, by key.
+SEEN: dict = {}
+
 
 def _lookup(request):
     ws_id = request.query_params.get("ws")
@@ -164,6 +167,75 @@ class ItemView(APIView):
     post = get
 
 
+class LazyStreamView(APIView):
+    """DRF's lazy authentication: the user is first read inside the body."""
+
+    permission_classes = []
+
+    def perform_authentication(self, request):
+        pass
+
+    def get(self, request, *args, **kwargs):
+        def body():
+            SEEN["lazy_user"] = str(request.user.pk)  # admission happens here
+            SEEN["lazy_ctx"] = _context()
+            yield b"chunk"
+
+        return StreamingHttpResponse(body())
+
+
+class SubDispatchView(APIView):
+    """Dispatches a DRF view on a request object of its own, with ``NESTED["token"]``."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        from django.test import RequestFactory
+
+        before = _context()
+        sub = RequestFactory().get(
+            "/api/ctx", HTTP_AUTHORIZATION=f"Bearer {NESTED['token']}"
+        )
+        inner = ContextView.as_view()(sub)
+        inner.render()
+        SEEN["sub_request"] = sub  # kept, never closed
+        return Response({
+            "before": before, "inner": inner.data, "after": _context(),
+            "member": _lookup(request),
+        })
+
+
+class NestedStreamView(APIView):
+    """An in-process call whose streaming answer is never consumed or closed."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        from django.test import Client
+
+        before = _context()
+        inner = Client().get(
+            "/api/stream?marker=n", HTTP_AUTHORIZATION=f"Bearer {NESTED['token']}"
+        )
+        SEEN["inner_stream"] = inner
+        return Response({
+            "before": before, "after": _context(), "member": _lookup(request),
+        })
+
+
+class StartedOnlyView(APIView):
+    """Sends a bare request_started mid-view and never a finish."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        before = _context()
+        request_started.send(sender=None, environ={})
+        return Response({
+            "before": before, "after": _context(), "member": _lookup(request),
+        })
+
+
 class FirstRenderer(BaseContentNegotiation):
     """DRF's documented "ignore the client" negotiation: reads no query."""
 
@@ -199,4 +271,8 @@ urlpatterns = [
     path("api/inner-close", InnerCloseView.as_view(), name="inner-close"),
     path("api/nested", NestedView.as_view(), name="nested"),
     path("api/threads", ThreadsView.as_view(), name="threads"),
+    path("api/lazy-stream", LazyStreamView.as_view(), name="lazy-stream"),
+    path("api/subdispatch", SubDispatchView.as_view(), name="subdispatch"),
+    path("api/nested-stream", NestedStreamView.as_view(), name="nested-stream"),
+    path("api/started-only", StartedOnlyView.as_view(), name="started-only"),
 ]
