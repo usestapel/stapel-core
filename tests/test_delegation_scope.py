@@ -268,8 +268,15 @@ def test_asgi_lazy_stream_then_first_party_requests_each_in_own_task(alice, bob)
     assert left is None
 
 
-def test_asgi_client_disconnect_ends_the_scope(alice):
-    """The handler's own finish (no response: the client went away) ends it."""
+def test_asgi_client_disconnect_leaks_nothing(alice, bob):
+    """A delegated request whose client goes away: the handler's own finish is
+    sent, and neither the caller nor the next request sees the delegation.
+
+    Django 6 runs the handler's signal receivers so that their effect reaches
+    the handler's context; Django 5.2 runs them in a copy that does not. On
+    both, the request is served in its own task, so nothing it admits
+    reaches the caller.
+    """
     app = ASGIHandler()
     finished = []
 
@@ -279,8 +286,6 @@ def test_asgi_client_disconnect_ends_the_scope(alice):
     request_finished.connect(record)
 
     async def run():
-        delegation = Delegation("u", ("s",), "a", "sid", "j", 2**31 - 1)
-        dm._admitted(delegation)  # a delegated scope left in this context
         sent = []
         messages = [{"type": "http.request", "body": b"", "more_body": False},
                     {"type": "http.disconnect"}]
@@ -293,15 +298,18 @@ def test_asgi_client_disconnect_ends_the_scope(alice):
         async def send(message):
             sent.append(message)
 
-        await app(asgi_scope("/api/ctx"), receive, send)
-        return current_delegation()
+        await app(asgi_scope("/api/ctx", delegated_for(alice)), receive, send)
+        left = current_delegation()
+        _, body = await asgi_get(app, "/api/inner-close", first_party_for(bob), f"ws={WS_ID}")
+        return left, _json(body), current_delegation()
 
     try:
-        left = async_to_sync(run)()
+        left, nxt, after = async_to_sync(run)()
     finally:
         request_finished.disconnect(record)
     assert ASGIHandler in finished
-    assert left is None
+    assert left is None and after is None
+    assert _all_first_party([nxt])
 
 
 # ---------------------------------------------------------------------------
