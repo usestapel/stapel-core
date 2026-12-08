@@ -18,10 +18,16 @@ The event holds identifiers only::
 * ``query``: only keys listed in ``STAPEL_DELEGATION["ACCESS_QUERY_KEYS"]``,
   each with exactly one UUID or integer value. Never a search text, a body or
   a header.
+* Either one is ``null`` when that part of the request could not be read
+  (for example a query string with more parameters than
+  ``DATA_UPLOAD_MAX_NUMBER_FIELDS``); the record is published all the same.
 
 It is published with ``stapel_core.bus.publish`` directly, not through the
-outbox: a delegated request writes nothing to the service's database. Any
-failure is swallowed, counted as
+outbox: a delegated request writes nothing to the service's database. The
+publish runs synchronously inside the request, after the view and before the
+response is returned: a stalled bus stalls the delegated response, and the
+subscribers of an in-process bus run inside the request (still under its
+delegation context). Any failure is swallowed, counted as
 ``stapel_delegation_access_total{outcome="dropped"}`` and logged at WARNING at
 most once a minute; the response is never changed. Delivery is therefore
 at-most-once, and the consumer must treat ``event_id`` as its idempotency key.
@@ -160,10 +166,20 @@ def access_event(request, response, delegation: Delegation) -> dict:
         "jti": delegation.jti,
         "method": request.method,
         "route": getattr(match, "view_name", None) or "",
-        "path_params": _path_params(request),
-        "query": _query(request),
+        "path_params": _readable(_path_params, request),
+        "query": _readable(_query, request),
         "status": int(response.status_code),
     }
+
+
+def _readable(extract, request) -> Optional[Dict[str, Any]]:
+    """*extract(request)*, or ``None`` when that part of the request cannot be
+    read (a query string Django refuses to parse): the record is still sent."""
+    try:
+        return extract(request)
+    except Exception as exc:
+        logger.debug("access record part unreadable (%s)", type(exc).__name__)
+        return None
 
 
 class _DropLog:

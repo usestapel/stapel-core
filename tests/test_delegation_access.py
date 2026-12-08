@@ -39,7 +39,10 @@ ITEM = "3f1c2a8e-5b7d-4e19-9a60-2c4b8d1e7f03"
 WS_ID = "11111111-1111-1111-1111-111111111111"
 TOPIC = "delegation.access.test"
 MIDDLEWARE_PATH = "stapel_core.django.jwt.delegation.DelegationAccessMiddleware"
-SCOPES = {SCOPE: {"paths": [r"/api/items/[^/]+/parts/[^/]+/[^/]+", r"/api/ws/[0-9a-f-]{36}"]}}
+SCOPES = {SCOPE: {"paths": [
+    r"/api/items/[^/]+/parts/[^/]+/[^/]+", r"/api/raw-items/[^/]+/parts/[^/]+/[^/]+",
+    r"/api/ws/[0-9a-f-]{36}",
+]}}
 
 pytestmark = [pytest.mark.django_db, pytest.mark.urls(URLS)]
 importlib.import_module(URLS)
@@ -167,6 +170,38 @@ def test_access_record_query_values_must_be_ids(configure, client, token):
     first, second = (p for _, p in published())
     assert first["query"] == {"page": 3}
     assert second["query"] == {}
+
+
+def test_unreadable_query_still_records_the_access(configure, client, token, metrics):
+    # 1001 parameters: Django refuses to parse the query string
+    # (DATA_UPLOAD_MAX_NUMBER_FIELDS). A view whose content negotiation reads
+    # no query (DRF's documented "ignore the client" class) answers without
+    # parsing it, so the record is the first reader. It must still be
+    # published, the query marked unreadable (None, not {}).
+    configure(ACCESS_QUERY_KEYS=["workspace_id"])
+    many = "&".join(f"k{i}=1" for i in range(1001))
+    raw = item_path().replace("/api/items/", "/api/raw-items/")
+    response = client.get(f"{raw}?{many}&workspace_id={WS_ID}", **bearer(token))
+    assert response.status_code == 200
+    (_, payload), = published()
+    assert payload["query"] is None
+    assert payload["path_params"] == {"item_id": ITEM, "part": 7}
+    assert payload["status"] == 200
+    assert metrics.count("published") == 1 and metrics.count("dropped") == 0
+
+
+def test_unreadable_path_params_still_record_the_access(configure, client, token, monkeypatch):
+    configure()
+
+    def broken(request):
+        raise RuntimeError("resolver match unreadable")
+
+    monkeypatch.setattr(delegation_access, "_path_params", broken)
+    assert client.get(item_path(), {"workspace_id": WS_ID}, **bearer(token)).status_code == 200
+    (_, payload), = published()
+    assert payload["path_params"] is None
+    assert payload["query"] == {}
+    assert payload["route"] == "item-part"
 
 
 def test_first_party_and_anonymous_requests_publish_nothing(configure, client, provider, user):
