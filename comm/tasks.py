@@ -108,6 +108,9 @@ TASK_COMPLETED_METRIC = "comm_task_completed_total"
 TASK_RETRIED_METRIC = "comm_task_retried_total"
 TASK_FAILED_METRIC = "comm_task_failed_total"
 TASK_DURATION_METRIC = "comm_task_duration_seconds"
+#: An attempt that finished after its claim was taken (deadline sweep,
+#: recovery, a newer attempt): its outcome was dropped, not announced.
+TASK_LATE_OUTCOME_METRIC = "comm_task_late_outcome_total"
 
 
 def _metric(fn_name: str, name: str, *args, **kwargs) -> None:
@@ -841,40 +844,94 @@ def execute(task_id: str, *, announced_by: str = "", kind: str = "") -> None:
         _current_task.reset(token)
 
     _observe_duration(record.kind, started)
-    _metric("counter", TASK_COMPLETED_METRIC, labels={"kind": record.kind})
 
     from .actions import mutate_and_emit
 
-    # DONE state + completed-event commit together — a task must never be
-    # marked DONE with its announcement lost (or vice versa).
+    # The handler wrote its ledger through the CONTEXT, with an UPDATE that
+    # this in-memory row never saw: `record` was loaded at claim time and has
+    # been stale ever since. Clearing from the stale copy emptied the column
+    # and left every object it referenced in the bucket.
+    record.checkpoints = context.checkpoints
+    finished_at = timezone.now()
+    # DONE state + completed-event commit together, and only while this
+    # worker still holds the claim (see _claim).
     with mutate_and_emit() as emit_event:
-        record.state = TaskRecord.DONE
-        record.result = result
-        record.error = ""
-        record.finished_at = timezone.now()
-        # The handler wrote its ledger through the CONTEXT, with an UPDATE
-        # that this in-memory row never saw: `record` was loaded at claim
-        # time and has been stale ever since. Clearing from the stale copy
-        # emptied the column and left every object it referenced in the
-        # bucket — the exact leak the postbox rule exists to prevent.
-        record.checkpoints = context.checkpoints
-        # The ledger's whole purpose was to get here without paying twice;
-        # past here it is a second copy of values that now have a permanent
-        # home (see _clear_checkpoints).
-        _clear_checkpoints(record)
-        record.save(update_fields=[
-            "state", "result", "error", "finished_at", "checkpoints",
-        ])
-        emit_event(
-            TASK_COMPLETED,
-            {
-                "task_id": str(record.pk),
-                "kind": record.kind,
-                "correlation_id": record.correlation_id,
-            },
-            key=record.correlation_id or str(record.pk),
+        accepted = _claim(record).update(
+            state=TaskRecord.DONE,
+            result=result,
+            error="",
+            finished_at=finished_at,
+            checkpoints={},
         )
+        if accepted:
+            # The ledger's whole purpose was to get here without paying
+            # twice; past here it is a second copy of values that now have a
+            # permanent home. A late result keeps it: the paid replies stay
+            # recoverable for whichever outcome stands.
+            _clear_checkpoints(record)
+            emit_event(
+                TASK_COMPLETED,
+                {
+                    "task_id": str(record.pk),
+                    "kind": record.kind,
+                    "correlation_id": record.correlation_id,
+                },
+                key=record.correlation_id or str(record.pk),
+            )
+    if not accepted:
+        _late_outcome(record, TaskRecord.DONE)
+        return
+    record.state = TaskRecord.DONE
+    record.result = result
+    record.error = ""
+    record.finished_at = finished_at
+    _metric("counter", TASK_COMPLETED_METRIC, labels={"kind": record.kind})
     _run_callback(record)
+
+
+def _claim(record):
+    """The row, as long as THIS attempt still owns it.
+
+    The claim token is ``(RUNNING, attempts)`` as written by the claim in
+    :func:`execute`. Every transition out of a claimed run is a conditional
+    UPDATE on it, so exactly one of the parties that may finish a task — the
+    worker, a deadline sweep, a second sweep, a newer attempt after recovery —
+    decides its outcome and announces it; the others find no row to update.
+    """
+    return type(record).objects.filter(
+        pk=record.pk, state=record.RUNNING, attempts=record.attempts
+    )
+
+
+def _late_outcome(record, outcome: str) -> None:
+    """An attempt finished after its claim was taken from it.
+
+    The outcome already decided stands: the row is not rewritten, nothing is
+    announced and no callback runs — subscribers may already have acted on
+    the first outcome (a compensation after ``task.failed``), and a second,
+    contradicting one cannot be taken back. The late outcome is a log line
+    and ``comm_task_late_outcome_total{kind, outcome}``; the replies this
+    attempt paid for stay in the overflow store under the task's call ledger,
+    where a re-run (or the deadline sweep's recovery) reads them back.
+    """
+    current = (
+        type(record).objects.filter(pk=record.pk)
+        .values("state", "attempts", "failure_reason")
+        .first()
+    ) or {}
+    logger.error(
+        "task %s (%s): attempt %s finished %s after losing its claim — the "
+        "row is %s (attempt %s, reason %r) and keeps that outcome; this "
+        "result is not recorded and announces nothing",
+        record.pk, record.kind, record.attempts, outcome,
+        current.get("state", "deleted"), current.get("attempts"),
+        current.get("failure_reason", ""),
+    )
+    _metric(
+        "counter",
+        TASK_LATE_OUTCOME_METRIC,
+        labels={"kind": record.kind, "outcome": outcome},
+    )
 
 
 def _observe_duration(kind: str, started: float) -> None:
@@ -920,17 +977,21 @@ def _requeue(record, error: str) -> None:
     delay = retry_delay_for(record.attempts)
     not_before = timezone.now() + timedelta(seconds=delay)
 
+    with mutate_and_emit() as emit_event:
+        accepted = _claim(record).update(
+            state=record.PENDING, error=error, not_before=not_before
+        )
+        if accepted:
+            emit_event(TASK_REQUESTED, {"task_id": str(record.pk), "kind": record.kind})
+    if not accepted:
+        _late_outcome(record, "retry")
+        return
+
     _metric("counter", TASK_RETRIED_METRIC, labels={"kind": record.kind})
     logger.info(
         "task %s (%s) attempt %s/%s failed — retrying in %.1fs",
         record.pk, record.kind, record.attempts, record.max_attempts, delay,
     )
-
-    with mutate_and_emit() as emit_event:
-        type(record).objects.filter(pk=record.pk).update(
-            state=record.PENDING, error=error, not_before=not_before
-        )
-        emit_event(TASK_REQUESTED, {"task_id": str(record.pk), "kind": record.kind})
 
 
 def _park(record, error: str, *, reason: str = "") -> None:
@@ -938,25 +999,33 @@ def _park(record, error: str, *, reason: str = "") -> None:
 
     from .actions import mutate_and_emit
 
+    finished_at = timezone.now()
     with mutate_and_emit() as emit_event:
-        record.state = record.FAILED
-        record.error = error
-        record.failure_reason = reason
-        record.finished_at = timezone.now()
-        record.save(
-            update_fields=["state", "error", "failure_reason", "finished_at"]
+        accepted = _claim(record).update(
+            state=record.FAILED,
+            error=error,
+            failure_reason=reason,
+            finished_at=finished_at,
         )
-        emit_event(
-            TASK_FAILED,
-            {
-                "task_id": str(record.pk),
-                "kind": record.kind,
-                "error": error,
-                "reason": reason,
-                "correlation_id": record.correlation_id,
-            },
-            key=record.correlation_id or str(record.pk),
-        )
+        if accepted:
+            emit_event(
+                TASK_FAILED,
+                {
+                    "task_id": str(record.pk),
+                    "kind": record.kind,
+                    "error": error,
+                    "reason": reason,
+                    "correlation_id": record.correlation_id,
+                },
+                key=record.correlation_id or str(record.pk),
+            )
+    if not accepted:
+        _late_outcome(record, record.FAILED)
+        return
+    record.state = record.FAILED
+    record.error = error
+    record.failure_reason = reason
+    record.finished_at = finished_at
     _metric(
         "counter",
         TASK_FAILED_METRIC,
@@ -1007,4 +1076,5 @@ __all__ = [
     "TASK_RETRIED_METRIC",
     "TASK_FAILED_METRIC",
     "TASK_DURATION_METRIC",
+    "TASK_LATE_OUTCOME_METRIC",
 ]

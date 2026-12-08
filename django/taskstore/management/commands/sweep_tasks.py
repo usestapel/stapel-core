@@ -66,6 +66,22 @@ RECOVERED_METRIC = "comm_task_reply_recovered_total"
 DEFAULT_BATCH = 500
 
 
+def _as_read(record, now):
+    """The row, only if nobody moved it since this sweep read it.
+
+    The worker finishing it, a newer attempt claiming it, or a second sweep
+    failing it first all change ``state`` or ``attempts``; the transition is
+    a conditional UPDATE on what was read, so a stale sweep updates nothing
+    and announces nothing (stapel_core.comm.tasks._claim is the worker side).
+    """
+    return TaskRecord.objects.filter(
+        pk=record.pk,
+        state=record.state,
+        attempts=record.attempts,
+        deadline__lte=now,
+    )
+
+
 class Command(BaseCommand):
     help = (
         "Re-announce comm Tasks whose retry backoff has expired, and fail "
@@ -112,17 +128,19 @@ class Command(BaseCommand):
                     ", ".join(fn for fn, _ in waiting), grace,
                 )
                 with mutate_and_emit() as emit_event:
-                    record.state = TaskRecord.PENDING
-                    record.not_before = None
-                    record.deadline = now + timedelta(seconds=grace)
-                    record.save(
-                        update_fields=["state", "not_before", "deadline"]
+                    moved = _as_read(record, now).update(
+                        state=TaskRecord.PENDING,
+                        not_before=None,
+                        deadline=now + timedelta(seconds=grace),
                     )
-                    emit_event(
-                        TASK_REQUESTED,
-                        {"task_id": str(record.pk), "kind": record.kind},
-                        key=record.correlation_id or str(record.pk),
-                    )
+                    if moved:
+                        emit_event(
+                            TASK_REQUESTED,
+                            {"task_id": str(record.pk), "kind": record.kind},
+                            key=record.correlation_id or str(record.pk),
+                        )
+                if not moved:
+                    continue
                 _metric(
                     "counter", RECOVERED_METRIC, labels={"kind": record.kind}
                 )
@@ -148,25 +166,25 @@ class Command(BaseCommand):
             # a crash mid-sweep leaves the rest expired (next run catches
             # them), never failed-but-unannounced.
             with mutate_and_emit() as emit_event:
-                record.state = TaskRecord.FAILED
-                record.error = "deadline exceeded"
-                record.failure_reason = TaskRecord.REASON_DEADLINE
-                record.finished_at = now
-                record.save(
-                    update_fields=[
-                        "state", "error", "failure_reason", "finished_at"
-                    ]
+                moved = _as_read(record, now).update(
+                    state=TaskRecord.FAILED,
+                    error="deadline exceeded",
+                    failure_reason=TaskRecord.REASON_DEADLINE,
+                    finished_at=now,
                 )
-                emit_event(
-                    TASK_FAILED,
-                    {
-                        "task_id": str(record.pk),
-                        "kind": record.kind,
-                        "error": "deadline exceeded",
-                        "reason": TaskRecord.REASON_DEADLINE,
-                        "correlation_id": record.correlation_id,
-                    },
-                )
+                if moved:
+                    emit_event(
+                        TASK_FAILED,
+                        {
+                            "task_id": str(record.pk),
+                            "kind": record.kind,
+                            "error": "deadline exceeded",
+                            "reason": TaskRecord.REASON_DEADLINE,
+                            "correlation_id": record.correlation_id,
+                        },
+                    )
+            if not moved:
+                continue
             _metric(
                 "counter",
                 TASK_FAILED_METRIC,
