@@ -301,6 +301,16 @@ store); `resume(name)` reads back what an earlier attempt recorded, or
 code that prefers an explicit object. Cleared when the task succeeds, kept on
 a parked one.
 
+**One terminal outcome per task.** A claim is `(RUNNING, attempts)`; the
+worker's DONE / retry / FAILED and the sweep's deadline-FAILED / recovery are
+conditional UPDATEs on what each party read, so exactly one of them decides
+and announces (`task.completed` or `task.failed`, never both). An attempt
+that finishes after losing its claim (the sweep failed it, a recovered newer
+attempt took it) is a *late outcome*: the row keeps the decided outcome,
+nothing is announced, no callback runs; it is an ERROR log and
+`comm_task_late_outcome_total{kind, outcome}`. Replies that attempt paid for
+stay in the overflow store under the task's call ledger for a re-run.
+
 Registration seams: `@on_action(name, schema=...)` / `subscribe_action()`
 (0..N subscribers per Action), `@function(name, schema=...)` /
 `register_function()` (exactly one provider per Function),
@@ -362,11 +372,16 @@ Mechanical guards behind it (they also protect plain `emit()`):
   transactions — the listings L2 bug class; also emit inside `on_commit`
   callbacks) is flagged per `EMIT_OUTSIDE_ATOMIC` above — and under tests
   that question is asked against DEPTH, see the emit gate below;
-- a row is marked `dispatched_at` only once the transport has CONFIRMED the
-  message (`bus.flush()` came back clean), never on the strength of
-  `publish()` returning. The first-chance dispatch after commit and the relay
-  sweep both wait; anything unconfirmed stays unsent and is re-sent, which is
-  the difference between an at-least-once delivery and a lost one;
+- a row is marked `dispatched_at` only once the transport has CONFIRMED that
+  message — its own delivery report came back without error
+  (`stapel_core.bus.delivery`) — never on the strength of `publish()`
+  returning or of a drained queue (a message whose delivery failed for good
+  leaves librdkafka's queue too). The first-chance dispatch after commit and
+  the relay sweep both wait; a failed or missing report leaves the row unsent
+  and it is re-sent, and a batch confirms only its delivered rows;
+- `mutate_and_emit(using=...)` accepts only the default database: the outbox
+  lives there, so any other alias raises `MultiDatabaseEmitError` before
+  anything is written;
 - `python -m stapel_core.lint.emit_check .` — static CI gate for the same
   classes (EMIT001 emit in except, EMIT002 swallowed emit, EMIT003
   mutation+emit without shared atomic, EMIT004 emit in on_commit, EMIT005 a
@@ -655,6 +670,19 @@ queue`), and that message is *lost*, not delayed. So:
   registered from the place that knows a producer now exists.
 - The outbox relay waits for it *before* marking a row `dispatched_at`, which
   is the whole point — see the outbox section below.
+- **A drained queue is not a delivered message.** `flush()` returning 0 means
+  every report is in, not that every report was good. A caller that marks a
+  specific message as sent opens `with track_delivery() as report:` around
+  publish + flush and reads `report.outcome(event_id)` → `delivered` /
+  `failed` / `pending` / `untracked` (`stapel_core.bus.delivery`). An
+  asynchronous backend registers each message with `expect_delivery(event_id)`
+  and resolves it from its delivery callback; a synchronous one registers
+  nothing (`untracked`: its `publish()` returning was the ack).
+- **Kafka DLQ parking is confirmed.** The consumer commits a source offset
+  only after the DLQ copy's delivery report came back clean. A copy that
+  failed rewinds the partition to that offset (`seek`) and retries after a
+  backoff without re-running the handler; nothing later on the partition is
+  consumed or committed meanwhile.
 
 Every backend must also call `stapel_core.bus.dlq.record_parked(topic, event)`
 at the moment it gives up on an event (and with `reason="undecodable"` for a

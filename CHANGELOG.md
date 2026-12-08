@@ -1,5 +1,53 @@
 # Changelog
 
+## [Unreleased] — next minor (0.102.0)
+
+Pre-1.0 minor: two behaviour changes a caller can observe (a refused
+`mutate_and_emit(using=...)` alias, and late Task outcomes no longer written).
+No migration. Fixes from an external review.
+
+### Fixed — the outbox marks only messages the broker accepted
+
+`KafkaBus` dropped a delivery failure into the log, and `flush()` returns 0
+after a terminal failure (librdkafka removes the message from its queue either
+way), so the relay marked an event that never reached Kafka `dispatched_at`.
+Each row now waits for its own delivery report: a report with an error or no
+report at all leaves the row unsent for the relay to retry, and a batch
+confirms only its delivered rows. New `stapel_core.bus.delivery`
+(`track_delivery()`, `expect_delivery()`) carries per-message outcomes; custom
+asynchronous backends register messages there. Synchronous backends need no
+change.
+
+### Fixed — Kafka DLQ parking is confirmed before the source offset moves
+
+`_send_to_dlq` / `_send_raw_to_dlq` returned success right after handing the
+copy to the producer, and the consumer committed the source offset on it. They
+now return success only on a clean delivery report for the DLQ copy
+(`bus_dlq_total` counts only confirmed parkings). On failure the partition is
+rewound to that offset and the parking is retried after a backoff (capped at
+30s) without re-running the handler; nothing later on the partition is
+consumed or committed meanwhile.
+
+### Changed — a Task has exactly one terminal outcome
+
+The worker's completion overwrote a deadline FAILED set by `sweep_tasks` and
+announced `task.completed` after `task.failed`; a stale sweep could do the
+reverse, and two sweeps could both fail a task. Every transition out of a
+claimed run is now a conditional UPDATE on the claim `(state, attempts)`, in
+the same transaction as its event, so one party decides. An attempt that
+finishes after losing its claim is a late outcome: the row keeps the decided
+outcome, nothing is announced, no callback runs, and it is logged at ERROR and
+counted in `comm_task_late_outcome_total{kind, outcome}`. A stale handler
+failure no longer moves a failed task back to PENDING.
+
+### Changed — `mutate_and_emit(using=...)` refuses a non-default database
+
+The outbox row, the atomic guard and the after-commit dispatch all run on the
+default database, so a mutation on another alias committed or rolled back
+independently of its event. Any alias other than `default` now raises
+`stapel_core.comm.MultiDatabaseEmitError` before anything is written. No
+library in the fleet passes `using`.
+
 ## [0.101.0] — 2026-12-07
 
 Minor. No migration. Nothing here changes a deployment that does not opt in,
