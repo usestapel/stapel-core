@@ -49,10 +49,19 @@ input a token holder can feed one.
 Request context. :func:`admit` also records the delegation in a context
 variable, read with :func:`current_delegation` / :func:`is_delegated` by code
 that has no request object (the workspace membership lookups in
-``stapel_core.django.workspaces`` are the first consumer). It is cleared on
-``request_started`` and ``request_finished``, so a worker thread that served a
-delegated request starts the next one clean. A stale value can only narrow
-access, never widen it.
+``stapel_core.django.workspaces`` are the first consumer). Its lifetime:
+
+* it ends when the admitted request's OWN response is closed (the request's
+  ``close`` is among that response's closers), not on any
+  ``request_finished``: closing another ``HttpResponse`` inside the view fires
+  that signal and leaves the context as it is;
+* ``request_started`` starts every request clean; a request started while
+  another one is still being served in the same context (an in-process test
+  client call from a view) saves the outer context and gives it back when the
+  inner request is done;
+* missing context means first-party: before DRF authentication ran, in a
+  thread the request started (unless it copies the context), outside a
+  request. A stale value can only narrow access, never widen it.
 
 Access records. :class:`DelegationAccessMiddleware` (in
 ``delegation_access``) publishes one event per admitted delegated request and
@@ -72,6 +81,7 @@ from __future__ import annotations
 
 import logging
 import re
+import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
@@ -148,9 +158,9 @@ _REQUEST_ATTR = "_stapel_delegation"
 #: nothing grants access on it.
 _REFUSED_ATTR = "_stapel_delegation_refused"
 
-#: The delegation the current request was admitted under. Set only by
-#: :func:`admit`; cleared at the start and the end of every request.
-_CURRENT: ContextVar[Optional["Delegation"]] = ContextVar(
+#: The request frame being served in this context (see :class:`_Frame`), or
+#: ``None`` for "first-party, nothing to restore".
+_CURRENT: ContextVar[Optional["_Frame"]] = ContextVar(
     "stapel_current_delegation", default=None
 )
 
@@ -448,7 +458,7 @@ def admit(request, token: str):
         _refuse("user_id claim is not the row's canonical id", http)
 
     _mark(http, _REQUEST_ATTR, delegation)
-    _CURRENT.set(delegation)
+    _enter_delegation(http, delegation)
     return user, delegation
 
 
@@ -509,10 +519,12 @@ def current_delegation() -> Optional[Delegation]:
 
     Read from a context variable, so it needs no request object: code deep
     in a call chain (a membership lookup, a library helper) asks it directly.
-    ``None`` outside a request, for a first-party request, and before DRF
-    authentication has run for this request.
+    ``None`` outside a request, for a first-party request, before DRF
+    authentication has run for this request, and in a thread the request
+    started without copying its context.
     """
-    return _CURRENT.get()
+    frame = _CURRENT.get()
+    return frame.delegation if frame is not None else None
 
 
 def is_delegated() -> bool:
@@ -522,17 +534,130 @@ def is_delegated() -> bool:
     write, or narrow an answer, for a delegated principal asks this instead of
     depending on which view class it runs under.
     """
-    return _CURRENT.get() is not None
+    return current_delegation() is not None
 
 
-def _clear_current(**kwargs) -> None:
-    _CURRENT.set(None)
+# ---------------------------------------------------------------------------
+# Context lifetime
+# ---------------------------------------------------------------------------
+
+
+class _Owner:
+    """The request a delegation was admitted for; done once its response closed."""
+
+    __slots__ = ("_request", "closed")
+
+    def __init__(self, http):
+        try:
+            self._request = weakref.ref(http)
+        except TypeError:  # a request object that takes no weak reference
+            self._request = None
+        self.closed = False
+
+    def owns(self, http) -> bool:
+        return self._request is not None and self._request() is http
+
+    def serving(self) -> bool:
+        """Is the request still being served (response not closed, object alive)?"""
+        if self.closed:
+            return False
+        return self._request is None or self._request() is not None
+
+
+@dataclass(frozen=True)
+class _Frame:
+    """One request's context: its delegation (``None`` = first-party) and the
+    frame of the request it was started inside, restored when it is done."""
+
+    delegation: Optional[Delegation]
+    parent: Optional["_Frame"]
+    owner: Optional[_Owner] = None
+
+    def serving(self) -> bool:
+        """Does this frame, or one it would restore, hold a live delegation?"""
+        frame = self
+        while frame is not None:
+            if frame.delegation is not None and frame.owner is not None \
+                    and frame.owner.serving():
+                return True
+            frame = frame.parent
+        return False
+
+
+def _live(frame: Optional[_Frame]) -> Optional[_Frame]:
+    return frame if frame is not None and frame.serving() else None
+
+
+def _enter_delegation(http, delegation: Delegation) -> None:
+    """Bind *delegation* to the request *http* in the current context."""
+    current = _CURRENT.get()
+    if current is None:
+        parent = None
+    elif current.delegation is None or current.owner is None or current.owner.owns(http):
+        # This request's own frame (from request_started), or a second
+        # admission in the same request: keep what it restores.
+        parent = current.parent
+    else:
+        # Admitted while another delegated request is served in this context
+        # without a request_started in between.
+        parent = _live(current)
+    frame = _Frame(delegation, _live(parent), _Owner(http))
+    _CURRENT.set(frame)
+
+    # The request's own end: Django adds ``request.close`` to the closers of
+    # the response it serves for this request, after the middleware chain
+    # (so after authentication) has run.
+    original = getattr(http, "close", None)
+
+    def close():
+        try:
+            if original is not None:
+                original()
+        finally:
+            _leave(frame)
+
+    try:
+        http.close = close
+    except AttributeError:  # a request object that refuses attributes
+        pass
+
+
+def _leave(frame: _Frame) -> None:
+    """The admitted request's response closed: give back what it started inside."""
+    if frame.owner is not None:
+        frame.owner.closed = True
+    current = _CURRENT.get()
+    walk = current
+    while walk is not None and walk is not frame:
+        walk = walk.parent
+    if walk is frame:
+        _CURRENT.set(_live(frame.parent))
+
+
+def _on_request_started(**kwargs) -> None:
+    # Every request starts first-party. One started while a delegated request
+    # is still served in this context is nested: remember that request.
+    parent = _live(_CURRENT.get())
+    _CURRENT.set(_Frame(None, parent) if parent is not None else None)
+
+
+def _on_request_finished(**kwargs) -> None:
+    # Fired by EVERY HttpResponse.close(), including responses a view makes
+    # and discards; it cannot say whose request ended. A delegated frame ends
+    # only with its own response (_leave). A first-party frame nested inside
+    # a delegated request gives the outer delegation back: if this signal
+    # came from a response closed inside the nested request, the rest of it
+    # runs narrower, never wider.
+    current = _CURRENT.get()
+    if current is None or current.delegation is not None:
+        return
+    _CURRENT.set(_live(current.parent))
 
 
 # Connected at import: the variable is set only by admit() in this module, so
 # the receivers exist before any request can set it.
-request_started.connect(_clear_current, dispatch_uid="stapel_delegation_clear_started")
-request_finished.connect(_clear_current, dispatch_uid="stapel_delegation_clear_finished")
+request_started.connect(_on_request_started, dispatch_uid="stapel_delegation_clear_started")
+request_finished.connect(_on_request_finished, dispatch_uid="stapel_delegation_clear_finished")
 
 
 def __getattr__(name: str):

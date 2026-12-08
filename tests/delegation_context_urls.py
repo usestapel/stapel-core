@@ -4,8 +4,13 @@ Every view is a plain DRF view authenticated by the default
 ``JWTCookieAuthentication``, so a delegated request reaches it only through
 ``delegation.admit``.
 """
-from django.http import StreamingHttpResponse
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
+
+from django.core.signals import request_finished
+from django.http import HttpResponse, StreamingHttpResponse
 from django.urls import path
+from rest_framework.negotiation import BaseContentNegotiation
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -82,6 +87,72 @@ class MembershipView(APIView):
         return Response({"member": found.role, **_context()})
 
 
+#: Knobs for the lifetime views: ``token`` for the nested call,
+#: ``signal_only`` to send ``request_finished`` without a response.
+NESTED: dict = {}
+
+
+def _lookup(request):
+    ws_id = request.query_params.get("ws")
+    if not ws_id:
+        return None
+    found = get_membership(ws_id, request.user.pk, strict=True)
+    return found.role if found else None
+
+
+class InnerCloseView(APIView):
+    """Closes a response of its own making mid-view, then looks up membership."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        before = _context()
+        if NESTED.get("signal_only"):
+            request_finished.send(sender=None)
+        else:
+            HttpResponse("rendered and discarded").close()
+        return Response({
+            "before": before,
+            "after": _context(),
+            "member": _lookup(request),
+        })
+
+
+class NestedView(APIView):
+    """Makes an in-process request with ``NESTED["token"]`` mid-view."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        from django.test import Client
+
+        before = _context()
+        inner = Client().get(
+            "/api/ctx", HTTP_AUTHORIZATION=f"Bearer {NESTED['token']}"
+        )
+        after = _context()
+        return Response({
+            "before": before,
+            "inner": {"status": inner.status_code, "body": inner.json()},
+            "after": after,
+            "member": _lookup(request),
+        })
+
+
+class ThreadsView(APIView):
+    """What a thread started by the request sees."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            plain = pool.submit(_context).result()
+            copied = pool.submit(contextvars.copy_context().run, _context).result()
+        return Response({
+            "request": _context(), "plain_thread": plain, "copied_context": copied,
+        })
+
+
 class ItemView(APIView):
     """An access-record target: ids in the path, anything in the query."""
 
@@ -91,6 +162,22 @@ class ItemView(APIView):
         return Response({"ok": True})
 
     post = get
+
+
+class FirstRenderer(BaseContentNegotiation):
+    """DRF's documented "ignore the client" negotiation: reads no query."""
+
+    def select_parser(self, request, parsers):
+        return parsers[0]
+
+    def select_renderer(self, request, renderers, format_suffix=None):
+        return renderers[0], renderers[0].media_type
+
+
+class RawItemView(ItemView):
+    """An item view whose negotiation never parses the query string."""
+
+    content_negotiation_class = FirstRenderer
 
 
 urlpatterns = [
@@ -103,5 +190,13 @@ urlpatterns = [
         ItemView.as_view(),
         name="item-part",
     ),
+    path(
+        "api/raw-items/<uuid:item_id>/parts/<int:part>/<str:label>",
+        RawItemView.as_view(),
+        name="raw-item-part",
+    ),
     path("api/outside", ItemView.as_view(), name="outside"),
+    path("api/inner-close", InnerCloseView.as_view(), name="inner-close"),
+    path("api/nested", NestedView.as_view(), name="nested"),
+    path("api/threads", ThreadsView.as_view(), name="threads"),
 ]

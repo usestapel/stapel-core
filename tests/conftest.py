@@ -37,6 +37,7 @@ from stapel_core.bus import reset_bus  # noqa: E402
 # A test that means to emit at baseline depth asks for the sibling fixture
 # emit_outside_atomic_allowed.
 from stapel_core.testing import (  # noqa: E402,F401
+    delegation_context_clean,
     emit_outside_atomic_allowed,
     emit_outside_atomic_gate,
 )

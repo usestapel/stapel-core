@@ -27,6 +27,7 @@ from stapel_core.comm.registry import function_registry as comm_functions
 from stapel_core.django import workspaces as ws
 from stapel_core.django.jwt.delegation import current_delegation, is_delegated
 from stapel_core.django.jwt.utils import serialize_user_to_jwt_data
+from stapel_core.testing import delegated_context
 from stapel_core.django.workspaces import (
     CAPABILITY_FUNCTION,
     WorkspaceLookupUnavailable,
@@ -579,16 +580,12 @@ def test_invalidation_drops_the_delegated_verdict_too():
 
 
 def test_no_verdict_is_logged_once_per_window(monkeypatch, caplog):
-    from stapel_core.django.jwt import delegation as d
-
     monkeypatch.setattr(ws.requests, "request", lambda *a, **k: member("owner"))
-    token = d._CURRENT.set(object())  # any non-None value reads as delegated
-    try:
+    with delegated_context(user_id="u1"):
         with caplog.at_level("WARNING", logger=ws.__name__):
             for _ in range(5):
                 with pytest.raises(WorkspaceLookupUnavailable):
                     get_membership(WS_ID, "u1", strict=True)
-    finally:
-        d._CURRENT.reset(token)
+    assert current_delegation() is None
     lines = [r for r in caplog.records if "connectors_field" in r.getMessage()]
     assert len(lines) == 1
