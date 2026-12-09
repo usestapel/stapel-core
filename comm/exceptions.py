@@ -96,7 +96,17 @@ class ActionDeliveryError(CommError):
 
 
 class SchemaValidationError(CommError):
-    """Payload does not match the registered schema."""
+    """Payload does not match the registered schema.
+
+    The message names the field path and the violated rule, never the value
+    (payloads carry codes and phone numbers). ``path`` and ``rule`` hold the
+    same two parts.
+    """
+
+    def __init__(self, message: str = "", *, path: str = "", rule: str = ""):
+        super().__init__(message)
+        self.path = path
+        self.rule = rule
 
 
 class SchemaValidatorUnavailable(CommError):

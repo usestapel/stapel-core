@@ -269,7 +269,7 @@ class. A key reached through a namespace's own alias route (media's
 | `CHECKPOINT_INLINE_MAX_BYTES` | `65536` | Largest task checkpoint value kept inline in the row's JSON column; above it the value rides `LARGE_REPLY["STORE"]` |
 | `NATS_URL` | `"nats://nats:4222"` | NATS transport broker address |
 | `NATS_SUBJECT_PREFIX` | `"stapel.fn"` | NATS Function subject prefix |
-| `VALIDATE_SCHEMAS` | `True` | Validate payloads against schemas from `@function` / `@on_action`. On everywhere, `DEBUG` included and excluded; set `False` to opt out explicitly |
+| `VALIDATE_SCHEMAS` | `True` | Validate payloads against schemas from `@function` / `@on_action`. On everywhere, `DEBUG` included and excluded; set `False` to opt out explicitly. A refusal raises `SchemaValidationError` naming the field path and the violated rule (`payload.code: expected type string or null`), never the value, with no chained jsonschema error; `.path` and `.rule` carry the two parts. The gateway's `ArgsInvalid` is worded the same way (`args.<field>`) |
 | `TASK_EXECUTOR` | `"inline"` | How a worker runs a claimed task: `inline` \| `celery` \| dotted path to `callable(task_id)` |
 | `TASK_DISPATCH` | `"action"` | How `task.requested` reaches the worker: `action` (rides `ACTION_TRANSPORT`) \| `bus` (task.\* events go straight to the bus) \| `inline` (synchronous, tests only) |
 | `SIGNAL_TRANSPORT` | `"none"` | Signal delivery: `none` (silent no-op — the right setting for every HTTP-only host) \| a name registered with `register_signal_transport()` (`"channels"`, from `stapel-realtime`) \| dotted path to `transport(stream_key, frame)`. Boot-gated by `stapel_core.comm.E003` |

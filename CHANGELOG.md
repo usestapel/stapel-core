@@ -72,6 +72,21 @@ Pre-1.0 minor. No migration, no new error code.
 - `AnchorPagination.page_items`: the page just served, as a public property
   (`_items` keeps working).
 
+### Security
+
+- A comm schema refusal no longer repeats the offending value. jsonschema's
+  own message quotes it (`482913 is not of type 'string', 'null'` for a
+  one-time code), and `SchemaValidationError` carried that text, and the
+  jsonschema error as its cause, into the caller's exception, the server's
+  `logger.exception`, the error a function server sends back and the
+  parked-delivery log line. The message is now the field path and the
+  violated rule as the schema states it (`payload.code: expected type string
+  or null`), with no chained exception; `SchemaValidationError.path` and
+  `.rule` hold the two parts. The privilege gateway's `ArgsInvalid` is
+  worded the same way (`args.<field>`). Code that matched the old jsonschema
+  wording in a refusal's text needs the new one; a missing property still
+  reads `'<name>' is a required property`.
+
 ### Fixed
 
 - The OpenAPI error-code walk (`contract.py`) remembered visited functions by

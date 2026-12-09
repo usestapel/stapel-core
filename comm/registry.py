@@ -11,6 +11,7 @@ import threading
 from typing import Any, Callable
 
 from .config import validation_enabled
+from .schema_errors import describe_schema_error
 from .exceptions import (
     FunctionNotRegistered,
     SchemaValidationError,
@@ -38,10 +39,18 @@ def _validate(name: str, payload: dict, schema: dict | None) -> None:
             "= False to state, explicitly, that this deployment accepts "
             "unvalidated payloads."
         ) from exc
+    violation = None
     try:
         jsonschema.validate(payload, schema)
     except jsonschema.ValidationError as exc:
-        raise SchemaValidationError(f"payload for '{name}' violates schema: {exc.message}") from exc
+        violation = describe_schema_error(exc)
+    if violation is not None:
+        # Raised outside the handler, so no __context__ carries jsonschema's
+        # error (whose text quotes the payload value) into a traceback.
+        path, rule = violation
+        raise SchemaValidationError(
+            f"payload for '{name}' violates schema: {path}: {rule}", path=path, rule=rule
+        )
 
 
 class FunctionRegistry:

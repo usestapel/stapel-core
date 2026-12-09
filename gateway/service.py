@@ -24,6 +24,7 @@ from typing import Any
 
 from django.utils import timezone
 
+from ..comm.schema_errors import describe_schema_error
 from . import audit
 from .base import CallerContext, PendingConfirmation, VerbDeclaration
 from .conf import gateway_settings
@@ -48,12 +49,17 @@ def _validate_args(declaration: VerbDeclaration, args: dict) -> None:
             "jsonschema is required to validate verb arguments "
             "(pip install stapel-core[gateway])"
         ) from exc
+    violation = None
     try:
         jsonschema.validate(args, declaration.schema)
     except jsonschema.ValidationError as exc:
+        violation = describe_schema_error(exc, root="args")
+    if violation is not None:
+        # Outside the handler: no __context__ quoting the argument value.
+        path, rule = violation
         raise ArgsInvalid(
-            f"arguments for verb {declaration.name!r} violate its schema: {exc.message}"
-        ) from exc
+            f"arguments for verb {declaration.name!r} violate its schema: {path}: {rule}"
+        )
 
 
 def _resolve_handler(declaration: VerbDeclaration):
