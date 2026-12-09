@@ -51,6 +51,8 @@ Pre-1.0 minor. No migration, no new error code.
   in that context and logs one WARNING per process.
 - `stapel_core.testing.delegated_context()` (run a block as a delegated
   scope) and the autouse `delegation_context_clean` fixture.
+- `stapel_core.testing.reset_delegation_context()`: drop the delegation
+  scope inside one test (the autouse fixture clears it only between tests).
 - Delegated workspace verdicts (`connectors_allowed: false` → not a member;
   field absent → no verdict), cached under their own versioned keys
   (`workspaces:membership-delegated:v1:…`, `workspaces:capability-delegated:v1:…`)

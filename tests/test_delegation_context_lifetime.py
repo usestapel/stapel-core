@@ -39,7 +39,7 @@ URLS = "tests.delegation_context_urls"
 SCOPE = "ctx.read"
 SCOPES = {SCOPE: {"paths": [
     r"/api/ctx", r"/api/inner-close", r"/api/nested", r"/api/threads",
-    r"/api/ws/[0-9a-f-]{36}",
+    r"/api/ws/[0-9a-f-]{36}", r"/api/stream",
 ]}}
 WS_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 
@@ -325,3 +325,32 @@ def test_delegated_context_helper_scopes_test_client_requests_inside(client, fir
 def test_delegation_context_clean_fixture_is_autouse(request):
     assert "delegation_context_clean" in request.fixturenames
     assert delegation_module._CURRENT.get() is None
+
+
+@pytest.mark.django_db
+def test_a_direct_view_call_keeps_the_rest_of_the_test_narrowed_until_reset(
+    client, delegated, first_party
+):
+    from stapel_core.testing import reset_delegation_context
+
+    request = RequestFactory().get("/api/ctx", **bearer(delegated))
+    urls_module.ContextView.as_view()(request).render()
+    # Pinned: a later test-client request in the same test inherits it.
+    assert client.get("/api/ctx", **bearer(first_party)).json()["delegated"] is True
+    reset_delegation_context()
+    assert current_delegation() is None
+    assert client.get("/api/ctx", **bearer(first_party)).json()["delegated"] is False
+
+
+@pytest.mark.django_db
+def test_an_unconsumed_delegated_stream_keeps_the_test_narrowed_until_reset(
+    client, delegated, first_party
+):
+    from stapel_core.testing import reset_delegation_context
+
+    kept = client.get("/api/stream?marker=kept", **bearer(delegated))
+    assert kept.status_code == 200 and kept.streaming
+    assert current_delegation() is not None
+    reset_delegation_context()
+    assert client.get("/api/ctx", **bearer(first_party)).json()["delegated"] is False
+    kept.close()

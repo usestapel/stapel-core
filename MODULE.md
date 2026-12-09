@@ -2723,6 +2723,21 @@ resource server that must never become the user.
 | `stapel_core.delegation.E001/E002/E003`, `W001/W002` | boot checks, all on the worker boot gate (`BOOT_GATE_TAGS`): `ACCEPT` with no usable rule; a rule that does not compile; malformed settings (also a malformed `ACCESS_TOPIC` / `ACCESS_QUERY_KEYS`); a rule that matches `/`, the empty path or any path (W001); a scope name with whitespace (W002). Security-critical (not silenceable) |
 | `stapel_core.delegation.E004/E005`, `W003/W004` | ordinary checks: `ACCESS_TOPIC` set without the middleware (E004) or the middleware without a topic (E005); `ACCEPT` on with no `ACCESS_TOPIC` (W003: the host decides, silence it if the service keeps no record); a topic with no service name (W004) |
 
+**Delegation in tests.** Every request the test client builds carries the
+stamp `stapel.delegation.test_client` in its WSGI environ / ASGI scope, and a
+scope ends at the test client's close only while every admission in it was of
+a stamped request. An admission of an unstamped request **pins** the scope.
+So, inside ONE test, the delegation stays in effect for the rest of that test
+after: a delegated view called directly on a request from `RequestFactory` /
+DRF's `APIRequestFactory` (or the authenticator called directly); a view
+reached through the test client that dispatches a delegated view on a request
+object of its own; a delegated streaming answer from the test client that is
+never consumed or closed. The autouse `delegation_context_clean` fixture
+clears the scope between tests, not within one. To run a later step of the
+same test first-party, call `stapel_core.testing.reset_delegation_context()`
+before it; `delegated_context()` restores the previous scope on exit by
+itself.
+
 ```python
 STAPEL_DELEGATION = {
     "ACCEPT": True,                     # default False

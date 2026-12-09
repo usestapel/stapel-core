@@ -549,15 +549,26 @@ def delegated_context(delegation=None, **fields):
     return _scope()
 
 
+def reset_delegation_context() -> None:
+    """Drop the delegation scope of the current context (thread or task).
+
+    For use inside one test, after a step that leaves the scope narrowed on
+    purpose (a pinned scope, an unconsumed streaming answer) and before a
+    step that must run first-party. The autouse fixture does the same
+    between tests.
+    """
+    from stapel_core.django.jwt import delegation as _delegation
+
+    _delegation._CURRENT.set(None)
+
+
 if _pytest is not None:
 
     @_pytest.fixture(autouse=True)
     def delegation_context_clean() -> Iterator[None]:
         """Start and end each test with no delegation scope in this thread."""
-        from stapel_core.django.jwt import delegation as _delegation
-
-        _delegation._CURRENT.set(None)
+        reset_delegation_context()
         try:
             yield
         finally:
-            _delegation._CURRENT.set(None)
+            reset_delegation_context()
