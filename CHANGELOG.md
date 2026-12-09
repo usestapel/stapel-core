@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.103.0] — 2026-12-09
 
 Pre-1.0 minor. No migration, no new error code.
 
