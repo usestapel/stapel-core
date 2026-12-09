@@ -57,12 +57,12 @@ CASES = [
     ("required", {"type": "object", "required": ["phone"]}, {"code": SECRET},
      "payload", "'phone' is a required property"),
     ("additionalProperties", {"type": "object", "properties": {}, "additionalProperties": False},
-     {"code": SECRET}, "payload", "unexpected property 'code'"),
+     {"code": SECRET}, "payload", "1 unexpected property"),
     ("additionalProperties with patterns",
      {"type": "object", "properties": {"id": {}}, "patternProperties": {"^x-": {}},
       "additionalProperties": False},
      {"id": 1, "x-trace": SECRET, "code": SECRET, "phone": SECRET}, "payload",
-     "unexpected properties 'code', 'phone'"),
+     "2 unexpected properties"),
     ("required, several missing", {"type": "object", "required": ["phone", "email", "code"]},
      {"code": SECRET}, "payload", "missing required properties 'phone', 'email'"),
     ("anyOf", obj({"anyOf": [{"type": "string", "maxLength": 2}, {"type": "null"}]}),
@@ -76,7 +76,7 @@ CASES = [
     ("not", obj({"not": {"type": "string"}}), {"code": SECRET},
      "payload.code", "matches a schema it must not match"),
     ("false schema", obj(False), {"code": SECRET},
-     "payload", "is not allowed here (false schema)"),
+     "payload.code", "is not allowed (false schema)"),
     ("uniqueItems", obj({"type": "array", "uniqueItems": True}), {"code": [SECRET, SECRET]},
      "payload.code", "items are not unique"),
     ("minItems", obj({"type": "array", "minItems": 3}), {"code": [SECRET]},
@@ -137,7 +137,7 @@ def test_format_rules_are_described_without_the_value():
         obj({"type": "string", "format": "email"}), format_checker=checker
     )
     error = next(validator.iter_errors({"code": SECRET}))
-    path, rule = describe_schema_error(error)
+    path, rule = describe_schema_error(error, schema=obj({"type": "string"}))
     assert (path, rule) == ("payload.code", "is not a valid email")
 
 
@@ -162,7 +162,7 @@ def test_an_error_shape_the_describer_cannot_read_still_names_the_rule():
     error = jsonschema.ValidationError(
         "x", validator="type", validator_value=Unreadable(), path=["code"], instance=SECRET,
     )
-    assert describe_schema_error(error) == ("payload.code", "violates the 'type' rule")
+    assert describe_schema_error(error, schema=obj({})) == ("payload.code", "violates the 'type' rule")
 
 
 def test_the_caller_side_call_carries_no_value(caplog):
@@ -250,3 +250,133 @@ def test_gateway_args_refusal_carries_no_value(caplog):
         if record.name.startswith("stapel_core.gateway.audit"):
             continue  # the audit trail records the arguments by design
         assert SECRET not in logging.Formatter().format(record)
+
+
+# ---------------------------------------------------------------------------
+# Property names the caller chose are data too
+# ---------------------------------------------------------------------------
+
+KEY = "tok_live_KEYNAME_99x"
+
+#: (case, schema, payload, expected path, expected rule text); KEY is a NAME.
+NAME_CASES = [
+    ("additionalProperties false", {"type": "object", "properties": {}, "additionalProperties": False},
+     {KEY: 1}, "payload", "1 unexpected property"),
+    ("patternProperties miss", {"type": "object", "patternProperties": {"^x_": {}},
+                                "additionalProperties": False},
+     {KEY: 1, "x_ok": 1, "other": 2}, "payload", "2 unexpected properties"),
+    ("value schema under additionalProperties", {"type": "object", "additionalProperties": {"type": "integer"}},
+     {KEY: "x"}, "payload.<key>", "expected type integer"),
+    ("nested value schema", obj({"type": "object", "additionalProperties": {
+        "type": "object", "properties": {"code": {"type": "integer"}}}}),
+     {"code": {KEY: {"code": "x"}}}, "payload.code.<key>.code", "expected type integer"),
+    ("propertyNames", {"type": "object", "propertyNames": {"pattern": "^[a-z]+$"}},
+     {KEY: 1}, "payload", "has a property name the schema does not allow"),
+    ("unevaluatedProperties", {"type": "object", "properties": {"a": {}}, "unevaluatedProperties": False},
+     {"a": 1, KEY: 1}, "payload", "has properties the schema does not evaluate"),
+    ("name declared only by dependentRequired", {"type": "object",
+     "dependentRequired": {"code": ["phone"]}, "additionalProperties": {"type": "integer"}},
+     {"code": "x", "phone": 1}, "payload.code", "expected type integer"),
+    ("name declared only as a dependency", {"type": "object",
+     "dependentRequired": {"code": ["phone"]}, "additionalProperties": {"type": "integer"}},
+     {"code": 1, "phone": "x"}, "payload.phone", "expected type integer"),
+    ("declared name equal to a caller key elsewhere", {"type": "object", "properties": {
+        "m": {"type": "object", "additionalProperties": {"type": "integer"}}}},
+     {"m": {"m": "x"}}, "payload.m.m", "expected type integer"),
+]
+
+
+@pytest.mark.parametrize("case, schema, payload, path, words", NAME_CASES, ids=[c[0] for c in NAME_CASES])
+def test_a_caller_chosen_property_name_is_never_written(case, schema, payload, path, words, caplog):
+    with pytest.raises(SchemaValidationError) as info:
+        _validate("otp.verify", payload, schema)
+    exc = info.value
+    for text in _texts(exc):
+        assert KEY not in text, text
+    assert (exc.path, exc.rule) == (path, words)
+
+
+def test_a_caller_chosen_name_stays_out_of_the_server_reply_and_logs(caplog):
+    from stapel_core.comm.http import FunctionCallView
+
+    schema = {"type": "object", "additionalProperties": {"type": "integer"}}
+    register_function("otp.by_key", lambda p: p, schema=schema)
+    caplog.set_level(logging.DEBUG)
+    try:
+        with override_settings(STAPEL_COMM={"VALIDATE_SCHEMAS": True}):
+            request = APIRequestFactory().post(
+                "/api/_functions/otp.by_key/", {"payload": {KEY: SECRET}}, format="json"
+            )
+            response = FunctionCallView.as_view(permission_classes=[])(request, name="otp.by_key")
+    finally:
+        function_registry._providers.pop("otp.by_key", None)
+        function_registry._schemas.pop("otp.by_key", None)
+    assert response.status_code == 500
+    assert KEY not in repr(response.data) and SECRET not in repr(response.data)
+    for record in caplog.records:
+        rendered = logging.Formatter().format(record)
+        assert KEY not in rendered and SECRET not in rendered
+
+
+def test_without_the_schema_every_key_is_a_placeholder():
+    from stapel_core.comm.schema_errors import describe_schema_error
+
+    error = jsonschema.ValidationError(
+        "x", validator="type", validator_value="integer", path=["code", 3, KEY], instance=SECRET,
+    )
+    assert describe_schema_error(error) == ("payload.<key>[3].<key>", "expected type integer")
+
+
+# ---------------------------------------------------------------------------
+# Length: a few hundred characters whatever the payload or schema
+# ---------------------------------------------------------------------------
+
+CAP = 400
+
+
+@pytest.mark.parametrize("payload, schema", [
+    ({"k" * 200_000: "x"}, {"type": "object", "additionalProperties": {"type": "integer"}}),
+    ({"k" * 200_000: 1}, {"type": "object", "additionalProperties": False}),
+    ({}, {"type": "object", "required": ["p" * 200_000]}),
+    ({}, {"type": "object", "required": [f"p{i}" for i in range(500)]}),
+    ({"code": "x"}, obj({"type": "string", "pattern": "^" + "a" * 100_000 + "$"})),
+    ({"n" * 100_000: "x"}, {"type": "object", "properties": {"n" * 100_000: {"type": "integer"}}}),
+])
+def test_the_message_is_capped(payload, schema):
+    with pytest.raises(SchemaValidationError) as info:
+        _validate("otp.verify", payload, schema)
+    assert len(str(info.value)) < CAP, len(str(info.value))
+
+
+def test_a_long_format_or_keyword_name_is_replaced_whole():
+    from stapel_core.comm.schema_errors import describe_schema_error
+
+    long_format = jsonschema.ValidationError(
+        "x", validator="format", validator_value="f" * 100_000, path=["code"], instance=SECRET,
+    )
+    long_keyword = jsonschema.ValidationError(
+        "x", validator="x" * 100_000, validator_value=1, path=["code"], instance=SECRET,
+    )
+    schema = obj({})
+    assert describe_schema_error(long_format, schema=schema) == (
+        "payload.code", "is not in the schema's format")
+    assert describe_schema_error(long_keyword, schema=schema) == (
+        "payload.code", "violates the schema's rule")
+
+
+def test_a_deep_path_is_elided_at_segment_boundaries():
+    schema = {"type": "object", "properties": {"a": {"type": "array", "items": {
+        "type": "array", "items": {"type": "array", "items": {"type": "array", "items": {
+            "type": "array", "items": {"type": "array", "items": {"type": "array", "items": {
+                "type": "integer"}}}}}}}}}}
+    payload = {"a": [[[[[[[SECRET]]]]]]]}
+    with pytest.raises(SchemaValidationError) as info:
+        _validate("otp.verify", payload, schema)
+    assert info.value.path == "payload.a[0].…[0][0][0][0]"
+
+
+def test_many_missing_required_names_are_counted_past_five():
+    required = [f"p{i}" for i in range(8)]
+    with pytest.raises(SchemaValidationError) as info:
+        _validate("otp.verify", {}, {"type": "object", "required": required})
+    assert info.value.rule == "missing required properties 'p0', 'p1', 'p2', 'p3', 'p4' and 3 more"

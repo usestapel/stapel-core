@@ -53,7 +53,7 @@ def _validate_args(declaration: VerbDeclaration, args: dict) -> None:
     try:
         jsonschema.validate(args, declaration.schema)
     except jsonschema.ValidationError as exc:
-        violation = describe_schema_error(exc, root="args")
+        violation = describe_schema_error(exc, root="args", schema=declaration.schema)
     if violation is not None:
         # Outside the handler: no __context__ quoting the argument value.
         path, rule = violation

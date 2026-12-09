@@ -85,7 +85,12 @@ Pre-1.0 minor. No migration, no new error code.
   `.rule` hold the two parts. The privilege gateway's `ArgsInvalid` is
   worded the same way (`args.<field>`). Code that matched the old jsonschema
   wording in a refusal's text needs the new one; a missing property still
-  reads `'<name>' is a required property`.
+  reads `'<name>' is a required property`. Property names the caller chose
+  are treated as data too: only names the schema declares (`properties`,
+  `required`, `dependentRequired`) are written, an undeclared key in a path
+  reads `<key>`, properties `additionalProperties: false` refused are
+  counted (`2 unexpected properties`), and names, patterns and deep paths
+  are capped so the message stays a few hundred characters.
 
 ### Fixed
 

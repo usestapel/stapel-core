@@ -43,7 +43,7 @@ def _validate(name: str, payload: dict, schema: dict | None) -> None:
     try:
         jsonschema.validate(payload, schema)
     except jsonschema.ValidationError as exc:
-        violation = describe_schema_error(exc)
+        violation = describe_schema_error(exc, schema=schema)
     if violation is not None:
         # Raised outside the handler, so no __context__ carries jsonschema's
         # error (whose text quotes the payload value) into a traceback.
