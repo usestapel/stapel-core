@@ -500,9 +500,10 @@ if _pytest is not None:
 # code that narrows for delegated requests (a lookup, a library helper) runs
 # the block under ``delegated_context()`` instead of faking the variable.
 #
-# Narrowing is sticky within a scope, and a scope opened outside a server
-# handler (the authenticator called directly, a test-client answer that was
-# never closed) lasts until the next server-handler start. A suite imports
+# Narrowing is sticky within a scope. A scope pinned by an admission the test
+# client did not build (the authenticator called directly, a view dispatched
+# on a request object of its own) and a test-client answer that was never
+# closed last until the next server-handler start. A suite imports
 # the autouse ``delegation_context_clean`` fixture into conftest.py so that
 # no test starts inside the previous test's delegation; the import is the
 # installation.
@@ -537,7 +538,9 @@ def delegated_context(delegation=None, **fields):
 
     @contextmanager
     def _scope():
-        token = _delegation._CURRENT.set(_delegation._Scope(delegation=delegation))
+        token = _delegation._CURRENT.set(
+            _delegation._Scope(delegation=delegation, pinned=True)
+        )
         try:
             yield delegation
         finally:

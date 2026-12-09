@@ -28,13 +28,27 @@ Pre-1.0 minor. No migration, no new error code.
   `is_delegated()`: the delegation the current request was admitted under,
   read from a context variable without a request object. It lives in a scope
   of one top-level request: a server handler's `request_started` opens it,
-  that handler's `request_finished` ends it, a bare `request_finished` (a
-  response closed inside a view) is ignored. Narrowing is sticky: once a
-  delegated admission happens in a scope, nothing inside it widens it again;
-  nested requests inherit it, the most recent admission is the identity. A
+  that handler's `request_finished` ends it. Test-client requests nest into
+  it and stamp the request they build; a bare `request_finished` ends one
+  only while a test-client start is open on the scope (with
+  `close_old_connections` disconnected, as the test client does), so a
+  response closed inside a view never ends a scope, whatever the host did
+  with that receiver. An admission of a request the test client did not
+  build pins the scope: only a server-handler start or finish, or the end of
+  its thread or task context, ends it. Narrowing is sticky: once a delegated
+  admission happens in a scope, nothing inside it widens it again; nested
+  requests inherit it, the most recent admission is the identity. A
   first-party view that dispatches a delegated sub-request is delegated for
   the rest of its request. Missing context is first-party: threads the
-  request starts, code before DRF authentication.
+  request starts, code before DRF authentication. Limits, documented in
+  MODULE.md: a server handler called in-process from a view resets the
+  outer scope (dispatch through the test client or a view call instead); on
+  Django 5.2 under ASGI the handler's signals cannot reach the request's
+  context, so the scope is opened by the admission, pinned and bounded by the
+  request's task; background work spawned from a delegated request stays
+  narrowed for its lifetime; an admission outside any request (a worker
+  thread, a task worker) stays narrowed until the next server-handler start
+  in that context and logs one WARNING per process.
 - `stapel_core.testing.delegated_context()` (run a block as a delegated
   scope) and the autouse `delegation_context_clean` fixture.
 - Delegated workspace verdicts (`connectors_allowed: false` → not a member;
@@ -47,8 +61,11 @@ Pre-1.0 minor. No migration, no new error code.
   (`stapel_delegation_access_total{outcome}`). `path_params` / `query` is
   `null` when that part of the request cannot be read; the record is still
   sent. A request admitted after the middleware returned (lazy authentication
-  in a streaming body) is recorded at response close; a sub-request admitted
-  on another request object is recorded on the top-level request. Publishing
+  in a streaming body) is recorded at response close, under its own admission
+  only; a sub-request admitted on another request object is recorded on the
+  top-level request. A request answered 401 on its own publishes nothing; a
+  nested in-process request inside a delegated scope is recorded under that
+  scope, also when it was answered 401. Publishing
   is synchronous inside the request: a stalled bus stalls delegated
   responses. Checks E004, E005, W003, W004; E003 also covers the
   two new keys.

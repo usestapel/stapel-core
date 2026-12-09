@@ -2,8 +2,11 @@
 
 :class:`DelegationAccessMiddleware` publishes one event, after the response,
 for every request that was admitted under a delegated token and for every
-delegated request refused 403 by scope. A 401 (the token did not verify)
-publishes nothing: there is no verified connection to attribute it to.
+delegated request refused 403 by scope. A request answered 401 on its own
+(the token did not verify) publishes nothing: there is no verified connection
+to attribute it to. Inside a scope that already admitted a delegation (a
+nested in-process call) it is recorded under that scope, like any nested
+request.
 
 The event holds identifiers only::
 
@@ -34,9 +37,10 @@ at-most-once, and the consumer must treat ``event_id`` as its idempotency key.
 
 When the request is admitted only after the middleware returned (DRF's lazy
 authentication, first reading the user inside a streaming body), the record
-is published when the response is closed instead. A request that is never
-admitted itself but whose scope admitted a sub-request (a view dispatching a
-DRF view on a request object of its own) is recorded under the scope's most
+is published when the response is closed instead, under the request's own
+admission only. A request that is never admitted itself but whose scope
+admitted a sub-request (a view dispatching a DRF view on a request object of
+its own) is recorded, when the middleware returns, under the scope's most
 recent admission. One record per request either way. A nested in-process
 request served inside a delegated scope is recorded too, under that scope.
 
@@ -154,12 +158,12 @@ def _service() -> str:
     return service_name()
 
 
-def _attributed(request, response) -> Optional[Delegation]:
+def _attributed(request, response, *, scope: bool = True) -> Optional[Delegation]:
     """The delegation this response is to be recorded under, or ``None``.
 
     The request's own admission first, then a scope refusal answered 403,
-    then the most recent admission in the request's scope (a sub-request
-    dispatched on another request object).
+    then, when *scope* is true, the most recent admission in the request's
+    scope (a sub-request dispatched on another request object).
     """
     admitted = getattr(request, _REQUEST_ATTR, None)
     if isinstance(admitted, Delegation):
@@ -167,7 +171,7 @@ def _attributed(request, response) -> Optional[Delegation]:
     refused = getattr(request, _REFUSED_ATTR, None)
     if isinstance(refused, Delegation) and getattr(response, "status_code", None) == 403:
         return refused
-    return current_delegation()
+    return current_delegation() if scope else None
 
 
 def access_event(request, response, delegation: Delegation) -> dict:
@@ -240,18 +244,19 @@ def _count(outcome: str) -> None:
     )
 
 
-def record_access(request, response) -> bool:
+def record_access(request, response, *, scope: bool = True) -> bool:
     """Publish the access record for this request, if it needs one. Never raises.
 
     ``False`` when the request is not (yet) attributable to a delegation:
-    the caller may try again once the response is closed. At most one record
-    per request.
+    the caller may try again once the response is closed. With *scope*
+    false only the request's own admission (or 403 refusal) counts, not its
+    scope's. At most one record per request.
     """
     try:
         topic = access_topic()
         if topic is None or getattr(request, _RECORDED_ATTR, False):
             return True
-        delegation = _attributed(request, response)
+        delegation = _attributed(request, response, scope=scope)
         if delegation is None:
             return False
         setattr(request, _RECORDED_ATTR, True)
@@ -284,7 +289,8 @@ def _record_at_close(request, response) -> None:
         return
 
     def closer():
-        record_access(request, response)
+        # Whatever scope is current at close time is not this request's.
+        record_access(request, response, scope=False)
 
     closers.append(closer)
 

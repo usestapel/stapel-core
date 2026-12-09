@@ -61,12 +61,24 @@ of one top-level request, and narrowing is sticky:
   nested delegated admission replaces the identity (most recent wins). A
   first-party view that dispatches a delegated sub-request is delegated for
   the rest of its request;
-* a ``request_finished`` with no handler (any ``HttpResponse.close()`` of a
-  response a view made) is ignored, and so is a signal from an unknown
-  sender. A test-client request ends when the test client closes its own
-  response; one whose answer is never closed leaves the scope narrowed;
-* an admission outside any request opens a scope that lasts until the next
-  server-handler start;
+* a test-client start nests into the open scope (or opens one) and stamps
+  the environ / ASGI scope of the request it builds. A ``request_finished``
+  with no handler is a test-client end only while a test-client start is
+  open on the scope and ``close_old_connections`` is disconnected (the test
+  client does both); any other (an ``HttpResponse.close()`` inside a view)
+  and any signal from an unknown sender are ignored;
+* an admission of a request the test client did not build pins the scope:
+  a test-client end never ends it, only a server-handler start or finish, or
+  the end of its thread or task context. An admission outside any request
+  opens such a scope and, in a process where no server handler has started
+  a request, logs one WARNING: delegated tokens must not be authenticated
+  outside a request;
+* a server handler called in-process from a view resets the outer scope:
+  dispatch through the test client or a plain view call instead;
+* on Django 5.2 the ASGI handler's signals run in a copy of the request's
+  context: there the scope is opened by the admission, pinned, and bounded
+  by the request's task. Background work spawned from a delegated request
+  shares the scope and stays narrowed for its lifetime;
 * missing context means first-party: before DRF authentication ran, in a
   thread the request started (unless it copies the context), outside a
   request.
@@ -465,7 +477,7 @@ def admit(request, token: str):
         _refuse("user_id claim is not the row's canonical id", http)
 
     _mark(http, _REQUEST_ATTR, delegation)
-    _admitted(delegation)
+    _admitted(delegation, http)
     return user, delegation
 
 
@@ -554,17 +566,30 @@ class _Scope:
     """The delegation context of one top-level request.
 
     ``delegation`` is the most recent admission inside the scope; once set,
-    nothing inside the scope clears it. ``depth`` counts the test-client
-    requests open inside it. A scope opened by a real server handler ends
-    only with that handler's finish.
+    nothing inside the scope clears it. ``clients`` counts the test-client
+    requests seen starting inside it and not yet closed. A scope opened by a
+    server handler (``server``) or holding an admission the test client did
+    not build (``pinned``) is never ended by a test-client close; otherwise
+    the close of its last test-client request ends it.
     """
 
     delegation: Optional[Delegation] = None
-    depth: int = 1
+    clients: int = 0
     server: bool = False
+    pinned: bool = False
 
 
 _SERVER, _CLIENT, _UNKNOWN = "server", "client", "unknown"
+
+#: Key stamped into the WSGI environ / ASGI scope of every request the test
+#: client builds. No HTTP header maps to it.
+_CLIENT_MARK = "stapel.delegation.test_client"
+
+#: Has a server handler started a request in this process?
+_server_seen = False
+
+#: Has the "admitted outside any request" warning been logged?
+_outside_warned = False
 
 
 def _handler_kind(sender) -> str:
@@ -583,8 +608,9 @@ def _test_client_closing() -> bool:
 
     The test client sends it with ``sender=None`` (it never sets the
     response's handler class) and disconnects ``close_old_connections`` from
-    ``request_finished`` around exactly that ``close()``; a response closed
-    anywhere else finds it connected.
+    ``request_finished`` around exactly that ``close()``. Necessary, not
+    sufficient: a host may disconnect it too, and the receiver list is
+    process-wide.
     """
     from django.db import close_old_connections
     from django.dispatch.dispatcher import _make_id
@@ -597,19 +623,37 @@ def _test_client_closing() -> bool:
     return not connected
 
 
+def _stamp(*carriers) -> None:
+    for carrier in carriers:
+        if isinstance(carrier, dict):
+            carrier[_CLIENT_MARK] = True
+
+
+def _built_by_test_client(http) -> bool:
+    """Was *http* built by a test-client request (its start stamped it)?"""
+    for attr in ("environ", "scope"):
+        carrier = getattr(http, attr, None)
+        if isinstance(carrier, Mapping) and carrier.get(_CLIENT_MARK) is True:
+            return True
+    return False
+
+
 def _on_request_started(sender=None, **kwargs) -> None:
+    global _server_seen
     kind = _handler_kind(sender)
     if kind == _SERVER:
         # A new top-level request: whatever this context held is over.
+        _server_seen = True
         _CURRENT.set(_Scope(server=True))
         return
     if kind == _CLIENT:
+        _stamp(kwargs.get("environ"), kwargs.get("scope"))
         scope = _CURRENT.get()
         if scope is None:
-            _CURRENT.set(_Scope())
+            _CURRENT.set(_Scope(clients=1))
         else:
             # Nested inside an open scope: it inherits the scope's narrowing.
-            scope.depth += 1
+            scope.clients += 1
     # An unknown sender cannot be matched to a finish: it changes nothing.
 
 
@@ -618,28 +662,56 @@ def _on_request_finished(sender=None, **kwargs) -> None:
     if kind == _SERVER:
         _CURRENT.set(None)
         return
-    if kind == _UNKNOWN and not (sender is None and _test_client_closing()):
-        # A response no handler returned (closed inside a view): ignored.
+    if kind == _UNKNOWN and sender is not None:
         return
     scope = _CURRENT.get()
-    if scope is None:
+    # A bare finish is a test-client end only while a test-client start is
+    # open on this scope; any other (a response a view made and closed) is
+    # ignored.
+    if scope is None or scope.clients <= 0:
         return
-    scope.depth -= 1
-    if scope.depth > 0:
+    if kind == _UNKNOWN and not _test_client_closing():
         return
-    if scope.server:
-        scope.depth = 1  # only the server handler's own finish ends it
-    else:
+    scope.clients -= 1
+    if scope.clients == 0 and not (scope.server or scope.pinned):
         _CURRENT.set(None)
 
 
-def _admitted(delegation: Delegation) -> None:
-    """Record an admission in the current scope (opening one if none is open)."""
+def _warn_outside_request() -> None:
+    global _outside_warned
+    if _outside_warned:
+        return
+    _outside_warned = True
+    logger.warning(
+        "A delegated token was admitted outside any request (no server handler "
+        "has started a request in this process): its delegation stays in effect "
+        "in this thread or task until the next server-handler request starts, "
+        "for the life of the thread if none ever does. Delegated tokens must not "
+        "be authenticated outside a request; stapel_core.testing.delegated_context() "
+        "is for tests only."
+    )
+
+
+def _admitted(delegation: Delegation, http=None) -> None:
+    """Record an admission in the current scope (opening one if none is open).
+
+    An admission of a request the test client did not build pins the scope.
+    """
+    from_client = http is not None and _built_by_test_client(http)
     scope = _CURRENT.get()
     if scope is None:
-        _CURRENT.set(_Scope(delegation=delegation))
-    else:
-        scope.delegation = delegation
+        if from_client:
+            # The client's start did not reach this context (Django 5.2 runs
+            # async start receivers in a copy); its stamp stands for it.
+            _CURRENT.set(_Scope(delegation=delegation, clients=1))
+            return
+        if not _server_seen:
+            _warn_outside_request()
+        _CURRENT.set(_Scope(delegation=delegation, pinned=True))
+        return
+    scope.delegation = delegation
+    if not from_client:
+        scope.pinned = True
 
 
 # Connected at import: the variable is set only by admit() in this module, so

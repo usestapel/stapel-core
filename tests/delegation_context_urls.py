@@ -236,6 +236,54 @@ class StartedOnlyView(APIView):
         })
 
 
+class NestedServerHandlerView(APIView):
+    """Calls a real server handler in-process with ``NESTED["token"]``."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        from django.core.handlers.wsgi import WSGIHandler
+        from django.test import RequestFactory
+
+        before = _context()
+        environ = RequestFactory()._base_environ(
+            PATH_INFO="/api/ctx", REQUEST_METHOD="GET",
+            HTTP_AUTHORIZATION=f"Bearer {NESTED['token']}",
+        )
+        inner = WSGIHandler()(environ, lambda status, headers, exc_info=None: None)
+        try:
+            b"".join(inner)
+        finally:
+            inner.close()
+        return Response({
+            "before": before, "after": _context(), "member": _lookup(request),
+        })
+
+
+class EarlyClientThenLazyAuthView(APIView):
+    """Opens an in-process streaming call, then reads the user (admission),
+    then consumes the stream (the test client closes its own response)."""
+
+    permission_classes = []
+
+    def perform_authentication(self, request):
+        pass
+
+    def get(self, request, *args, **kwargs):
+        from django.test import Client
+
+        inner = Client().get(
+            "/api/stream?marker=early", HTTP_AUTHORIZATION=f"Bearer {NESTED['token']}"
+        )
+        user = request.user  # admission happens here
+        mid = _context()
+        b"".join(inner.streaming_content)
+        found = get_membership(request.query_params["ws"], user.pk, strict=True)
+        return Response({
+            "mid": mid, "after": _context(), "member": found.role if found else None,
+        })
+
+
 class FirstRenderer(BaseContentNegotiation):
     """DRF's documented "ignore the client" negotiation: reads no query."""
 
@@ -275,4 +323,6 @@ urlpatterns = [
     path("api/subdispatch", SubDispatchView.as_view(), name="subdispatch"),
     path("api/nested-stream", NestedStreamView.as_view(), name="nested-stream"),
     path("api/started-only", StartedOnlyView.as_view(), name="started-only"),
+    path("api/nested-server", NestedServerHandlerView.as_view(), name="nested-server"),
+    path("api/early-client", EarlyClientThenLazyAuthView.as_view(), name="early-client"),
 ]

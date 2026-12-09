@@ -341,9 +341,9 @@ def test_a_server_start_drops_a_delegated_scope(handler):
     def scenario():
         dm._admitted(D("A"))
         request_started.send(sender=handler, environ={})
-        return current_delegation(), dm._CURRENT.get().depth
+        return current_delegation(), dm._CURRENT.get().clients
 
-    assert run(scenario) == (None, 1)
+    assert run(scenario) == (None, 0)
 
 
 @pytest.mark.parametrize("handler", [WSGIHandler, ASGIHandler, ServerSubclass])
@@ -364,9 +364,9 @@ def test_a_client_start_inside_a_scope_inherits_it(handler):
     def scenario():
         dm._admitted(D("A"))
         request_started.send(sender=handler, environ={})
-        return current_delegation(), dm._CURRENT.get().depth
+        return current_delegation(), dm._CURRENT.get().clients
 
-    assert run(scenario) == (D("A"), 2)
+    assert run(scenario) == (D("A"), 1)
 
 
 def test_a_bare_finish_is_ignored():
@@ -374,9 +374,9 @@ def test_a_bare_finish_is_ignored():
         dm._admitted(D("A"))
         request_finished.send(sender=None)  # close_old_connections connected
         request_finished.send(sender=object)
-        return current_delegation(), dm._CURRENT.get().depth
+        return current_delegation(), dm._CURRENT.get().clients
 
-    assert run(scenario) == (D("A"), 1)
+    assert run(scenario) == (D("A"), 0)
 
 
 def _client_close():
@@ -390,13 +390,21 @@ def _client_close():
         request_finished.connect(close_old_connections)
 
 
-def test_test_client_requests_nest_and_end_by_depth():
+class _ClientRequest:
+    """The request a test-client start built: it carries the stamped environ."""
+
+    def __init__(self, environ):
+        self.environ = environ
+
+
+def test_test_client_requests_nest_and_end_by_count():
     def scenario():
         seen = []
-        request_started.send(sender=ClientHandler, environ={})     # outer, depth 1
-        dm._admitted(D("A"))
-        request_started.send(sender=ClientHandler, environ={})     # nested, depth 2
-        request_started.send(sender=ClientHandler, environ={})     # nested, depth 3
+        environ = {}
+        request_started.send(sender=ClientHandler, environ=environ)  # outer, 1 open
+        dm._admitted(D("A"), _ClientRequest(environ))
+        request_started.send(sender=ClientHandler, environ={})       # nested, 2 open
+        request_started.send(sender=ClientHandler, environ={})       # nested, 3 open
         _client_close()
         seen.append(current_delegation())
         _client_close()
@@ -414,9 +422,9 @@ def test_a_client_finish_never_ends_a_server_scope():
         dm._admitted(D("A"))
         _client_close()
         _client_close()
-        return current_delegation(), dm._CURRENT.get().depth
+        return current_delegation(), dm._CURRENT.get().clients
 
-    assert run(scenario) == (D("A"), 1)
+    assert run(scenario) == (D("A"), 0)
 
 
 def test_an_unknown_start_changes_nothing():
@@ -427,10 +435,10 @@ def test_an_unknown_start_changes_nothing():
         dm._admitted(D("A"))
         request_started.send(sender=None, environ={})
         request_started.send(sender=object, environ={})
-        out.append((current_delegation(), dm._CURRENT.get().depth))
+        out.append((current_delegation(), dm._CURRENT.get().clients))
         return out
 
-    assert run(scenario) == [None, (D("A"), 1)]
+    assert run(scenario) == [None, (D("A"), 0)]
 
 
 def test_nested_admission_replaces_the_identity_and_first_party_never_clears():
