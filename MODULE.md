@@ -3380,7 +3380,33 @@ System checks (tag `stapel_mounts`, `django/checks.py`):
 that matches no declared external mount) fails `manage.py check` at deploy
 time instead of 404-ing users after redirect; `E003` — malformed
 `STAPEL_MOUNTS`; `W001` — Django's untouched stock defaults
-(`/accounts/login|profile/`) that this URLconf does not serve.
+(`/accounts/login|profile/`) that this URLconf does not serve; `E004` — a
+Stapel module's route outside its canonical sub-surfaces (no `api`,
+`swagger`, `admin`, `schema`, `schema.json` segment anywhere in the full
+path; the module is found by the view's `__module__`).
+
+**Declared exemption from E004 — `outside_canon`.** A block whose paths a
+protocol fixes (an OAuth 2.1 authorisation server's `/o/...` and
+`/.well-known/oauth-authorization-server`, which may not sit under `/api/`)
+declares it where it is mounted:
+
+```python
+urlpatterns = gated_urls(
+    "oauth.server", ("OAUTH_SERVER",), server_patterns, settings=oauth_settings,
+    outside_canon="OAuth 2.1 fixes /o/ and /.well-known/ at the root",
+)
+```
+
+The reason is required and non-blank (`ValueError`; non-string `TypeError`)
+and is stored as `SurfaceBlock.outside_canon` in `SURFACE_REGISTRY`. E004
+skips exactly the leaf `URLPattern` objects of a **mounted** block that
+declares it (`surface.outside_canon_patterns()`, keyed by object identity,
+which survives `include()` and any prefix); every other route of the module,
+including a hand-mounted one at the same path, is still checked. Each
+exempted route is listed as `stapel_core.mounts.I001` (INFO, never fails a
+run) with the module, the path, the block and the reason. An unmounted block
+exempts nothing and lists nothing. There is no view-level marker: the
+exemption belongs to the mount, not the view.
 
 **Module convention:** a stapel module never emits an absolute URL path —
 only `reverse()` / URL names / this registry. Settings that hold URL targets

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+minor: additive. No migration, no new error code; one new INFO check id.
+
+### Added
+
+- `gated_urls(..., outside_canon="<reason>")` (`stapel_core.django.surface`):
+  declares a URL block whose routes cannot live under the module's
+  `api/`/`swagger/`/`admin/`/`schema` sub-surfaces because a protocol fixes
+  the path (an OAuth 2.1 authorisation server's `/o/...` and
+  `/.well-known/oauth-authorization-server`). `stapel_core.mounts.E004`
+  skips exactly the leaf patterns of a mounted block that declares it; every
+  other route of the same module is still checked. The reason is stored on
+  `SurfaceBlock.outside_canon` in `SURFACE_REGISTRY`; a blank reason raises
+  `ValueError`, a non-string one `TypeError`.
+- `stapel_core.mounts.I001` (INFO, never fails a check run): one line per
+  exempted route, naming the module, the path, the block and its reason, so
+  the exemption stays visible in every `manage.py check`.
+- `stapel_core.django.surface.outside_canon_patterns()`: the exempt leaf
+  patterns of mounted blocks, keyed by object identity (`include()` and a
+  path prefix wrap patterns in resolvers but never copy them).
+
 ## [0.103.0] — 2026-12-09
 
 Pre-1.0 minor. No migration, no new error code.

@@ -17,7 +17,9 @@ a Stapel module may only mount inside ``/<mod>/api/``, ``/<mod>/swagger/``,
 ``/<mod>/schema.json``, ``/<mod>/admin/``. Anything else under a module's
 own prefix (a bare ``/<mod>`` root, a hand-rolled dashboard route, …) is
 frontend territory — a reverse proxy that reserves the bare module prefix
-for the backend silently 404s the SPA page living there.
+for the backend silently 404s the SPA page living there. A block registered
+through ``gated_urls(..., outside_canon="<reason>")`` is the one exemption:
+its own patterns are skipped and each is listed as I001 with the reason.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ E001_LOGIN_URL_UNRESOLVABLE = "stapel_core.mounts.E001"
 E002_REDIRECT_URL_UNRESOLVABLE = "stapel_core.mounts.E002"
 E003_BAD_MOUNTS = "stapel_core.mounts.E003"
 E004_MODULE_OUTSIDE_CANON = "stapel_core.mounts.E004"
+I001_DECLARED_OUTSIDE_CANON = "stapel_core.mounts.I001"
 W001_STOCK_LOGIN_REDIRECT = "stapel_core.mounts.W001"
 
 #: BACKLOG §37 canon — the only path segments a Stapel module's own URL
@@ -177,9 +180,15 @@ def check_module_surface_containment(app_configs=None, **kwargs):
     ``AppConfig.name``. Host (non-Stapel) URLs never match any installed
     Stapel app and are silently skipped — a project is free in its own
     paths, this check is only about the modules it installed.
+
+    I001 — a pattern of a mounted ``gated_urls(..., outside_canon=...)``
+    block is not an error; it is listed with the block's name and reason, so
+    the exemption stays visible in every ``manage.py check``.
     """
+    from stapel_core.django.surface import outside_canon_patterns
     from stapel_core.django.urlsurvey import iter_surface, path_segments
 
+    exempt = outside_canon_patterns()
     findings = []
     seen = set()
     for entry in iter_surface():
@@ -189,10 +198,19 @@ def check_module_surface_containment(app_configs=None, **kwargs):
         full_path = entry.full_path
         if any(seg in _CANONICAL_MODULE_SEGMENTS for seg in path_segments(full_path)):
             continue
-        key = (app_label, full_path)
+        block = exempt.get(id(entry.pattern))
+        key = (app_label, full_path, block is not None)
         if key in seen:
             continue
         seen.add(key)
+        if block is not None:
+            findings.append(checks.Info(
+                f"Stapel module {app_label!r} mounts {full_path!r} outside its "
+                f"§37 canonical sub-surfaces, declared by URL block "
+                f"{block.name!r}: {block.outside_canon}",
+                id=I001_DECLARED_OUTSIDE_CANON,
+            ))
+            continue
         findings.append(checks.Error(
             f"Stapel module {app_label!r} mounts {full_path!r}, outside "
             "its §37 canonical sub-surfaces (no api/swagger/schema/admin "
@@ -201,7 +219,9 @@ def check_module_surface_containment(app_configs=None, **kwargs):
                  "inside), /<mod>/swagger/, /<mod>/schema.json, "
                  "/<mod>/admin/ — move this view under one of those, or "
                  "drop it from the backend URLconf: a bare module root or "
-                 "any other suffix belongs to the frontend.",
+                 "any other suffix belongs to the frontend. A route whose "
+                 "path a protocol fixes is declared instead: "
+                 "gated_urls(..., outside_canon='<why>').",
             id=E004_MODULE_OUTSIDE_CANON,
         ))
     return findings
@@ -212,6 +232,7 @@ __all__ = [
     "E002_REDIRECT_URL_UNRESOLVABLE",
     "E003_BAD_MOUNTS",
     "E004_MODULE_OUTSIDE_CANON",
+    "I001_DECLARED_OUTSIDE_CANON",
     "W001_STOCK_LOGIN_REDIRECT",
     "check_auth_redirect_settings",
     "check_mounts_config",

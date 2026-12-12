@@ -32,6 +32,14 @@ Checks
 E001  a ``sensitive`` block is mounted although none of its flags is on
       (``SecurityCriticalError``: waivable per id, never silenceable).
 W001  any other block is mounted although none of its flags is on.
+
+Outside the canon
+-----------------
+``outside_canon="<reason>"`` declares a block whose routes cannot live under
+the module's ``api/``/``swagger/``/``admin/``/``schema`` sub-surfaces (a
+protocol that fixes its own paths, e.g. an OAuth authorisation server's
+``/.well-known/...``). ``stapel_core.mounts.E004`` skips exactly that block's
+patterns and lists each one as ``stapel_core.mounts.I001`` with the reason.
 """
 from __future__ import annotations
 
@@ -59,7 +67,8 @@ class SurfaceBlock(NamedTuple):
 
     ``flags`` compose with OR: the block is mounted while ANY flag is on and
     disappears only when ALL are off. Empty ``flags`` means always on, and
-    ``reason`` then says why.
+    ``reason`` then says why. A non-empty ``outside_canon`` is the reason the
+    block's routes live outside the module's canonical sub-surfaces.
     """
 
     name: str
@@ -69,6 +78,7 @@ class SurfaceBlock(NamedTuple):
     sensitive: bool
     reason: str
     mounted: bool
+    outside_canon: str = ""
 
 
 #: ``{block name: SurfaceBlock}``. Names are ``<module>.<block>``. Populated as
@@ -92,6 +102,7 @@ def gated_urls(
     enabled: bool | None = None,
     sensitive: bool = False,
     reason: str = "",
+    outside_canon: str = "",
 ) -> list:
     """Register a block and return its patterns, or ``[]`` when it is off.
 
@@ -102,8 +113,20 @@ def gated_urls(
 
     A block with no flags must carry a ``reason`` — an unconditional mount is a
     decision, and the next reader should not have to guess it.
+
+    ``outside_canon`` exempts exactly these patterns from
+    ``stapel_core.mounts.E004`` (module surface containment); the value is the
+    human reason, it may not be blank, and the check lists it (``I001``).
+    Every other pattern of the same module is still checked.
     """
     flags = tuple(flags)
+    if not isinstance(outside_canon, str):
+        raise TypeError(f"{name}: outside_canon is the reason, a string")
+    if outside_canon and not outside_canon.strip():
+        raise ValueError(
+            f"{name}: outside_canon needs a reason that says why these routes "
+            "cannot live under the module's api/swagger/admin/schema paths"
+        )
     if not flags and not reason:
         raise ValueError(
             f"{name}: an always-on block has to say why (reason=...); "
@@ -111,7 +134,8 @@ def gated_urls(
         )
     mounted = bool(enabled) if enabled is not None else flags_on(settings, flags)
     SURFACE_REGISTRY[name] = SurfaceBlock(
-        name, flags, tuple(patterns), settings, sensitive, reason, mounted
+        name, flags, tuple(patterns), settings, sensitive, reason, mounted,
+        outside_canon.strip(),
     )
     return list(patterns) if mounted else []
 
@@ -146,6 +170,24 @@ def reload(urlconf: str | None = None) -> None:
 def mounted_names() -> frozenset[str]:
     """Names of the blocks currently mounted."""
     return frozenset(name for name, block in SURFACE_REGISTRY.items() if block.mounted)
+
+
+def outside_canon_patterns() -> dict[int, SurfaceBlock]:
+    """``{id(leaf URLPattern): block}`` for every mounted ``outside_canon`` block.
+
+    Keyed by object identity: ``include()`` and a path prefix wrap a block's
+    patterns in resolvers but never copy the leaf ``URLPattern`` objects, so
+    the ones the resolver serves are the ones registered here. The registry
+    holds a reference to each, so the ids stay valid while it does.
+    """
+    from stapel_core.django.urlsurvey import iter_url_patterns
+
+    exempt: dict[int, SurfaceBlock] = {}
+    for block in SURFACE_REGISTRY.values():
+        if block.mounted and block.outside_canon:
+            for _, pattern in iter_url_patterns(block.patterns):
+                exempt[id(pattern)] = block
+    return exempt
 
 
 @checks.register("stapel_surface")
