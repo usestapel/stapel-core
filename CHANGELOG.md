@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.104.0] — 2026-12-12
 
 minor: additive. No migration, no new error code; one new INFO check id.
 
