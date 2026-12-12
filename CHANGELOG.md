@@ -11,13 +11,19 @@ minor: additive. No migration, no new error code; one new INFO check id.
   `api/`/`swagger/`/`admin/`/`schema` sub-surfaces because a protocol fixes
   the path (an OAuth 2.1 authorisation server's `/o/...` and
   `/.well-known/oauth-authorization-server`). `stapel_core.mounts.E004`
-  skips exactly the leaf patterns of a mounted block that declares it; every
-  other route of the same module is still checked. The reason is stored on
-  `SurfaceBlock.outside_canon` in `SURFACE_REGISTRY`; a blank reason raises
-  `ValueError`, a non-string one `TypeError`.
-- `stapel_core.mounts.I001` (INFO, never fails a check run): one line per
-  exempted route, naming the module, the path, the block and its reason, so
-  the exemption stays visible in every `manage.py check`.
+  skips exactly the leaf patterns of a mounted block that declares it, per
+  pattern object, wherever that object is mounted: re-mounting the same
+  pattern objects elsewhere stays exempt, and I001 names the declaring block.
+  Every other route of the same module is still checked. A block holding
+  `include("<module>")` exempts every leaf of that module; declare it only on
+  blocks whose leaves all belong to the declaring library. The reason is
+  stored on `SurfaceBlock.outside_canon` in `SURFACE_REGISTRY`; a blank
+  reason raises `ValueError`, a non-string one `TypeError`.
+- `stapel_core.mounts.I001` (INFO; never fails a check run at the default
+  fail level or `--fail-level ERROR`/`WARNING`, `--fail-level INFO` would
+  fail on it): one line per exempted route, naming the module, the path, the
+  block and its reason, so the exemption stays visible in every
+  `manage.py check`.
 - `stapel_core.django.surface.outside_canon_patterns()`: the exempt leaf
   patterns of mounted blocks, keyed by object identity (`include()` and a
   path prefix wrap patterns in resolvers but never copy them).

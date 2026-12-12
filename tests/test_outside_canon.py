@@ -190,3 +190,40 @@ def test_a_hand_mounted_route_at_an_exempt_path_is_still_e004(urlconf):
     errors = [f for f in check_module_surface_containment()
               if f.id == E004_MODULE_OUTSIDE_CANON]
     assert len(errors) == 1 and "'o/authorize/'" in errors[0].msg
+
+
+def test_same_pattern_objects_in_a_second_undeclared_block_stay_exempt(urlconf):
+    """Documented: the exemption follows the pattern objects, wherever they
+    are mounted, and I001 names the declaring block."""
+    patterns = _oauth_patterns()
+    urlconf([
+        *gated_urls("oauthsrv.server", ("OAUTH_SERVER",), patterns,
+                    settings=ON, outside_canon=REASON),
+        path("again/", include(gated_urls("oauthsrv.again", ("OAUTH_SERVER",),
+                                          patterns, settings=ON))),
+    ])
+    findings = check_module_surface_containment()
+    assert _ids(findings) == [I001_DECLARED_OUTSIDE_CANON] * 4
+    assert all("'oauthsrv.server'" in f.msg for f in findings)
+
+
+def test_an_included_module_block_exempts_every_leaf_of_that_module(urlconf, monkeypatch):
+    """Documented reach: include("<module>") inside a declared block exempts
+    all of that module's leaves, another library's views included."""
+    inner = types.ModuleType("tests._outside_canon_whole_module")
+    inner.urlpatterns = [
+        *_oauth_patterns(),
+        path("foreign/page/", _owned_by("stapel_foreign.views")),
+    ]
+    monkeypatch.setitem(sys.modules, inner.__name__, inner)
+    import django.apps
+
+    apps = [SimpleNamespace(name="stapel_oauthsrv", label="oauthsrv"),
+            SimpleNamespace(name="stapel_foreign", label="foreign")]
+    monkeypatch.setattr(django.apps.apps, "get_app_configs", lambda: apps)
+    urlconf(gated_urls("oauthsrv.server", ("OAUTH_SERVER",),
+                       [path("", include(inner.__name__))],
+                       settings=ON, outside_canon=REASON))
+    findings = check_module_surface_containment()
+    assert _ids(findings) == [I001_DECLARED_OUTSIDE_CANON] * 3
+    assert any("'foreign'" in f.msg and "foreign/page/" in f.msg for f in findings)

@@ -3401,12 +3401,19 @@ The reason is required and non-blank (`ValueError`; non-string `TypeError`)
 and is stored as `SurfaceBlock.outside_canon` in `SURFACE_REGISTRY`. E004
 skips exactly the leaf `URLPattern` objects of a **mounted** block that
 declares it (`surface.outside_canon_patterns()`, keyed by object identity,
-which survives `include()` and any prefix); every other route of the module,
-including a hand-mounted one at the same path, is still checked. Each
-exempted route is listed as `stapel_core.mounts.I001` (INFO, never fails a
-run) with the module, the path, the block and the reason. An unmounted block
-exempts nothing and lists nothing. There is no view-level marker: the
-exemption belongs to the mount, not the view.
+which survives `include()` and any prefix). The exemption is per pattern
+object, wherever that object is mounted: re-mounting the same pattern objects
+elsewhere stays exempt, and I001 names the declaring block. Every other route
+of the module, including a different pattern object at the same path, is
+still checked. Mind the reach: a block holding `include("<module>")` exempts
+every leaf of that module, including another module's views inside it, so
+declare `outside_canon` only on blocks whose leaves all belong to the
+declaring library. Each exempted route is listed as
+`stapel_core.mounts.I001` (INFO) with the module, the path, the block and the
+reason; it never fails a check run at the default fail level or at
+`--fail-level ERROR`/`WARNING`, while `--fail-level INFO` would fail on it.
+An unmounted block exempts nothing and lists nothing. There is no view-level
+marker: the exemption is declared on the block, not on the view.
 
 **Module convention:** a stapel module never emits an absolute URL path —
 only `reverse()` / URL names / this registry. Settings that hold URL targets
