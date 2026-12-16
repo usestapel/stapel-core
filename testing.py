@@ -492,6 +492,31 @@ if _pytest is not None:
 
 
 # ---------------------------------------------------------------------------
+# The CDN untracked-write gate
+# ---------------------------------------------------------------------------
+#
+# ``QuerySet.update()`` / ``bulk_update()`` of a CdnRef* field writes refs with
+# no claim (stapel_core.django.cdn.claims). Production refuses that unless a
+# deployment set ``STAPEL_CDN_CLAIMS["UNTRACKED_WRITE"] = "warn"``; a suite
+# must refuse it whatever the settings say, or the guard is armed everywhere
+# except where the write path is exercised. Import into conftest.py:
+#
+#     from stapel_core.testing import cdn_untracked_write_gate  # noqa: F401
+#
+# Autouse: the import is the installation.
+
+if _pytest is not None:
+
+    @_pytest.fixture(autouse=True)
+    def cdn_untracked_write_gate() -> Iterator[None]:
+        """Make an untracked write of a CDN ref field raise in this suite."""
+        from stapel_core.django.cdn.claims import force_untracked_write_mode
+
+        with force_untracked_write_mode("error"):
+            yield
+
+
+# ---------------------------------------------------------------------------
 # Delegation context
 # ---------------------------------------------------------------------------
 #

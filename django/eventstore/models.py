@@ -17,6 +17,8 @@ from stapel_core.access.declaration import access  # light module — see outbox
 
 @access.ops  # append-only stream: hidden below HIGH, read-only in admin (AS-3)
 class EventRecord(models.Model):
+    CDN_EXEMPT_FIELDS = {"payload": "event log entry; the source entity holds the claim"}
+
     id = models.BigAutoField(primary_key=True)
     stream = models.CharField(max_length=255, db_index=True)
     ts = models.DateTimeField(db_index=True)

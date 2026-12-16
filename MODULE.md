@@ -3152,6 +3152,92 @@ until the author says which of the three it is.
 a field wrongly classified `never` passes green. What it removes is the field
 nobody ever classified.
 
+### CDN refs by construction — `CdnRefField` / `CdnRefListField` (`django/cdn/claims.py`)
+
+A model that stores a stapel-cdn ref must claim it, or the CDN's collector
+destroys the media `UNCLAIMED_TTL_HOURS` after upload. The claim belongs to
+the field type, not to the code that writes it:
+
+```python
+from stapel_core.django.cdn import CdnClaim, CdnRefField, CdnRefListField
+
+class Post(models.Model):
+    images = CdnRefListField(blank=True)                 # list[str]; item_key="key" for dicts
+    cover = CdnRefField(blank=True, default="")          # one ref, or a URL / named asset
+    cdn_claim = CdnClaim(
+        service="posts", entity_type="post",             # frozen identity: state it in a library
+        live=lambda p: p.status != "deleted",            # non-live claims nothing (soft delete)
+        watch=("status",),                               # non-ref fields live/extra_refs read
+        proof="tests/test_cdn_claims.py::test_post_media_survives_sweep",
+    )
+```
+
+- One claim per entity: the union of all `CdnRef*` fields (+ `extra_refs`),
+  key `<service>/<entity_type>/<entity_id>`; defaults app label / model name /
+  pk (`entity_id="user_id"` to keep an existing key). Only values shaped
+  `<kind>/<64 hex>` (`claims.CDN_HASH_REF_RE`) claim; URLs and named assets
+  are ignored, so a polymorphic column can be a ref field.
+- Covered by construction: `save()` (reads the STORED row, one query,
+  skipped for `update_fields` that touch no ref/`watch`/`entity_id` field),
+  delete (instance, queryset, cascade), `bulk_create`, fixtures. Published
+  after commit; a rollback publishes nothing; a failed publish never fails
+  the write (`cdn_claim_publish_failures_total`).
+- Every save RE-ASSERTS: it publishes `old = stored − new` and `new` = the
+  full current set, not a diff. Two writers on stale baselines therefore
+  cannot leave a held ref unclaimed: whoever commits last claims what its
+  row holds (`tests/test_cdn_claims_race_postgres.py`).
+- Refused: `QuerySet.update` / `bulk_update` of a ref field, of a `watch`
+  field or of the `entity_id` field raise `UntrackedCdnRefWrite`
+  (`STAPEL_CDN_CLAIMS["UNTRACKED_WRITE"]`) — a restore through `update()`
+  would revive refs nobody claims. Use `claims.update(qs, **values)` /
+  `claims.bulk_update(objs, fields)`. `watch`/`entity_id` fields are guarded
+  by swapping the field instance's class for a same-named subclass, so
+  `deconstruct()` and migrations are unchanged. Exception: any write
+  to a relation made by a deletion's collector (`SET_NULL`, `SET_DEFAULT`,
+  `SET(...)`) is allowed whatever the value — it cannot be routed elsewhere
+  and can only leave a stale claim (a leak the reconcile re-asserts; named
+  residual). A relation written by `update()` outside a deletion still raises.
+  Unbound clones of the guarded fields pickle as the base class.
+- Multi-table inheritance: a child of a holder is its own claim identity
+  (`<app>/<child>/<pk>`), and a write through the parent model claims the
+  same refs under the parent's key. Two keys hold the refs; dropping a ref
+  through one leaves the other's claim — a leak, never a loss.
+  A `watch` / `entity_id` field that lives on an MTI PARENT is reported by
+  **E005**: the child's `.update()` of it writes the parent table through the
+  parent's queryset, which the child's claim cannot guard. Declare the claim
+  on the parent, or watch a field of the child (a primary key is fine).
+- Not seen at runtime: `F()` updates, raw SQL, another process, historical
+  models in data migrations (end those with `claims.resync(Model)`).
+  `manage.py cdn_claims_sync` re-asserts claims additively and idempotently
+  (measured `added` / `unresolved` through `cdn.refs_sync`; `--since 72h`,
+  `--dry-run` (always unmeasured), `--json`).
+  `cdn.tasks.get_cdn_claims_beat_schedule()` ships two entries: daily
+  `--since 72h`, and a weekly full scan — `--since` filters on `auto_now`,
+  which `F()` updates and raw SQL never bump. `stapel_core.cdn.W001` warns
+  in a beat process with claim models when either entry is missing.
+  `manage.py cdn_claims_audit [--sample 500]` finds refs held in other columns.
+- Boot checks (non-silenceable, tag `stapel_cdn`): **E003** a column named in
+  `claims.MEDIA_FIELD_NAMES` that is a plain Char/Text/JSON field — WARNING by
+  default in this release, `STAPEL_CDN_CLAIMS["E003_LEVEL"] = "error"` to gate
+  on it (exempt with
+  `CDN_EXEMPT_FIELDS = {"image": "reason"}` on the model or
+  `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]`); **E004** two models with one claim
+  identity; **E005** a broken `cdn_claim`; **E006** `Model.save_base` was
+  replaced after the guard captured it (the guard reads that frame off the
+  stack; a wrapped or patched `save_base` makes every save look untracked).
+- Cost of the re-assert: one `cdn.refs_sync` event per save of a holder that
+  has refs (not per field; a holder with none publishes nothing), plus the one
+  stored-row read. In a monolith (the Function resolves in-process) the media
+  side takes `SELECT ... FOR UPDATE` on the media rows it touches inside the
+  event, so hot holders sharing media serialise on those rows briefly. Use
+  `update_fields` that touch no ref/`watch`/`entity_id` field to skip both.
+- Historical models (migrations) inherit the guarded field classes harmlessly:
+  they are not registered, so nothing is guarded or published for them.
+- `CdnImageField` / `CdnImageListField` are typed subclasses: they claim too,
+  and keep E001/E002, their validation and their `deconstruct()`.
+- Test suites import `stapel_core.testing.cdn_untracked_write_gate` (autouse)
+  so the guard is `error` whatever the settings say.
+
 ### Signals (`signals.py`)
 
 In-process seams for host projects (analytics, cache warm-up,
@@ -3175,6 +3261,8 @@ delivery guarantees; cross-module facts still go through comm Actions.
 | `generate_error_docs [--lang X] [--out docs]` | Human-readable `docs/errors.<lang>.md` reference (i18n-shipping.md §4) |
 | `check_flows [--allow SUBSTRING]` | CI gate: flow documentation completeness |
 | `staff_group`, `reset_sequences` | Staff group fixture management; DB sequence reset |
+| `cdn_claims_sync [--app L] [--model app.M] [--since 72h] [--limit N] [--dry-run] [--json] [--fail-on-unresolved]` | Re-assert every CDN claim additively (the reconcile and the backfill); measured through `cdn.refs_sync` when reachable |
+| `cdn_claims_audit [--sample 500] [--json]` | Report CDN refs held in columns that are not `CdnRef*` fields; exit 1 on a hit |
 | `run_seeds [--list]` | Run the idempotent seed commands named in `settings.STAPEL_SEEDS`, in order (0.95.0). Unknown names fail before any seed runs; a failing seed is named. The generated `bootstrap.sh` calls it as an `optional "seeds"` step |
 
 ### Common Django settings (`django/settings.py`)

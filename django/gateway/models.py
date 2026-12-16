@@ -35,6 +35,8 @@ class ScopeToken(models.Model):
 
 @access.ops  # confirmation queue: resolved via comm functions, read-only in admin
 class PendingAction(models.Model):
+    CDN_EXEMPT_FIELDS = {"args": "arguments of a pending call; the target entity holds the claim"}
+
     STATUS_PENDING = "pending"
     STATUS_EXECUTED = "executed"
     STATUS_FAILED = "failed"

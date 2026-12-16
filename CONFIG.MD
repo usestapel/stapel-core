@@ -117,6 +117,16 @@ Never read from the environment: which header is trusted for the client IP is a 
 |-----|--------|---------|----------|---------|
 | TRUSTED_PROXY_HEADER | settings | META key of a client-IP header the edge proxy overwrites on every request (e.g. `HTTP_X_REAL_IP`); `client_ip()` takes its first hop. Empty = `REMOTE_ADDR` only. | no | |
 
+### CDN claims (source: settings, `STAPEL_CDN_CLAIMS`)
+
+The claim mechanism of `CdnRefField` / `CdnRefListField` (`django/cdn/claims.py`). `UNTRACKED_WRITE` and `E003_LEVEL` are read from the environment as `STAPEL_CDN_CLAIMS_<KEY>`; `EXEMPT_FIELDS` is a dict and settings-only.
+
+| Key | Source | Purpose | Required | Default |
+|-----|--------|---------|----------|---------|
+| UNTRACKED_WRITE | settings | What `QuerySet.update()` / `bulk_update()` of a ref field does: `error` raises `UntrackedCdnRefWrite`, `warn` logs and writes without a claim. Test suites that import `stapel_core.testing.cdn_untracked_write_gate` always get `error`. | no | error |
+| E003_LEVEL | settings | Severity of `stapel_core.cdn.E003`: `warn` (default in this release) or `error`. Non-silenceable either way; the default becomes `error` once the holder libraries adopt `CdnRef*` fields. | no | warn |
+| EXEMPT_FIELDS | settings | `{"app_label.ModelName.field": "reason"}` for media-named columns of models the project cannot edit; read by `stapel_core.cdn.E003` and `cdn_claims_audit`. An empty reason exempts nothing. | no | {} |
+
 ### Sitemap aggregator (source: settings, `STAPEL_SITEMAP`)
 
 Each key is read from the environment only as `STAPEL_SITEMAP_<KEY>` (`STAPEL_SITEMAP_ORIGIN`, `STAPEL_SITEMAP_CACHE_TTL`, …); the bare key name is never read. A blank value means the default. `PROVIDERS` is a dict and is refused from the environment (`stapel_core.conf.E002`); set it in the settings dict.

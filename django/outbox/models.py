@@ -14,6 +14,10 @@ from stapel_core.access.declaration import access
 
 @access.ops  # delivery journal: hidden below HIGH, read-only in admin (AS-3)
 class OutboxEvent(models.Model):
+    # A queued event carries the refs of the entity it describes; the entity
+    # holds the claim.
+    CDN_EXEMPT_FIELDS = {"event_json": "serialized event in transit; the source entity holds the claim"}
+
     topic = models.CharField(max_length=255, db_index=True)
     event_json = models.TextField(help_text="Serialized stapel_core.bus.Event")
     created_at = models.DateTimeField(auto_now_add=True)
