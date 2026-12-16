@@ -226,6 +226,106 @@ class TestTheRowIsStillWrittenBySave:
         assert user._state.db == "default"
 
 
+@pytest.mark.django_db
+class TestInsideTheCallersTransaction:
+    @override_settings(**CONSUMER)
+    def test_event_loser_inside_an_outer_atomic_leaves_it_usable(self):
+        from django.db import transaction
+
+        User = get_user_model()
+        uid = str(uuid.uuid4())
+        User.objects.create_user(pk=uid, username="winner")
+
+        statements = Statements()
+        with connection.execute_wrapper(statements), transaction.atomic():
+            user = create_shadow_row(uid, {"username": "loser"})
+            assert User.objects.filter(pk=uid).count() == 1
+
+        assert statements.failed == []
+        assert statements.inserts == []
+        assert user.username == "winner"
+
+
+class ReadsFromReplica:
+    """Reads of the user table go to a replica that never caught up."""
+
+    def db_for_read(self, model, **hints):
+        return "replica" if model._meta.db_table == "users" else None
+
+    def db_for_write(self, model, **hints):
+        return "default"
+
+    def allow_relation(self, *args, **kwargs):
+        return True
+
+    def allow_migrate(self, db, app_label, **hints):
+        return None
+
+
+@pytest.mark.django_db(databases=["default", "replica"])
+class TestALaggingReadReplica:
+    def test_token_loser_checks_the_write_alias_and_applies_its_claims(
+        self, identity_conflict_mode
+    ):
+        User = get_user_model()
+        uid = uuid.uuid4()
+        User.objects.db_manager("default").create_user(
+            pk=uid, username="racer", email="stale@example.com"
+        )
+        assert not User.objects.using("replica").filter(pk=uid).exists()
+
+        primary, replica = Statements(), Statements()
+        with override_settings(DATABASE_ROUTERS=[ReadsFromReplica()], **CONSUMER):
+            with connections["default"].execute_wrapper(primary), \
+                    connections["replica"].execute_wrapper(replica):
+                user = get_or_create_user_from_jwt(
+                    _claim(uid, "racer", email="fresh@example.com")
+                )
+
+        assert primary.failed == [] and replica.failed == []
+        assert primary.inserts == []
+        assert user is not None and str(user.pk) == str(uid)
+        stored = User.objects.using("default").get(pk=uid)
+        assert stored.email == "fresh@example.com"
+        assert User.objects.using("default").count() == 1
+
+
+@pytest.mark.django_db
+class TestTheRekeyRecreate:
+    @override_settings(STAPEL_JWT_SHADOW_IDENTITY_CONFLICT="rekey", **CONSUMER)
+    def test_a_row_landing_before_the_recreate_stops_it_before_the_delete(self):
+        """``rekey`` deletes the row holding the token's email and creates
+        the row under the token's id. When that id's row lands in between,
+        nothing is deleted and no INSERT is sent on the id."""
+        User = get_user_model()
+        uid, old_pk = uuid.uuid4(), uuid.uuid4()
+        User.objects.create_user(pk=old_pk, username="holder", email="holder@example.com")
+        table = User._meta.db_table
+        landed = {}
+
+        class LandOnEmailLookup(Statements):
+            def __call__(self, execute, sql, params, many, context):
+                result = super().__call__(execute, sql, params, many, context)
+                if (not landed and sql.lstrip().upper().startswith("SELECT")
+                        and f'"{table}"."email" =' in sql):
+                    landed["row"] = User.objects.create_user(pk=uid, username="landed")
+                return result
+
+        statements = LandOnEmailLookup()
+        with connection.execute_wrapper(statements):
+            user = get_or_create_user_from_jwt(
+                _claim(uid, "holder", email="holder@example.com")
+            )
+
+        assert landed, "the competing row never landed: the test saw nothing"
+        on_the_id = [f for f in statements.failed
+                     if "users.id" in f[1] or "users_pkey" in f[1]]
+        assert on_the_id == []
+        assert user is None
+        assert User.objects.filter(pk=old_pk, username="holder").exists()
+        assert User.objects.filter(pk=uid, username="landed").exists()
+
+
 class TestTheLockKey:
     """The event path gets the id as text, the token path as a claim; both
     must take the same lock or a race between them is not serialised."""
@@ -361,3 +461,82 @@ class TestConcurrentFirstSight:
             ])
 
         self._assert_one_clean_row(uid, results, errors, recorders)
+
+    def test_two_event_consumers_inside_outer_transactions(self):
+        """The lock lives until the caller's transaction ends: the loser waits
+        for the winner's COMMIT, then finds the row."""
+        import time
+
+        from django.db import transaction
+
+        uid = str(uuid.uuid4())
+
+        def consume():
+            with transaction.atomic():
+                user = ensure_shadow_user(uid, {"username": "outer"})
+                time.sleep(0.2)
+                assert get_user_model().objects.filter(pk=uid).count() == 1
+            return user
+
+        with override_settings(**CONSUMER):
+            results, errors, recorders = _race([consume, consume])
+
+        self._assert_one_clean_row(uid, results, errors, recorders)
+
+
+@requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_repeatable_read_loser_still_sends_the_refused_insert():
+    """Known limitation, pinned: under REPEATABLE READ the loser's snapshot
+    is taken before it waits, so after the lock it still sees no row, sends
+    its INSERT and loses on the primary key, as before the lock existed. The
+    caller's transaction stays usable; the event is refused (``None``)."""
+    from django.db import transaction
+
+    uid = str(uuid.uuid4())
+    snapshot_taken, winner_done = threading.Event(), threading.Event()
+    state: dict = {}
+    errors: list = []
+    loser_statements = Statements()
+
+    def loser():
+        try:
+            with connection.execute_wrapper(loser_statements), transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                state["before"] = get_user_model().objects.filter(pk=uid).exists()
+                snapshot_taken.set()
+                winner_done.wait(timeout=10)
+                state["result"] = ensure_shadow_user(uid, {"username": "late"})
+                state["usable"] = get_user_model().objects.count() >= 0
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            connections.close_all()
+
+    def winner():
+        try:
+            snapshot_taken.wait(timeout=10)
+            state["winner"] = ensure_shadow_user(uid, {"username": "early"})
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            winner_done.set()
+            connections.close_all()
+
+    with override_settings(**CONSUMER):
+        threads = [threading.Thread(target=loser), threading.Thread(target=winner)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+    assert not errors, errors
+    assert state["before"] is False
+    assert state["winner"] is not None
+    assert state["result"] is None
+    assert state["usable"] is True
+    assert [f[1].split("\n")[0] for f in loser_statements.failed] == [
+        'IntegrityError: duplicate key value violates unique constraint "users_pkey"'
+    ]
+    assert get_user_model().objects.get(pk=uid).username == "early"

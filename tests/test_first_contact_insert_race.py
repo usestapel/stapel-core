@@ -162,6 +162,10 @@ class TestLosingInsert:
                 def filter(*args, **kwargs):
                     return User.objects.filter(*args, **kwargs)
 
+                @staticmethod
+                def db_manager(using):
+                    return User.objects.db_manager(using)
+
         monkeypatch.setattr(
             "stapel_core.django.jwt.utils._get_user_model", lambda: Colliding
         )

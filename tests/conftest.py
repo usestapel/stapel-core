@@ -28,6 +28,16 @@ configure_django(
     },
 )
 
+from django.conf import settings as _settings  # noqa: E402
+from django.db import connections as _connections  # noqa: E402
+
+# A second, separate database for multi-database tests (a read replica that
+# never caught up). Created only for tests that list it in ``databases``.
+_settings.DATABASES.setdefault(
+    "replica", {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
+)
+_connections.settings = _connections.configure_settings(_settings.DATABASES)
+
 import pytest  # noqa: E402
 from stapel_core.bus import reset_bus  # noqa: E402
 

@@ -117,14 +117,20 @@ def _shadow_row_absent_locked(manager, uid, using: str) -> bool:
     """Is there still no row under *uid*? Asked under the INSERT lock.
 
     Call it inside ``transaction.atomic(using=using)``, right before the
-    INSERT, and insert only on ``True``. On PostgreSQL it first takes a
-    transaction-level advisory lock keyed on the id, so a concurrent writer of
-    the same id waits until this transaction ends and then finds the row: the
-    loser of a first-sight race sends no INSERT, and the server logs no unique
-    violation. The row is still written by ``save()``, so the model's
-    ``save()`` and its ``pre_save``/``post_save`` receivers run as before. On
-    other backends only the re-check runs; a writer that does not take the
-    lock still loses on the primary key, which every caller handles.
+    INSERT, and insert only on ``True``. *using* is the alias the INSERT is
+    written to; the re-check reads the same alias, never a read replica. On
+    PostgreSQL it first takes a transaction-level advisory lock keyed on the
+    id, so a concurrent writer of the same id waits until this transaction
+    ends and then finds the row: the loser of a first-sight race sends no
+    INSERT, and the server logs no unique violation. The row is still written
+    by ``save()``, so the model's ``save()`` override and the host's
+    ``pre_save``/``post_save`` receivers run as before.
+
+    Limits: on other backends only the re-check runs. A writer that does not
+    take the lock still loses on the primary key, which every caller
+    handles. Under REPEATABLE READ or SERIALIZABLE the caller's snapshot
+    predates the wait, so the re-check cannot see the winner's row and the
+    INSERT is sent and refused exactly as without the lock.
     """
     from django.db import connections
 
@@ -135,7 +141,7 @@ def _shadow_row_absent_locked(manager, uid, using: str) -> bool:
                 "SELECT pg_advisory_xact_lock(%s, %s)",
                 [_INSERT_LOCK_CLASS, _insert_lock_key(uid)],
             )
-    return not manager.filter(pk=uid).exists()
+    return not manager.db_manager(using).filter(pk=uid).exists()
 
 
 def _create_users_from_token() -> bool:
