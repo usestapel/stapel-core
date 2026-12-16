@@ -62,6 +62,16 @@ release, E004/E005 at ERROR).
 - `UntrackedCdnRefWrite` applies only to `CdnRef*` fields, i.e. to models that
   declare one (including the typed `CdnImage*` subclasses); plain
   Char/JSON media columns are not guarded.
+## [0.104.1] — 2026-12-16
+
+patch (0.104.1): fix. No migration, no new error code.
+
+- Fixed: `stapel_core.mounts.E004` ignored `gated_urls(..., outside_canon=...)`
+  when its check ran before anything had imported the URLconf (Django does not
+  fix the order of checks; observed on Python 3.14): the blocks register when
+  the URLconf is imported, and the check read the registry first. A declared
+  exemption was reported as an error in a fresh `manage.py check` / `migrate`.
+  The check now walks the URLconf before reading the registry.
 
 ## [0.104.0] — 2026-12-12
 

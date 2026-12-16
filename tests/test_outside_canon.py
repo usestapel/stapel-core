@@ -227,3 +227,34 @@ def test_an_included_module_block_exempts_every_leaf_of_that_module(urlconf, mon
     findings = check_module_surface_containment()
     assert _ids(findings) == [I001_DECLARED_OUTSIDE_CANON] * 3
     assert any("'foreign'" in f.msg and "foreign/page/" in f.msg for f in findings)
+
+
+def test_the_exemption_holds_when_this_check_is_the_first_to_load_the_urlconf(
+    tmp_path, monkeypatch, settings
+):
+    """Django does not fix the order of checks. A URLconf registers its blocks
+    when it is first imported; this check must not read the registry before
+    that import (the exemption was lost whenever it ran first)."""
+    from django.urls import clear_url_caches
+
+    name = f"_outside_canon_lazy_urls_{next(_counter)}"
+    (tmp_path / f"{name}.py").write_text(
+        "from types import SimpleNamespace\n"
+        "from django.http import HttpResponse\n"
+        "from django.urls import path\n"
+        "from stapel_core.django.surface import gated_urls\n"
+        "def view(request):\n    return HttpResponse('ok')\n"
+        "view.__module__ = 'stapel_oauthsrv.views'\n"
+        "urlpatterns = gated_urls('oauthsrv.server', ('OAUTH_SERVER',),\n"
+        "    [path('o/authorize/', view)], settings=SimpleNamespace(OAUTH_SERVER=True),\n"
+        f"    outside_canon={REASON!r})\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    settings.ROOT_URLCONF = name
+    clear_url_caches()
+    try:
+        assert not SURFACE_REGISTRY
+        assert _ids(check_module_surface_containment()) == [I001_DECLARED_OUTSIDE_CANON]
+    finally:
+        clear_url_caches()
+        sys.modules.pop(name, None)
