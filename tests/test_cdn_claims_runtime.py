@@ -733,6 +733,7 @@ def test_sync_dry_run_and_apply_count_equal(cdn):
         d, a = _model_row(dry, model), _model_row(applied, model)
         assert dry["measured"] is False and d["added"] is None and d["unresolved"] is None
         assert dry["totals"]["added"] is None
+        assert dry["totals"]["measured"] is False
         assert (d["scanned"], d["claims"], d["refs"]) == (a["scanned"], a["claims"], a["refs"])
         assert a["claims"] == {ClaimList: 2, ClaimSoft: 0}[model]  # not live: claims nothing
 
@@ -741,6 +742,7 @@ def test_sync_repairs_missing_claims_and_second_run_adds_nothing(cdn):
     _seed_unclaimed()
     first = _sync("--model", "users.ClaimList")
     assert first["measured"] is True
+    assert first["totals"]["measured"] is True
     assert first["totals"]["added"] == 6  # 2 rows x {A, B, C}
     second = _sync("--model", "users.ClaimList")
     assert second["totals"]["added"] == 0
@@ -791,6 +793,7 @@ def test_sync_falls_back_to_the_bus_unmeasured(tables, monkeypatch):
     finally:
         unsubscribe_in_process(get_ref_sync_topic(), consumer)
     assert report["measured"] is False
+    assert report["totals"]["measured"] is False
     assert report["totals"]["added"] is None
     assert report["totals"]["published"] == 1
     assert [p["new_hashes"] for p in seen] == [[A]]

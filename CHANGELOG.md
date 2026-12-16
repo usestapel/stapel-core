@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.105.2] — 2026-12-16
+
+patch (0.105.2): `cdn_claims_sync --json` `totals` carries `measured`.
+
+### Fixed
+
+- `manage.py cdn_claims_sync --json`: `totals` now has `measured` (true only
+  when every model run was measured, same value as the top-level key), so a
+  consumer reading `totals` alone can tell `added: null` from `added: 0`.
+
 ## [0.105.1] — 2026-12-16
 
 patch (0.105.1): CDN claim publishing never fails or raises from a write.
