@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.105.1] — 2026-12-16
 
-patch: CDN claim publishing never fails or raises from a write.
+patch (0.105.1): CDN claim publishing never fails or raises from a write.
 
 ### Fixed
 
