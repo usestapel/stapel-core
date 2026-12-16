@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.105.0] — 2026-12-16
 
-minor: CDN refs by construction. No migration in core; **behaviour change**
+minor (0.105.0): CDN refs by construction. No migration in core; **behaviour change**
 for any model declaring `CdnImageField` / `CdnImageListField` (they now claim
 and are guarded), and new non-silenceable boot checks (E003 at WARNING in this
 release, E004/E005 at ERROR).
