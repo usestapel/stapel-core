@@ -188,10 +188,13 @@ def check_module_surface_containment(app_configs=None, **kwargs):
     from stapel_core.django.surface import outside_canon_patterns
     from stapel_core.django.urlsurvey import iter_surface, path_segments
 
+    # Walk first: importing the URLconf is what registers the blocks, and
+    # the order of Django's checks is not fixed.
+    surface = list(iter_surface())
     exempt = outside_canon_patterns()
     findings = []
     seen = set()
-    for entry in iter_surface():
+    for entry in surface:
         app_label = entry.app_label
         if app_label is None:
             continue

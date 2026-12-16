@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+patch: fix. No migration, no new error code.
+
+- Fixed: `stapel_core.mounts.E004` ignored `gated_urls(..., outside_canon=...)`
+  when its check ran before anything had imported the URLconf (Django does not
+  fix the order of checks; observed on Python 3.14): the blocks register when
+  the URLconf is imported, and the check read the registry first. A declared
+  exemption was reported as an error in a fresh `manage.py check` / `migrate`.
+  The check now walks the URLconf before reading the registry.
+
 ## [0.104.0] — 2026-12-12
 
 minor: additive. No migration, no new error code; one new INFO check id.
