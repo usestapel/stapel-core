@@ -1073,3 +1073,33 @@ def test_save_base_code_is_the_one_the_guard_captured():
     from django.db.models.base import Model
 
     assert Model.save_base.__code__ is claims._SAVE_BASE_CODE
+
+
+def test_raising_publisher_never_fails_the_write_nor_later_callbacks(cdn, monkeypatch, caplog):
+    counted = []
+    from stapel_core.observability import metrics
+
+    monkeypatch.setattr(
+        metrics, "counter", lambda name, *a, **kw: counted.append((name, kw.get("labels")))
+    )
+
+    def boom(payload):
+        raise RuntimeError("cdn is down")
+
+    monkeypatch.setitem(function_registry._providers, "cdn.refs_sync", boom)
+    monkeypatch.setattr(
+        "stapel_core.django.cdn.ref_sync.sync_cdn_refs",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("publisher raised")),
+    )
+    ran = []
+    with caplog.at_level(logging.ERROR, logger=claims.logger.name):
+        with transaction.atomic():
+            obj = ClaimList.objects.create(images=[A])
+            transaction.on_commit(lambda: ran.append("next"))
+    assert ClaimList.objects.filter(pk=obj.pk).exists()
+    assert ran == ["next"]
+    assert counted == [
+        ("cdn_claim_publish_failures_total", {"service": "users", "entity_type": "claimlist"})
+    ]
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and str(obj.pk) in errors[0].getMessage()

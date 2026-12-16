@@ -444,6 +444,23 @@ def _publish(key: tuple[str, str, str], old: frozenset, new: frozenset):
     return result
 
 
+def _publish_guarded(key, old: frozenset, new: frozenset) -> None:
+    """``_publish`` that never raises: a claim never fails a committed write.
+
+    A publisher exception is counted and logged at ERROR; the row stays
+    committed and ``cdn_claims_sync`` repairs the claim.
+    """
+    try:
+        _publish(key, old, new)
+    except Exception:
+        _count_failure(key[0], key[1])
+        logger.error(
+            "cdn claims: publishing the claim for %s/%s/%s failed; "
+            "left to cdn_claims_sync",
+            *key, exc_info=True,
+        )
+
+
 def _count_failure(service: str, entity_type: str) -> None:
     try:
         from stapel_core.observability import metrics
@@ -480,7 +497,9 @@ def _schedule(using, old_key, old_refs, new_key, new_refs) -> None:
             events.append((new_key, frozenset(), new_refs))
     for key, old, new in events:
         transaction.on_commit(
-            lambda key=key, old=old, new=new: _publish(key, old, new), using=using
+            lambda key=key, old=old, new=new: _publish_guarded(key, old, new),
+            using=using,
+            robust=True,
         )
 
 
@@ -601,7 +620,7 @@ def field_pre_save(field, instance) -> None:
             return
         refs = claim_refs(instance)
         if refs:
-            _publish(claim_key(instance), frozenset(), refs)
+            _publish_guarded(claim_key(instance), frozenset(), refs)
 
     if transaction.get_connection(using).in_atomic_block:
         transaction.on_commit(_claim_inserted, using=using, robust=True)

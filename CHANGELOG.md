@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+patch: CDN claim publishing never fails or raises from a write.
+
+### Fixed
+
+- `stapel_core.django.cdn.claims`: the on-commit claim publish ran in a
+  non-robust `transaction.on_commit` hook, so a publisher exception left the
+  write committed, propagated to the caller and made Django skip the remaining
+  on-commit callbacks (e.g. outbox dispatch). It is now `robust=True`, and a
+  raising publisher is counted in `cdn_claim_publish_failures_total` and
+  logged at ERROR with the claim key (service/entity_type/pk); the claim is
+  repaired by `cdn_claims_sync`.
+
 ## [0.105.0] — 2026-12-16
 
 minor (0.105.0): CDN refs by construction. No migration in core; **behaviour change**
