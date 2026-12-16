@@ -62,6 +62,33 @@ for a surface axis) and fails `manage.py check`, which blocks
 Fix the value, or parse the environment in the settings module with
 `stapel_core.conf.env_bool`.
 
+## [0.105.3] - 2026-12-17
+
+### Fixed
+
+- Shadow user rows: the loser of a first-sight race no longer sends an INSERT
+  the server refuses. `create_shadow_row` / `ensure_shadow_user` and the JWT
+  first-sight mirror (`get_or_create_user_from_jwt`, both identity-conflict
+  modes, and the `rekey` delete-and-recreate) take a transaction-level
+  advisory lock on the user id (PostgreSQL) and re-read the row inside the
+  INSERT's savepoint; a concurrent writer of the same id waits, finds the row
+  and takes the existing loser path (the event path returns the row
+  untouched, the token path applies its claims; the `rekey` recreate stops
+  before its DELETE). Two consumers of the same registration event therefore
+  no longer log `duplicate key value violates unique constraint "users_pkey"`
+  at ERROR. The token path locks, re-checks and re-reads on the alias the row
+  is written to (`router.db_for_write`), never on a read replica.
+  The row is still written by `Model.save()` rather than `INSERT ... ON
+  CONFLICT DO NOTHING`, because a bulk INSERT would skip the overridden
+  `AbstractStapelUser.save()` (phone normalisation, NULL instead of empty
+  email/phone, unusable password and default username) and the `pre_save` /
+  `post_save` receivers hosts add on the user model.
+  Limits: other backends only get the re-check; a writer that does not take
+  the lock still loses on the primary key, handled as before; under
+  REPEATABLE READ or SERIALIZABLE the caller's snapshot predates the wait, so
+  the loser still sends the refused INSERT (unchanged behaviour, pinned by a
+  test).
+
 ## [0.105.2] — 2026-12-16
 
 patch (0.105.2): `cdn_claims_sync --json` `totals` carries `measured`.

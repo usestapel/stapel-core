@@ -508,6 +508,7 @@ class TestGetOrCreateUserFromJWT:
     def _fake_model(self):
         fake = MagicMock()
         fake.DoesNotExist = type("DoesNotExist", (Exception,), {})
+        fake.objects.db_manager.return_value = fake.objects
         return fake
 
     def test_existing_user_with_same_pk_returned_directly(self):

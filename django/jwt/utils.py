@@ -377,6 +377,32 @@ class ShadowUserConflict(IntegrityError):
     """
 
 
+class _ShadowRowPresent(IntegrityError):
+    """The row appeared before this token's INSERT was sent.
+
+    Raised inside the INSERT's savepoint, nothing sent, so that the loser
+    takes the same path a primary-key collision takes: the row is re-read and
+    this token's claims are applied to it. It never leaves this module.
+    """
+
+
+def _token_write_alias() -> str:
+    """The alias the user row is written to, and so locked and re-read on."""
+    from django.contrib.auth import get_user_model
+    from django.db import router
+
+    return router.db_for_write(get_user_model())
+
+
+def _lock_token_insert(User, pk, using: str) -> None:
+    """Take the shadow INSERT lock for *pk* on *using*; raise when its row
+    exists there."""
+    from stapel_core.django.users.shadow import _shadow_row_absent_locked
+
+    if not _shadow_row_absent_locked(User.objects, pk, using):
+        raise _ShadowRowPresent(f"shadow row for {pk} is already present")
+
+
 def _apply_jwt_fields(user, user_data: Dict[str, Any], phone=None):
     """Apply optional JWT fields (is_anonymous, auth_type, phone) to user."""
     if hasattr(user, "is_anonymous") and "is_anonymous" in user_data:
@@ -834,7 +860,9 @@ def _insert_token_row(User, pk, user_data, *, email, username, phone):
     """INSERT the row with every claim in ONE savepoint, so a collision on
     any column (a phone under a host unique index included) leaves nothing
     behind and is seen by the conflict handler."""
-    with transaction.atomic():
+    alias = _token_write_alias()
+    with transaction.atomic(using=alias):
+        _lock_token_insert(User, pk, alias)
         user = User.objects.create_user(
             pk=pk,
             email=email,
@@ -1035,9 +1063,11 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
                     return None
             collision = None
             user = None
+            alias = _token_write_alias()
             try:
                 if legacy:
-                    with transaction.atomic():
+                    with transaction.atomic(using=alias):
+                        _lock_token_insert(User, pk, alias)
                         user = User.objects.create_user(
                             pk=pk,
                             email=email,
@@ -1077,7 +1107,7 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
                 # payload never carries privileges, see
                 # stapel_core.django.users.shadow). Returning the winner's
                 # row raw dropped those claims for that whole request.
-                raced = User.objects.filter(pk=pk).first()
+                raced = User.objects.db_manager(alias).filter(pk=pk).first()
                 if raced is not None:
                     logger.info(
                         "Shadow row for %s was created concurrently; "
@@ -1147,7 +1177,8 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
                 # writing a fleet-wide deletion tombstone: this row is being
                 # re-keyed, and the account at the issuer is alive — it is the
                 # account being re-created in the next statement.
-                with transaction.atomic(), shadow_rekey(old_pk):
+                with transaction.atomic(using=alias), shadow_rekey(old_pk):
+                    _lock_token_insert(User, pk, alias)
                     User.objects.filter(pk=old_pk).delete()
                     user = User.objects.create_user(
                         pk=pk,
