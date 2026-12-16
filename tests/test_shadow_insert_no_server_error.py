@@ -226,6 +226,61 @@ class TestTheRowIsStillWrittenBySave:
         assert user._state.db == "default"
 
 
+class TestTheLockKey:
+    """The event path gets the id as text, the token path as a claim; both
+    must take the same lock or a race between them is not serialised."""
+
+    def test_every_spelling_of_one_id_takes_one_key(self):
+        from stapel_core.django.users.shadow import _insert_lock_key
+
+        uid = uuid.uuid4()
+        keys = {
+            _insert_lock_key(uid),
+            _insert_lock_key(str(uid)),
+            _insert_lock_key(str(uid).upper()),
+            _insert_lock_key(f" {uid.hex} "),
+        }
+        assert len(keys) == 1
+        assert -(2**31) <= keys.pop() < 2**31
+        assert _insert_lock_key(uid) != _insert_lock_key(uuid.uuid4())
+        assert _insert_lock_key("42") == _insert_lock_key(42)
+
+    @pytest.mark.django_db
+    def test_postgresql_takes_the_advisory_lock_before_the_re_read(self, monkeypatch):
+        from stapel_core.django.users import shadow
+
+        sent = []
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, params):
+                sent.append((sql, list(params)))
+
+        class Postgres:
+            vendor = "postgresql"
+
+            def cursor(self):
+                return Cursor()
+
+        monkeypatch.setattr("django.db.connections", {"default": Postgres()})
+        uid = str(uuid.uuid4())
+
+        absent = shadow._shadow_row_absent_locked(
+            get_user_model().objects, uid, "default"
+        )
+
+        assert absent is True
+        assert sent == [(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            [shadow._INSERT_LOCK_CLASS, shadow._insert_lock_key(uid)],
+        )]
+
+
 def _race(targets):
     """Run *targets* on their own threads and connections, each behind the
     shared barrier. Returns ``(results, errors, statements)`` in order."""
