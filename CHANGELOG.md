@@ -4,37 +4,45 @@
 
 ### Security
 
-- `stapel_core.django.surface`: a surface axis holding a string no longer
-  mounts its URL block. `flags_on` read each flag with `bool(...)`, so a
-  host that forwarded an environment variable into its `STAPEL_<MOD>` dict
-  or a flat setting (`"AUTH_PASSWORD_LOGIN": os.environ.get(...)`) mounted
-  the surface for `"false"`, `"0"`, `"off"` or any other non-empty word, the
-  opposite of what the operator wrote, and the capabilities answers built on
-  `flags_on` reported it on. An env-open key declared without a bool default
-  had the same hole. `AppSettings`' own environment step was not affected: a
-  bool-declared key is already parsed (`parse_bool_word`, E004), and the
-  sibling libraries declare their axes `no_env`.
-  - New `axis_value(value)` / `axis_on(settings, flag)`: the one reading of
-    an axis. Accepted: `True`/`False`, `None` (off), `0`/`1`, and the words
-    `1/true/yes/on`, `0/false/no/off` (case- and space-insensitive).
-    Anything else, a blank string included, reads as **off** (fail closed).
-    `flags_on` goes through it.
-  - New system check `stapel_core.surface.E002` (ERROR): a registered flag
-    holds a value that is not one of the above; the message names
-    `<NAMESPACE>.<FLAG>` and the value. It covers mounted and unmounted
-    blocks, so view-level readers of the same key are named too.
-  - `gated_urls(enabled=...)` accepts only `True`, `False` or `None`; any
-    other value raises `TypeError` at URLconf import.
+- **A bool setting written as a string reads as a bool, from every source.**
+  `AppSettings` parsed a bool-declared key from the environment, but handed
+  a value from the `STAPEL_<MOD>` dict or a flat Django setting back as is.
+  A host forwarding an env var there (`"USE_MOCK_SMS_OTP":
+  os.environ.get(...)`) passed `"false"`, which is truthy: the switch turned
+  ON, and every `bool(getattr(conf, KEY))` / `if conf.KEY:` reader in every
+  library agreed. The dict, the flat setting and the environment now share
+  one rule, `stapel_core.conf.strict_bool`: a real bool stays; `0`/`1` and
+  `1/true/yes/on`, `0/false/no/off` (case- and space-insensitive) convert;
+  `None` or blank is unset (declared default); anything else runs the
+  declared default and is the new **`stapel_core.conf.E005`** (ERROR,
+  names `<NAMESPACE>.<KEY>`, where it was set and the value's type).
+  `AppSettings.bool_rejected(key)` reports it per key. New
+  `AppSettings(literal_bools=(...))` for a trust hatch that opens only on a
+  real `True` (a word there is rejected, default + E005);
+  `STAPEL_DELEGATION["ACCEPT"]` declares it, so its "only a real True"
+  rule is unchanged.
+- **Surface axes fail closed.** `stapel_core.django.surface.flags_on` read
+  each flag with `bool(...)`. It now goes through the new
+  `axis_on(settings, flag)` / `axis_value(value)`: a value that is not a
+  boolean answer reads as **off**, even for an axis whose default is on
+  (for a surface, off is always the safe side; for a general bool key the
+  declared default is the fallback, because `False` is not always safe).
+  A settings object or key `AppSettings` does not coerce (a key without a
+  bool default, a plain namespace) is reported by the new
+  **`stapel_core.surface.E002`** (ERROR); an `AppSettings` bool key by
+  E005/E004. `gated_urls(enabled=...)` accepts only `True`, `False` or
+  `None` (`TypeError` otherwise).
 
-  **Upgrade note.** Real booleans in settings behave as before. A deployment
-  that passed a string into an axis now gets the value it wrote (`"false"`
-  closes the surface) or, for an unrecognised value or a blank string, a
-  closed surface plus an E002 error at `manage.py check` (which blocks
-  `migrate`/`runserver`). Parse environment values in the settings module
-  (`stapel_core.conf.env_bool(name, default)`), or pass one of the accepted
-  words. Library readers that still test an axis with `bool(...)` or `if
-  settings.X:` should call `axis_on(settings, "X")` so the view-level check
-  agrees with the URLconf.
+  **Upgrade note.** Real booleans behave as before. A string in a bool
+  setting now means what it says (`"false"` is `False`). A value that is no
+  boolean answer, which used to be truthy, now runs the declared default (or
+  closes the surface) and fails `manage.py check`, which blocks
+  `migrate`/`runserver`: fix the value or parse the environment in the
+  settings module with `stapel_core.conf.env_bool`. `None` on a bool key now
+  means the declared default rather than falsy; a key whose default is
+  `True` set to `None` is now on. Library readers may keep `bool(getattr(...))`
+  on `AppSettings` bool keys; surface checks should call `axis_on` so the
+  view agrees with the URLconf.
 
 ## [0.105.2] — 2026-12-16
 

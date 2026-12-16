@@ -181,8 +181,29 @@ default)`, with the same rules and the same E004; the shipped
 same way uses `stapel_core.conf.env_number(NAME, default)` (blank or
 unparseable → default, W002 names the latter). A key whose library parses the string
 itself (a ceiling that also takes the word `unlimited`) is declared
-`env_raw=("KEY",)` and is passed verbatim. Values from the settings dict and
-flat settings are never converted.
+`env_raw=("KEY",)` and is passed verbatim. Int/float values from the
+settings dict and flat settings are never converted.
+
+**A bool key reads the same from every source.** The `STAPEL_<MOD>` dict, a
+flat setting and the environment all go through `stapel_core.conf.strict_bool`:
+a real bool stays, `0`/`1` and the words above convert, `None` or a blank
+string is "unset" (declared default). Anything else (`"nope"`, `2`, a list)
+runs the **declared default** and fails `manage.py check`:
+`stapel_core.conf.E005` for the dict/flat setting (names
+`<NAMESPACE>.<KEY>`, where it came from and the value's type), E004 for the
+environment. So a host that forwards `os.environ.get(...)` into its dict gets
+`"false"` → `False`, and `bool(getattr(conf, KEY))` in a library is correct.
+`AppSettings.bool_rejected(key)` says whether the value in force was not an
+answer. A trust hatch that must open only on a real `True` declares
+`literal_bools=("KEY",)`: there a word, even `"true"`, is not an answer (default
++ E005/E004); `STAPEL_DELEGATION["ACCEPT"]` is one.
+
+**Two fallbacks, on purpose.** For a general bool key the declared default is
+the fallback, because `False` is not always the safe side (a default-on
+signature check or rate limit turned off by a typo is a hole). For a **surface
+axis** (`stapel_core.django.surface.axis_on`, used by `flags_on`) off is always
+the safe side, so a rejected value reads as **off** there even when the
+default is on. Both cases are a blocking ERROR at check time.
 
 **Keys in `import_strings` skip the environment step** — they are implicitly
 `no_env`. Such a key does not carry a value, it names the class the process
@@ -3478,8 +3499,11 @@ capabilities or view-level reader of a surface axis go through
 `stapel_core.django.surface.axis_on` (built on `axis_value`), never
 `bool(value)`: a string such as `"false"` forwarded from the environment is
 truthy. Accepted: booleans, `None`, `0`/`1`, `1/true/yes/on`,
-`0/false/no/off`; anything else reads as off and is
-`stapel_core.surface.E002` (ERROR, names `<NAMESPACE>.<FLAG>`).
+`0/false/no/off`; anything else reads as off. On an `AppSettings` bool key the
+rejected value is reported as `stapel_core.conf.E005`/`E004` (and `axis_on`
+consults `bool_rejected`, so the surface stays closed even when the default is
+on); on any other settings object or key it is `stapel_core.surface.E002`
+(ERROR, names `<NAMESPACE>.<FLAG>`).
 
 **Declared exemption from E004 — `outside_canon`.** A block whose paths a
 protocol fixes (an OAuth 2.1 authorisation server's `/o/...` and

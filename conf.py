@@ -97,6 +97,27 @@ def parse_bool_word(raw: str) -> Any:
     raise ValueError(f"{raw!r} is not a boolean")
 
 
+def strict_bool(value: Any) -> Any:
+    """The one reading of a boolean setting, whatever carried it.
+
+    ``True``/``False`` for a real bool, the ints ``0``/``1`` or a word
+    :func:`parse_bool_word` recognises; :data:`_BLANK` for ``None`` or a blank
+    string (no answer: the declared default applies). Anything else raises
+    ``ValueError``. The environment, the ``STAPEL_<MOD>`` dict and a flat
+    Django setting all go through here, because a value forwarded from the
+    environment is a string wherever it lands, and ``bool("false")`` is True.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return _BLANK
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        return parse_bool_word(value)
+    raise ValueError(f"{value!r} is not a boolean")
+
+
 #: Every variable read through :func:`env_bool`, with the value it falls back
 #: to. ``stapel_core.conf.E004`` re-reads them at ``manage.py check`` time.
 _ENV_BOOL_READS: dict[str, Any] = {}
@@ -220,6 +241,7 @@ class AppSettings:
         resolvers: dict[str, Any] | None = None,
         env_enum: dict[str, Any] | None = None,
         env_raw: Iterable[str] = (),
+        literal_bools: Iterable[str] = (),
     ) -> None:
         self.namespace = namespace
         self.defaults = dict(defaults)
@@ -291,6 +313,18 @@ class AppSettings:
         # numeric ceiling that also takes the word "unlimited"): read back
         # verbatim, never coerced to the default's type nor reported by W002.
         self.env_raw = frozenset(env_raw)
+        # Bool keys that open something only on a REAL ``True`` (a trust
+        # hatch such as accepting delegated tokens): a word, even "true", is
+        # not an answer there, runs the default and is E005/E004.
+        self.literal_bools = frozenset(literal_bools)
+        not_bool = {
+            k for k in self.literal_bools if not isinstance(self.defaults.get(k), bool)
+        }
+        if not_bool:
+            raise ValueError(
+                f"{namespace}: literal_bools names {sorted(not_bool)}, which "
+                "have no bool default"
+            )
         unknown_raw = self.env_raw - set(self.defaults)
         if unknown_raw:
             raise ValueError(
@@ -575,7 +609,7 @@ class AppSettings:
         if not text:
             return self.defaults[key]
         if kind is bool:
-            return parse_bool_word(text)
+            return self._parse_bool(key, text)
         return kind(text)
 
     def rejected_scalar_env_vars(self) -> list[tuple[str, str, str, str]]:
@@ -630,15 +664,86 @@ class AppSettings:
     def reload(self) -> None:
         self._cache.clear()
 
-    def _raw(self, key: str) -> Any:
+    def _parse_bool(self, key: str, value: Any) -> Any:
+        """:func:`strict_bool`, or only a real bool / ``None`` for a
+        ``literal_bools`` key."""
+        if key in self.literal_bools and not (value is None or isinstance(value, bool)):
+            raise ValueError(f"{key} takes only True or False, not {value!r}")
+        return strict_bool(value)
+
+    def _settings_source(self, key: str) -> tuple[str, Any] | None:
+        """``(where, value)`` when the settings module sets *key*: the
+        ``STAPEL_<MOD>`` dict first, then a flat Django setting."""
         from django.conf import settings
 
         overrides = getattr(settings, self.namespace, None) or {}
         if key in overrides:
-            return overrides[key]
+            return f"{self.namespace}[{key!r}]", overrides[key]
         flat = getattr(settings, key, _EMPTY)
         if flat is not _EMPTY:
-            return flat
+            return key, flat
+        return None
+
+    def _from_settings(self, key: str, value: Any) -> Any:
+        """A settings-module value, read in the key's type when it is a bool.
+
+        Not a boolean answer (``"nope"``, ``2``, a list) → the declared
+        default, and ``stapel_core.conf.E005`` names it at check time.
+        """
+        if self.scalar_type(key) is not bool:
+            return value
+        try:
+            parsed = self._parse_bool(key, value)
+        except ValueError:
+            return self.defaults[key]
+        return self.defaults[key] if parsed is _BLANK else parsed
+
+    def bool_rejected(self, key: str) -> bool:
+        """Does bool key *key* resolve from a value that is not a boolean?
+
+        Such a value reads as the declared default everywhere; a surface axis
+        (``stapel_core.django.surface.axis_on``) reads it as off instead.
+        """
+        if self.scalar_type(key) is not bool:
+            return False
+        source = self._settings_source(key)
+        if source is not None:
+            raw = source[1]
+        elif self._env_allowed(key):
+            raw = next(
+                (os.environ[n] for n in self.env_var_names(key) if n in os.environ),
+                None,
+            )
+            if raw is None:
+                return False
+        else:
+            return False
+        try:
+            self._parse_bool(key, raw)
+        except ValueError:
+            return True
+        return False
+
+    def rejected_settings_bools(self) -> list[tuple[str, str, Any]]:
+        """``(key, where, value)`` for every bool key the settings module sets
+        to something that is not a boolean answer."""
+        found = []
+        for key in self.defaults:
+            if self.scalar_type(key) is not bool:
+                continue
+            source = self._settings_source(key)
+            if source is None:
+                continue
+            try:
+                self._parse_bool(key, source[1])
+            except ValueError:
+                found.append((key, source[0], source[1]))
+        return found
+
+    def _raw(self, key: str) -> Any:
+        source = self._settings_source(key)
+        if source is not None:
+            return self._from_settings(key, source[1])
         if self._env_allowed(key):
             for name in self.env_var_names(key):
                 env = os.environ.get(name)
@@ -698,5 +803,6 @@ __all__ = [
     "parse_bool_word",
     "registered_settings",
     "rejected_env_bools",
+    "strict_bool",
     "rejected_env_numbers",
 ]

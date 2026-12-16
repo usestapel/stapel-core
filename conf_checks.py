@@ -5,6 +5,7 @@ E002 — an environment variable supplying a container-shaped setting.
 E003 — an environment variable outside its key's declared vocabulary.
 W002 — an environment variable that does not parse as its key's int/float type.
 E004 — an environment variable for a boolean that is not a boolean word.
+E005 — a settings-module value for a boolean that is not a boolean answer.
 
 
 A key in ``import_strings`` names the class the process imports and runs, so
@@ -30,6 +31,7 @@ E002_STRUCTURED_ENV_VAR = "stapel_core.conf.E002"
 E003_ENV_ENUM_REJECTED = "stapel_core.conf.E003"
 W002_SCALAR_ENV_VAR = "stapel_core.conf.W002"
 E004_BOOL_ENV_VAR = "stapel_core.conf.E004"
+E005_BOOL_SETTING = "stapel_core.conf.E005"
 
 
 #: Why the key is closed, in the two vocabularies the rule actually has.
@@ -244,6 +246,41 @@ def check_scalar_env_vars(app_configs=None, **kwargs):
     return found
 
 
+@checks.register("stapel_conf")
+def check_settings_bools(app_configs=None, **kwargs):
+    """E005 — a bool key set in the settings module to a non-boolean.
+
+    ``AppSettings`` reads the ``STAPEL_<MOD>`` dict and flat settings of a
+    bool-declared key by the same rule as the environment
+    (:func:`stapel_core.conf.strict_bool`): ``"false"`` is False. A value
+    that is no boolean answer runs the declared default, which is not what
+    the operator wrote, so it is an Error. Bool keys only, so printing the
+    value leaks nothing.
+    """
+    from .conf import registered_settings
+
+    found = []
+    seen: set[tuple[str, str]] = set()
+    for app_settings in registered_settings():
+        for key, where, value in app_settings.rejected_settings_bools():
+            if (app_settings.namespace, key) in seen:
+                continue
+            seen.add((app_settings.namespace, key))
+            found.append(checks.Error(
+                f"{app_settings.namespace}.{key} is set ({where}) to a "
+                f"{type(value).__name__}, {value!r}, which is not a boolean. "
+                f"It runs its declared default ({app_settings.defaults[key]!r}); "
+                "a URL surface it gates stays closed.",
+                hint=(
+                    "Set True/False, or one of 1/true/yes/on, 0/false/no/off. "
+                    "Parse an environment value in the settings module with "
+                    "stapel_core.conf.env_bool."
+                ),
+                id=E005_BOOL_SETTING,
+            ))
+    return found
+
+
 def _bool_error(env_name, raw, target, fallback, alternative):
     return checks.Error(
         f"Environment variable {env_name}={raw!r} is not a boolean word, so "
@@ -261,6 +298,8 @@ __all__ = [
     "check_scalar_env_vars",
     "W002_SCALAR_ENV_VAR",
     "E004_BOOL_ENV_VAR",
+    "check_settings_bools",
+    "E005_BOOL_SETTING",
     "check_ignored_env_vars",
     "check_structured_env_vars",
     "E002_STRUCTURED_ENV_VAR",

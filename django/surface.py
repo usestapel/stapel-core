@@ -59,7 +59,7 @@ from typing import Any, NamedTuple
 
 from django.core import checks
 
-from stapel_core.conf import parse_bool_word
+from stapel_core.conf import strict_bool
 from stapel_core.django.check_guard import (
     SecurityCriticalError,
     declare_security_critical,
@@ -102,34 +102,33 @@ SURFACE_REGISTRY: dict[str, SurfaceBlock] = {}
 def axis_value(value: Any) -> bool | None:
     """``True``/``False`` for a value a surface axis may hold, ``None`` otherwise.
 
-    Accepted: a real ``bool``; ``None`` (an axis nobody set is off); the ints
-    ``0``/``1``; and the boolean words of :func:`stapel_core.conf.parse_bool_word`
-    (``1/true/yes/on``, ``0/false/no/off``, case- and space-insensitive). The
-    words matter because a host that forwards an environment variable into
-    its ``STAPEL_<MOD>`` dict hands over a string, and every non-empty string
-    is truthy. Anything else, a blank string included, is not an answer.
+    The rule of :func:`stapel_core.conf.strict_bool` (real bools, ``0``/``1``,
+    ``1/true/yes/on``, ``0/false/no/off``), plus ``None``, which is off: an
+    axis nobody set does not exist. Anything else, a blank string included,
+    is not an answer.
     """
-    if value is None or isinstance(value, bool):
-        return bool(value)
-    if isinstance(value, int) and value in (0, 1):
-        return bool(value)
-    if isinstance(value, str):
-        try:
-            parsed = parse_bool_word(value)
-        except ValueError:
-            return None
-        return parsed if isinstance(parsed, bool) else None
-    return None
+    if value is None:
+        return False
+    try:
+        parsed = strict_bool(value)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, bool) else None
 
 
 def axis_on(settings: Any, flag: str) -> bool:
     """Is axis *flag* of *settings* on? Fails closed.
 
     The one reading of an axis: the URLconf, the capabilities answer and any
-    view-level check should agree, so they all go through here. A value
-    :func:`axis_value` does not recognise reads as off, and
-    ``stapel_core.surface.E002`` names it at ``manage.py check`` time.
+    view-level check should agree, so they all go through here. A value that
+    is not a boolean answer reads as OFF here, even where ``AppSettings``
+    hands general readers the declared default: for a surface, off is always
+    the safe side. ``stapel_core.surface.E002`` (or ``stapel_core.conf.E005``
+    / ``E004`` for an ``AppSettings`` bool key) names it at check time.
     """
+    rejected = getattr(type(settings), "bool_rejected", None)
+    if rejected is not None and rejected(settings, flag):
+        return False
     return axis_value(getattr(settings, flag)) is True
 
 

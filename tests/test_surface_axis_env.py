@@ -91,11 +91,33 @@ def test_env_string_in_a_flat_setting_does_not_mount(settings, raw):
     assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
 
 
-@pytest.mark.parametrize("raw", OFF_WORDS)
+UNRECOGNISED = ["nope", "enabled", 2, ["x"]]
+
+
+@pytest.mark.parametrize("raw", ["false", "0", "off", "no", *UNRECOGNISED])
 def test_unrecognised_value_keeps_a_default_on_axis_closed(settings, raw):
+    # General readers get the declared default (True) for "nope"; a surface
+    # reads it as off, because for a surface off is always the safe side.
     settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": raw}
     conf = _axis_settings(True)
     assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("raw", UNRECOGNISED)
+def test_unrecognised_env_value_keeps_a_default_on_axis_closed(monkeypatch, raw):
+    monkeypatch.setenv("TESTAXIS_GUEST", str(raw))
+    conf = _axis_settings(True)
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+def test_no_answer_on_an_appsettings_axis_is_its_default(settings, raw):
+    # None and blank mean "unset" on every path (env, dict, flat).
+    settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": raw}
+    on = _axis_settings(True)
+    assert gated_urls("t.on", ("TESTAXIS_GUEST",), PATTERNS, settings=on) == PATTERNS
+    off = _axis_settings(False)
+    assert gated_urls("t.off", ("TESTAXIS_GUEST",), PATTERNS, settings=off) == []
 
 
 @pytest.mark.parametrize("value", [True, 1, "true", "TRUE", " yes ", "on", "1"])
@@ -127,9 +149,10 @@ def _e002():
 
 @pytest.mark.parametrize("value", ["", "nope", "enabled", 2])
 def test_e002_names_the_setting(settings, value):
+    # A key without a bool default is not coerced by AppSettings: E002's case.
     settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": value}
-    gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(False))
-    gated_urls("t.guest2", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(False))
+    gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(None))
+    gated_urls("t.guest2", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(None))
     findings = _e002()
     assert len(findings) == 1
     assert findings[0].level == checks.ERROR
@@ -140,7 +163,7 @@ def test_e002_names_the_setting(settings, value):
 @pytest.mark.parametrize("value", [True, False, None, 0, 1, "false", "on"])
 def test_e002_is_silent_on_answers(settings, value):
     settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": value}
-    gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(False))
+    gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(None))
     assert _e002() == []
 
 

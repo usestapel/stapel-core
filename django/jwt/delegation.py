@@ -162,6 +162,8 @@ delegation_settings = AppSettings(
         "ACCEPT", "SCOPES", "MAX_LIFETIME_SECONDS",
         "ACCESS_TOPIC", "ACCESS_QUERY_KEYS",
     ),
+    # Only a real True admits delegated tokens; "true" is E005, not a yes.
+    literal_bools=("ACCEPT",),
 )
 
 #: The only methods a delegated token may use. OPTIONS is left out on
