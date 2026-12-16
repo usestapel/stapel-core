@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## [0.104.1] — 2026-12-16
 
-patch: fix. No migration, no new error code.
+patch (0.104.1): fix. No migration, no new error code.
 
 - Fixed: `stapel_core.mounts.E004` ignored `gated_urls(..., outside_canon=...)`
   when its check ran before anything had imported the URLconf (Django does not
