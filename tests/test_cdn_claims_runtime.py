@@ -772,6 +772,13 @@ def test_audit_settings_exemption_for_models_the_project_cannot_edit(cdn, audit_
     assert code == 0, out
 
 
+def test_untracked_write_guard_is_only_for_ref_fields(cdn, audit_table):
+    """A model that declares no CdnRef* field is not guarded: nothing changes for it."""
+    AuditPlain.objects.create(payload={"images": [A]})
+    assert AuditPlain.objects.update(payload={"images": [B]}) == 1
+    assert claim_for(AuditPlain) is None
+
+
 def test_audit_prints_its_cap(cdn, audit_table):
     for _ in range(3):
         AuditPlain.objects.create(body=A)

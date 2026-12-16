@@ -3192,7 +3192,9 @@ class Post(models.Model):
   `--dry-run`, `--json`); daily via `cdn.tasks.get_cdn_claims_beat_schedule()`.
   `manage.py cdn_claims_audit [--sample 500]` finds refs held in other columns.
 - Boot checks (non-silenceable, tag `stapel_cdn`): **E003** a column named in
-  `claims.MEDIA_FIELD_NAMES` that is a plain Char/Text/JSON field (exempt with
+  `claims.MEDIA_FIELD_NAMES` that is a plain Char/Text/JSON field — WARNING by
+  default in this release, `STAPEL_CDN_CLAIMS["E003_LEVEL"] = "error"` to gate
+  on it (exempt with
   `CDN_EXEMPT_FIELDS = {"image": "reason"}` on the model or
   `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]`); **E004** two models with one claim
   identity; **E005** a broken `cdn_claim`.

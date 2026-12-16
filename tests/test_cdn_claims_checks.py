@@ -22,7 +22,11 @@ from stapel_core.django.cdn.checks import (
 )
 from stapel_core.django.cdn.claims import MEDIA_FIELD_NAMES, CdnClaim
 from stapel_core.django.cdn.fields import CdnRefField, CdnRefListField
-from stapel_core.django.check_guard import SecurityCriticalError, is_security_critical
+from stapel_core.django.check_guard import (
+    SecurityCriticalError,
+    SecurityCriticalWarning,
+    is_security_critical,
+)
 
 
 def ids(findings):
@@ -53,8 +57,26 @@ def test_e003_fires_on_a_plain_media_field_and_clears_after_the_swap():
     findings = check_media_fields_use_ref_type(models=[PlainHolder])
     assert ids(findings) == [E003_UNSANCTIONED_MEDIA_FIELD] * 2
     assert {f.obj.name for f in findings} == {"images", "cover"}
-    assert all(isinstance(f, SecurityCriticalError) for f in findings)
+    # Staged release: WARNING by default, still non-silenceable.
+    assert all(isinstance(f, SecurityCriticalWarning) for f in findings)
+    assert all(f.level == checks.WARNING for f in findings)
     assert check_media_fields_use_ref_type(models=[FixedHolder]) == []
+
+
+@isolate_apps("stapel_core.django.users")
+def test_e003_level_error_makes_it_an_error(settings):
+    class PlainLevel(models.Model):
+        images = models.JSONField(default=list)
+
+        class Meta:
+            app_label = "users"
+
+    settings.STAPEL_CDN_CLAIMS = {"E003_LEVEL": "error"}
+    findings = check_media_fields_use_ref_type(models=[PlainLevel])
+    assert [type(f) for f in findings] == [SecurityCriticalError]
+    assert findings[0].level == checks.ERROR
+    settings.STAPEL_CDN_CLAIMS = {"E003_LEVEL": "warn"}
+    assert [type(f) for f in check_media_fields_use_ref_type(models=[PlainLevel])] == [SecurityCriticalWarning]
 
 
 @isolate_apps("stapel_core.django.users")
@@ -218,9 +240,11 @@ def plain_media_model():
     apps.clear_cache()
 
 
-def test_manage_py_check_is_red_on_a_plain_field_and_silencing_does_not_mute_it(plain_media_model, settings):
+def test_manage_py_check_reports_a_plain_field_and_silencing_does_not_mute_it(plain_media_model, settings):
     found = [m for m in checks.run_checks(tags=["stapel_cdn"]) if m.id == E003_UNSANCTIONED_MEDIA_FIELD]
     assert [m.obj.model for m in found] == [plain_media_model]
     settings.SILENCED_SYSTEM_CHECKS = [E003_UNSANCTIONED_MEDIA_FIELD]
-    found = [m for m in checks.run_checks(tags=["stapel_cdn"]) if m.id == E003_UNSANCTIONED_MEDIA_FIELD]
-    assert found and not found[0].is_silenced()
+    for level, severity in (("warn", checks.WARNING), ("error", checks.ERROR)):
+        settings.STAPEL_CDN_CLAIMS = {"E003_LEVEL": level}
+        found = [m for m in checks.run_checks(tags=["stapel_cdn"]) if m.id == E003_UNSANCTIONED_MEDIA_FIELD]
+        assert found and found[0].level == severity and not found[0].is_silenced()

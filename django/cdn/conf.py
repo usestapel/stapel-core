@@ -49,8 +49,14 @@ cdn_settings = AppSettings(
 #: fields of models the project cannot edit (``CDN_EXEMPT_FIELDS`` is the
 #: class-attribute form for models it can); read by ``stapel_core.cdn.E003``
 #: and ``cdn_claims_audit``.
+#: ``E003_LEVEL``: ``"warn"`` (default in this release) or ``"error"`` — the
+#: severity of ``stapel_core.cdn.E003``. Staged: a fleet rebuilt on this core
+#: before its holder libraries adopt ``CdnRef*`` fields must still boot; the
+#: default flips to ``"error"`` once the holders are released. Either level is
+#: non-silenceable.
 CLAIMS_DEFAULTS = {
     "UNTRACKED_WRITE": "error",
+    "E003_LEVEL": "warn",
     "EXEMPT_FIELDS": {},
 }
 

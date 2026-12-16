@@ -33,7 +33,11 @@ from __future__ import annotations
 
 from django.core import checks
 
-from stapel_core.django.check_guard import SecurityCriticalError, declare_security_critical
+from stapel_core.django.check_guard import (
+    SecurityCriticalError,
+    SecurityCriticalWarning,
+    declare_security_critical,
+)
 
 E001_TYPE_NOT_CONFIGURED = "stapel_core.cdn.E001"
 E002_CDN_ROUTE_MISSING = "stapel_core.cdn.E002"
@@ -167,9 +171,22 @@ def unsanctioned_media_fields(models=None) -> list[tuple]:
     return out
 
 
+def e003_level() -> str:
+    from .conf import claims_settings
+
+    level = str(claims_settings.E003_LEVEL or "warn").strip().lower()
+    return "error" if level == "error" else "warn"
+
+
 @checks.register("stapel_cdn")
 def check_media_fields_use_ref_type(app_configs=None, models=None, **kwargs):
-    """E003 — a media-named text/JSON column that is not a ``CdnRef*`` field."""
+    """E003 — a media-named text/JSON column that is not a ``CdnRef*`` field.
+
+    Severity from ``STAPEL_CDN_CLAIMS["E003_LEVEL"]`` (``"warn"`` default in
+    this release, ``"error"`` after the holder libraries adopt the type);
+    non-silenceable at either level.
+    """
+    message_class = SecurityCriticalError if e003_level() == "error" else SecurityCriticalWarning
     findings = []
     for model, f, empty_reason in unsanctioned_media_fields(models):
         label = f"{model._meta.label}.{f.name}"
@@ -178,7 +195,7 @@ def check_media_fields_use_ref_type(app_configs=None, models=None, **kwargs):
             "an exemption without a reason is not one."
             if empty_reason else ""
         )
-        findings.append(SecurityCriticalError(
+        findings.append(message_class(
             f"{label} is a {type(f).__name__} named like media, and not a "
             "CdnRefField/CdnRefListField. A CDN ref stored there is never "
             "claimed, and the CDN destroys unclaimed media after its TTL "
@@ -252,6 +269,7 @@ __all__ = [
     "E003_UNSANCTIONED_MEDIA_FIELD",
     "E004_CLAIM_IDENTITY_COLLISION",
     "E005_BROKEN_CLAIM",
+    "e003_level",
     "check_claim_declarations",
     "check_claim_identity_unique",
     "check_media_fields_use_ref_type",

@@ -4,7 +4,8 @@
 
 minor: CDN refs by construction. No migration in core; **behaviour change**
 for any model declaring `CdnImageField` / `CdnImageListField` (they now claim
-and are guarded), and new ERROR-level, non-silenceable boot checks.
+and are guarded), and new non-silenceable boot checks (E003 at WARNING in this
+release, E004/E005 at ERROR).
 
 ### Added
 
@@ -27,11 +28,15 @@ and are guarded), and new ERROR-level, non-silenceable boot checks.
 - Boot checks `stapel_core.cdn.E003` (a media-named Char/Text/JSON column that
   is not a `CdnRef*` field), `E004` (claim identity collision), `E005`
   (broken `cdn_claim`). All three are security-critical in `check_guard`:
-  `SILENCED_SYSTEM_CHECKS` does not mute them. Exempt a field with
+  `SILENCED_SYSTEM_CHECKS` does not mute them. E003 is staged:
+  `STAPEL_CDN_CLAIMS["E003_LEVEL"]` is `"warn"` by default in this release, so
+  a service whose holder libraries have not adopted the type yet still boots
+  and lists the finding; a later release flips the default to `"error"`.
+  E004/E005 are ERROR (they fire only on a broken declaration). Exempt a field with
   `CDN_EXEMPT_FIELDS = {"field": "reason"}` on the model, or
   `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]` for a model the project cannot edit.
 - `STAPEL_CDN_CLAIMS` settings (`UNTRACKED_WRITE`: `error` default / `warn`;
-  `EXEMPT_FIELDS`).
+  `E003_LEVEL`: `warn` default / `error`; `EXEMPT_FIELDS`).
 - `stapel_core.testing.cdn_untracked_write_gate` (autouse when imported):
   untracked ref writes raise in a test suite whatever the settings say.
 - Metric `cdn_claim_publish_failures_total{service,entity_type}`.
@@ -50,8 +55,13 @@ and are guarded), and new ERROR-level, non-silenceable boot checks.
 ### Upgrade
 
 - Run `manage.py check --tag stapel_cdn` before deploying: every plain field
-  named like media (`images`, `cover`, `avatar`, `attachments`, …) fails E003
-  until it becomes a `CdnRef*` field or is exempted with a reason.
+  named like media (`images`, `cover`, `avatar`, `attachments`, …) is listed
+  by E003 (a warning now, an error in a later release) until it becomes a
+  `CdnRef*` field or is exempted with a reason. Set
+  `STAPEL_CDN_CLAIMS["E003_LEVEL"] = "error"` to gate on it today.
+- `UntrackedCdnRefWrite` applies only to `CdnRef*` fields, i.e. to models that
+  declare one (including the typed `CdnImage*` subclasses); plain
+  Char/JSON media columns are not guarded.
 
 ## [0.104.0] — 2026-12-12
 
