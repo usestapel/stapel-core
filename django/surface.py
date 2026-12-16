@@ -32,6 +32,17 @@ Checks
 E001  a ``sensitive`` block is mounted although none of its flags is on
       (``SecurityCriticalError``: waivable per id, never silenceable).
 W001  any other block is mounted although none of its flags is on.
+E002  a flag holds a value that is not a boolean (a blank string, ``"nope"``,
+      ``2``): the surface stays closed and the check names the setting.
+
+Reading a flag
+--------------
+Every flag is read through :func:`axis_on`, never ``bool(value)``. A value can
+reach a flag as a string (a host forwarding an environment variable into its
+``STAPEL_<MOD>`` dict, a flat setting copied from a compose file), and
+``bool("false")`` is ``True``: the surface the operator closed would mount.
+:func:`axis_value` accepts real booleans, ``None``, ``0``/``1`` and the boolean
+words; anything else reads as off and is E002.
 
 Outside the canon
 -----------------
@@ -48,6 +59,7 @@ from typing import Any, NamedTuple
 
 from django.core import checks
 
+from stapel_core.conf import parse_bool_word
 from stapel_core.django.check_guard import (
     SecurityCriticalError,
     declare_security_critical,
@@ -60,6 +72,7 @@ E001_SENSITIVE_BLOCK_MOUNTED_OFF = declare_security_critical(
     "says it is off",
 )
 W001_BLOCK_MOUNTED_OFF = "stapel_core.surface.W001"
+E002_AXIS_NOT_A_BOOLEAN = "stapel_core.surface.E002"
 
 
 class SurfaceBlock(NamedTuple):
@@ -86,11 +99,63 @@ class SurfaceBlock(NamedTuple):
 SURFACE_REGISTRY: dict[str, SurfaceBlock] = {}
 
 
+def axis_value(value: Any) -> bool | None:
+    """``True``/``False`` for a value a surface axis may hold, ``None`` otherwise.
+
+    Accepted: a real ``bool``; ``None`` (an axis nobody set is off); the ints
+    ``0``/``1``; and the boolean words of :func:`stapel_core.conf.parse_bool_word`
+    (``1/true/yes/on``, ``0/false/no/off``, case- and space-insensitive). The
+    words matter because a host that forwards an environment variable into
+    its ``STAPEL_<MOD>`` dict hands over a string, and every non-empty string
+    is truthy. Anything else, a blank string included, is not an answer.
+    """
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        try:
+            parsed = parse_bool_word(value)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, bool) else None
+    return None
+
+
+def axis_on(settings: Any, flag: str) -> bool:
+    """Is axis *flag* of *settings* on? Fails closed.
+
+    The one reading of an axis: the URLconf, the capabilities answer and any
+    view-level check should agree, so they all go through here. A value
+    :func:`axis_value` does not recognise reads as off, and
+    ``stapel_core.surface.E002`` names it at ``manage.py check`` time.
+    """
+    return axis_value(getattr(settings, flag)) is True
+
+
 def flags_on(settings: Any, flags: tuple) -> bool:
     """Is the block's configuration on? No flags = always on."""
     if not flags:
         return True
-    return any(bool(getattr(settings, flag)) for flag in flags)
+    return any(axis_on(settings, flag) for flag in flags)
+
+
+def unreadable_axes() -> list[tuple[str, str, Any]]:
+    """``(namespace, flag, value)`` for every registered flag whose value is
+    not an answer :func:`axis_value` recognises, sorted, each pair once."""
+    found: dict[tuple[str, str], Any] = {}
+    for block in SURFACE_REGISTRY.values():
+        namespace = getattr(block.settings, "namespace", None) or type(block.settings).__name__
+        for flag in block.flags:
+            if (namespace, flag) in found:
+                continue
+            try:
+                value = getattr(block.settings, flag)
+            except Exception:  # noqa: BLE001 - a missing flag fails at mount time, not here
+                continue
+            if axis_value(value) is None:
+                found[(namespace, flag)] = value
+    return [(ns, flag, value) for (ns, flag), value in sorted(found.items())]
 
 
 def gated_urls(
@@ -132,7 +197,12 @@ def gated_urls(
             f"{name}: an always-on block has to say why (reason=...); "
             "otherwise give it the flag that turns it off"
         )
-    mounted = bool(enabled) if enabled is not None else flags_on(settings, flags)
+    if enabled is not None and not isinstance(enabled, bool):
+        raise TypeError(
+            f"{name}: enabled= is True, False or None, not {enabled!r}; "
+            "parse an environment value before passing it"
+        )
+    mounted = enabled if enabled is not None else flags_on(settings, flags)
     SURFACE_REGISTRY[name] = SurfaceBlock(
         name, flags, tuple(patterns), settings, sensitive, reason, mounted,
         outside_canon.strip(),
@@ -192,7 +262,8 @@ def outside_canon_patterns() -> dict[int, SurfaceBlock]:
 
 @checks.register("stapel_surface")
 def check_surface(app_configs=None, **kwargs):
-    """E001/W001 — a block is mounted although its configuration says off."""
+    """E001/W001 — a block is mounted although its configuration says off;
+    E002 — a flag holds a value that is not a boolean."""
     # The URLconf registers blocks as it is imported; make sure it was.
     try:
         from django.conf import settings as django_settings
@@ -202,7 +273,21 @@ def check_surface(app_configs=None, **kwargs):
             get_resolver().url_patterns  # noqa: B018 - imports the URLconf
     except Exception:  # noqa: BLE001 - a broken URLconf is another check's finding
         return []
-    findings = []
+    findings = [
+        checks.Error(
+            f"Surface axis {namespace}.{flag} is {value!r}, which is not a "
+            "boolean. It reads as OFF, so every URL block it gates stays "
+            "unmounted and its capability answers false.",
+            hint=(
+                "Set a real True/False. A value forwarded from the environment "
+                "is parsed in the settings module first "
+                "(stapel_core.conf.env_bool), or must be one of 1/true/yes/on, "
+                "0/false/no/off."
+            ),
+            id=E002_AXIS_NOT_A_BOOLEAN,
+        )
+        for namespace, flag, value in unreadable_axes()
+    ]
     for block in SURFACE_REGISTRY.values():
         if not block.mounted or not block.flags:
             continue

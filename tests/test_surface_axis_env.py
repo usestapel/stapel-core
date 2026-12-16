@@ -1,0 +1,151 @@
+"""A surface axis set to a false word from the environment keeps the surface closed.
+
+``flags_on`` decides whether a URL block exists. An environment variable is a
+string, and every non-empty string is truthy, so a raw ``"false"`` reaching
+the flag would MOUNT the surface the operator meant to close. These tests walk
+the real paths a value takes from the environment to ``gated_urls``.
+
+AppSettings already reads a bool-declared key from the environment as a bool
+(``parse_bool_word``), and the sibling libraries close their axes to the
+environment (``no_env``); those paths are guards here. The paths that reached
+``flags_on`` as a raw string were a host forwarding the variable into its
+``STAPEL_<MOD>`` dict or a flat setting, and an env-open key declared without
+a bool default.
+"""
+from types import SimpleNamespace
+
+import pytest
+from django.core import checks
+from django.urls import path
+
+from stapel_core.conf import AppSettings
+from stapel_core.django import surface
+from stapel_core.django.surface import (
+    E002_AXIS_NOT_A_BOOLEAN,
+    SURFACE_REGISTRY,
+    axis_value,
+    gated_urls,
+)
+
+
+def _view(request):  # pragma: no cover - never called
+    raise AssertionError
+
+
+PATTERNS = [path("guest/", _view, name="guest")]
+OFF_WORDS = ["false", "FALSE", "0", "off", "no", "", "  ", "nope", "enabled"]
+
+
+@pytest.fixture(autouse=True)
+def clean_registry():
+    saved = dict(SURFACE_REGISTRY)
+    SURFACE_REGISTRY.clear()
+    yield
+    SURFACE_REGISTRY.clear()
+    SURFACE_REGISTRY.update(saved)
+
+
+def _axis_settings(default, **kwargs):
+    return AppSettings("STAPEL_TESTAXIS", defaults={"TESTAXIS_GUEST": default}, **kwargs)
+
+
+@pytest.mark.parametrize("raw", OFF_WORDS)
+def test_env_word_on_an_env_open_axis_does_not_mount(monkeypatch, raw):
+    monkeypatch.setenv("TESTAXIS_GUEST", raw)
+    conf = _axis_settings(False)
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("raw", OFF_WORDS)
+def test_env_word_on_a_no_env_axis_does_not_mount(monkeypatch, raw):
+    monkeypatch.setenv("TESTAXIS_GUEST", raw)
+    conf = _axis_settings(False, no_env=("TESTAXIS_GUEST",))
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("raw", ["false", "0", "off", "no"])
+def test_false_word_closes_an_axis_that_defaults_on(monkeypatch, raw):
+    monkeypatch.setenv("TESTAXIS_GUEST", raw)
+    conf = _axis_settings(True)
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("raw", OFF_WORDS)
+def test_env_word_on_an_axis_without_a_bool_default_does_not_mount(monkeypatch, raw):
+    monkeypatch.setenv("TESTAXIS_GUEST", raw)
+    conf = _axis_settings(None)
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("raw", OFF_WORDS)
+def test_env_string_passed_through_the_settings_dict_does_not_mount(settings, raw):
+    settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": raw}
+    conf = _axis_settings(False)
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("raw", OFF_WORDS)
+def test_env_string_in_a_flat_setting_does_not_mount(settings, raw):
+    settings.TESTAXIS_GUEST = raw
+    conf = _axis_settings(False)
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("raw", OFF_WORDS)
+def test_unrecognised_value_keeps_a_default_on_axis_closed(settings, raw):
+    settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": raw}
+    conf = _axis_settings(True)
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == []
+
+
+@pytest.mark.parametrize("value", [True, 1, "true", "TRUE", " yes ", "on", "1"])
+def test_true_values_mount(settings, value):
+    settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": value}
+    conf = _axis_settings(False)
+    assert gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=conf) == PATTERNS
+
+
+@pytest.mark.parametrize("value,expected", [
+    (True, True), (False, False), (None, False), (1, True), (0, False),
+    ("true", True), ("Off", False), ("", None), ("  ", None), ("nope", None),
+    (2, None), ([], None), ("enabled", None),
+])
+def test_axis_value(value, expected):
+    assert axis_value(value) is expected
+
+
+def test_enabled_override_must_be_a_bool():
+    with pytest.raises(TypeError, match="enabled="):
+        gated_urls("t.guest", ("F",), PATTERNS, settings=SimpleNamespace(F=False), enabled="false")
+
+
+# E002: a flag that is not a boolean is named at check time.
+
+def _e002():
+    return [f for f in surface.check_surface() if f.id == E002_AXIS_NOT_A_BOOLEAN]
+
+
+@pytest.mark.parametrize("value", ["", "nope", "enabled", 2])
+def test_e002_names_the_setting(settings, value):
+    settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": value}
+    gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(False))
+    gated_urls("t.guest2", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(False))
+    findings = _e002()
+    assert len(findings) == 1
+    assert findings[0].level == checks.ERROR
+    assert "STAPEL_TESTAXIS.TESTAXIS_GUEST" in findings[0].msg
+    assert repr(value) in findings[0].msg
+
+
+@pytest.mark.parametrize("value", [True, False, None, 0, 1, "false", "on"])
+def test_e002_is_silent_on_answers(settings, value):
+    settings.STAPEL_TESTAXIS = {"TESTAXIS_GUEST": value}
+    gated_urls("t.guest", ("TESTAXIS_GUEST",), PATTERNS, settings=_axis_settings(False))
+    assert _e002() == []
+
+
+def test_e002_sees_a_block_that_is_not_mounted():
+    gated_urls("t.guest", ("F",), PATTERNS, settings=SimpleNamespace(F="nope"))
+    assert SURFACE_REGISTRY["t.guest"].mounted is False
+    [finding] = _e002()
+    assert "SimpleNamespace.F" in finding.msg

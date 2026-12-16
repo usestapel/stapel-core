@@ -3473,6 +3473,14 @@ Stapel module's route outside its canonical sub-surfaces (no `api`,
 `swagger`, `admin`, `schema`, `schema.json` segment anywhere in the full
 path; the module is found by the view's `__module__`).
 
+**Reading an axis — `axis_on(settings, flag)`.** `flags_on` and every
+capabilities or view-level reader of a surface axis go through
+`stapel_core.django.surface.axis_on` (built on `axis_value`), never
+`bool(value)`: a string such as `"false"` forwarded from the environment is
+truthy. Accepted: booleans, `None`, `0`/`1`, `1/true/yes/on`,
+`0/false/no/off`; anything else reads as off and is
+`stapel_core.surface.E002` (ERROR, names `<NAMESPACE>.<FLAG>`).
+
 **Declared exemption from E004 — `outside_canon`.** A block whose paths a
 protocol fixes (an OAuth 2.1 authorisation server's `/o/...` and
 `/.well-known/oauth-authorization-server`, which may not sit under `/api/`)

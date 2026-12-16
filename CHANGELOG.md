@@ -1,5 +1,41 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- `stapel_core.django.surface`: a surface axis holding a string no longer
+  mounts its URL block. `flags_on` read each flag with `bool(...)`, so a
+  host that forwarded an environment variable into its `STAPEL_<MOD>` dict
+  or a flat setting (`"AUTH_PASSWORD_LOGIN": os.environ.get(...)`) mounted
+  the surface for `"false"`, `"0"`, `"off"` or any other non-empty word, the
+  opposite of what the operator wrote, and the capabilities answers built on
+  `flags_on` reported it on. An env-open key declared without a bool default
+  had the same hole. `AppSettings`' own environment step was not affected: a
+  bool-declared key is already parsed (`parse_bool_word`, E004), and the
+  sibling libraries declare their axes `no_env`.
+  - New `axis_value(value)` / `axis_on(settings, flag)`: the one reading of
+    an axis. Accepted: `True`/`False`, `None` (off), `0`/`1`, and the words
+    `1/true/yes/on`, `0/false/no/off` (case- and space-insensitive).
+    Anything else, a blank string included, reads as **off** (fail closed).
+    `flags_on` goes through it.
+  - New system check `stapel_core.surface.E002` (ERROR): a registered flag
+    holds a value that is not one of the above; the message names
+    `<NAMESPACE>.<FLAG>` and the value. It covers mounted and unmounted
+    blocks, so view-level readers of the same key are named too.
+  - `gated_urls(enabled=...)` accepts only `True`, `False` or `None`; any
+    other value raises `TypeError` at URLconf import.
+
+  **Upgrade note.** Real booleans in settings behave as before. A deployment
+  that passed a string into an axis now gets the value it wrote (`"false"`
+  closes the surface) or, for an unrecognised value or a blank string, a
+  closed surface plus an E002 error at `manage.py check` (which blocks
+  `migrate`/`runserver`). Parse environment values in the settings module
+  (`stapel_core.conf.env_bool(name, default)`), or pass one of the accepted
+  words. Library readers that still test an axis with `bool(...)` or `if
+  settings.X:` should call `axis_on(settings, "X")` so the view-level check
+  agrees with the URLconf.
+
 ## [0.105.2] — 2026-12-16
 
 patch (0.105.2): `cdn_claims_sync --json` `totals` carries `measured`.
