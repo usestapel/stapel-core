@@ -21,7 +21,8 @@ from .api.pagination import (
     IDAnchorPagination,
     UpdatedAtAnchorPagination,
 )
-from .cdn.fields import CdnImageField, CdnImageListField
+from .cdn.claims import CdnClaim, UntrackedCdnRefWrite
+from .cdn.fields import CdnImageField, CdnImageListField, CdnRefField, CdnRefListField
 from .fieldspec import FieldSpec, FieldSpecError
 from .jwt.middleware import JWTAuthMiddleware
 from .jwt.utils import (
@@ -57,6 +58,10 @@ __all__ = [
     "build_info",
     "CdnImageField",
     "CdnImageListField",
+    "CdnRefField",
+    "CdnRefListField",
+    "CdnClaim",
+    "UntrackedCdnRefWrite",
     # Copy-seam field partition
     "FieldSpec",
     "FieldSpecError",

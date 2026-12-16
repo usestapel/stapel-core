@@ -8,6 +8,12 @@ from stapel_core.access.declaration import access  # light module — see outbox
 
 @access.ops  # task journal: hidden below HIGH, read-only in admin (AS-3)
 class TaskRecord(models.Model):
+    CDN_EXEMPT_FIELDS = {
+        "payload": "task input copied from its caller; the caller holds the claim",
+        "result": "task output handed back to its caller; the caller holds the claim",
+        "checkpoints": "intermediate task state; the caller holds the claim",
+    }
+
     PENDING = "pending"
     RUNNING = "running"
     DONE = "done"

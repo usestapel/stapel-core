@@ -3152,6 +3152,55 @@ until the author says which of the three it is.
 a field wrongly classified `never` passes green. What it removes is the field
 nobody ever classified.
 
+### CDN refs by construction — `CdnRefField` / `CdnRefListField` (`django/cdn/claims.py`)
+
+A model that stores a stapel-cdn ref must claim it, or the CDN's collector
+destroys the media `UNCLAIMED_TTL_HOURS` after upload. The claim belongs to
+the field type, not to the code that writes it:
+
+```python
+from stapel_core.django.cdn import CdnClaim, CdnRefField, CdnRefListField
+
+class Post(models.Model):
+    images = CdnRefListField(blank=True)                 # list[str]; item_key="key" for dicts
+    cover = CdnRefField(blank=True, default="")          # one ref, or a URL / named asset
+    cdn_claim = CdnClaim(
+        service="posts", entity_type="post",             # frozen identity: state it in a library
+        live=lambda p: p.status != "deleted",            # non-live claims nothing (soft delete)
+        watch=("status",),                               # non-ref fields live/extra_refs read
+        proof="tests/test_cdn_claims.py::test_post_media_survives_sweep",
+    )
+```
+
+- One claim per entity: the union of all `CdnRef*` fields (+ `extra_refs`),
+  key `<service>/<entity_type>/<entity_id>`; defaults app label / model name /
+  pk (`entity_id="user_id"` to keep an existing key). Only values shaped
+  `<kind>/<64 hex>` (`claims.CDN_HASH_REF_RE`) claim; URLs and named assets
+  are ignored, so a polymorphic column can be a ref field.
+- Covered by construction: `save()` (diff against the STORED row, one query,
+  skipped for `update_fields` that touch no ref/`watch` field), delete
+  (instance, queryset, cascade), `bulk_create`, fixtures. Published after
+  commit; a rollback publishes nothing; a failed publish never fails the
+  write (`cdn_claim_publish_failures_total`).
+- Refused: `QuerySet.update(<ref>=…)` / `bulk_update(…, [<ref>])` raise
+  `UntrackedCdnRefWrite` (`STAPEL_CDN_CLAIMS["UNTRACKED_WRITE"]`). Use
+  `claims.update(qs, **values)` / `claims.bulk_update(objs, fields)`.
+- Not seen at runtime: `F()` updates, raw SQL, another process, historical
+  models in data migrations (end those with `claims.resync(Model)`).
+  `manage.py cdn_claims_sync` re-asserts claims additively and idempotently
+  (measured `added` / `unresolved` through `cdn.refs_sync`; `--since 72h`,
+  `--dry-run`, `--json`); daily via `cdn.tasks.get_cdn_claims_beat_schedule()`.
+  `manage.py cdn_claims_audit [--sample 500]` finds refs held in other columns.
+- Boot checks (non-silenceable, tag `stapel_cdn`): **E003** a column named in
+  `claims.MEDIA_FIELD_NAMES` that is a plain Char/Text/JSON field (exempt with
+  `CDN_EXEMPT_FIELDS = {"image": "reason"}` on the model or
+  `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]`); **E004** two models with one claim
+  identity; **E005** a broken `cdn_claim`.
+- `CdnImageField` / `CdnImageListField` are typed subclasses: they claim too,
+  and keep E001/E002, their validation and their `deconstruct()`.
+- Test suites import `stapel_core.testing.cdn_untracked_write_gate` (autouse)
+  so the guard is `error` whatever the settings say.
+
 ### Signals (`signals.py`)
 
 In-process seams for host projects (analytics, cache warm-up,
@@ -3175,6 +3224,8 @@ delivery guarantees; cross-module facts still go through comm Actions.
 | `generate_error_docs [--lang X] [--out docs]` | Human-readable `docs/errors.<lang>.md` reference (i18n-shipping.md §4) |
 | `check_flows [--allow SUBSTRING]` | CI gate: flow documentation completeness |
 | `staff_group`, `reset_sequences` | Staff group fixture management; DB sequence reset |
+| `cdn_claims_sync [--app L] [--model app.M] [--since 72h] [--limit N] [--dry-run] [--json] [--fail-on-unresolved]` | Re-assert every CDN claim additively (the reconcile and the backfill); measured through `cdn.refs_sync` when reachable |
+| `cdn_claims_audit [--sample 500] [--json]` | Report CDN refs held in columns that are not `CdnRef*` fields; exit 1 on a hit |
 | `run_seeds [--list]` | Run the idempotent seed commands named in `settings.STAPEL_SEEDS`, in order (0.95.0). Unknown names fail before any seed runs; a failing seed is named. The generated `bootstrap.sh` calls it as an `optional "seeds"` step |
 
 ### Common Django settings (`django/settings.py`)

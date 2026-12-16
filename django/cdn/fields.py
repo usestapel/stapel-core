@@ -22,8 +22,18 @@ behavior, inherited verbatim from the legacy marketplace ``ImageType``/
 mistake cdn-modularity.md calls out — it made it impossible for a host
 project to add a new CDN type without forking stapel-core.
 
+``CdnRefField`` / ``CdnRefListField`` are the general form: "holds CDN refs
+if any", with no frozen type, and every ref they hold is CLAIMED by
+construction (``stapel_core.django.cdn.claims``) — the write of a ref and the
+registration of its claim cannot come apart. ``CdnImageField`` /
+``CdnImageListField`` are typed subclasses of them.
+
 Example usage:
     class MyModel(models.Model):
+        # Any ref (polymorphic columns allowed), claimed under <app>/<model>/<pk>
+        cover = CdnRefField(blank=True, default="")
+        attachments = CdnRefListField(item_key="key", blank=True)
+
         # Hash-backed image field (default ref_kind)
         photo = CdnImageField(image_type='product')
 
@@ -165,9 +175,182 @@ class CdnImageListWidget(forms.Textarea):
 # Model Fields
 # ============================================================================
 
-class CdnImageField(models.CharField):
+class TrackedRefValue:
+    """A ref-field value on its way from ``pre_save()`` to ``get_db_prep_save()``.
+
+    The wrapper is how the field tells a tracked write (``save()``,
+    ``bulk_create()``, anything that called ``pre_save``) from an untracked
+    one (``QuerySet.update()``, ``bulk_update()``), which reach
+    ``get_db_prep_save()`` with the bare value. See ``claims.py``.
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __repr__(self) -> str:
+        return f"TrackedRefValue({self.value!r})"
+
+
+def _check_callable_or_none(name, value):
+    if value is not None and not callable(value):
+        raise TypeError(f"{name} must be a callable or None, got {type(value).__name__}")
+
+
+class _CdnRefMixin:
+    """What every ``CdnRef*`` field shares: extraction, claim tracking, the guard.
+
+    None of the kwargs this mixin adds (``kinds``, ``item_key``,
+    ``refs_from``) is schema: none of them appears in ``deconstruct()``, so
+    changing one never produces a migration.
+    """
+
+    #: Marker read by ``claims`` (which cannot import this module at its top).
+    _cdn_holds_refs = True
+
+    def _init_ref_options(self, kinds, refs_from):
+        self.kinds = frozenset(kinds) if kinds is not None else None
+        self.refs_from = refs_from
+
+    def refs_of(self, value) -> frozenset:
+        """The CDN refs *value* holds: hash-shaped strings only (``CDN_HASH_REF_RE``)."""
+        from .claims import CDN_HASH_REF_RE
+
+        if self.refs_from is not None:
+            candidates = self.refs_from(value) or ()
+        else:
+            candidates = self._candidates(value)
+        return frozenset(
+            item for item in candidates
+            if isinstance(item, str) and CDN_HASH_REF_RE.match(item)
+        )
+
+    def _candidates(self, value):  # pragma: no cover - overridden
+        return ()
+
+    def _validate_kinds(self, refs):
+        if self.kinds is None:
+            return
+        for ref in refs:
+            kind = ref.split("/", 1)[0]
+            if kind not in self.kinds:
+                raise ValidationError(
+                    f"CDN ref kind {kind!r} is not allowed here "
+                    f"(allowed: {sorted(self.kinds)})"
+                )
+
+    def pre_save(self, model_instance, add):
+        from . import claims
+
+        value = super().pre_save(model_instance, add)
+        claims.field_pre_save(self, model_instance)
+        return TrackedRefValue(value)
+
+    def get_db_prep_save(self, value, connection):
+        if isinstance(value, TrackedRefValue):
+            value = value.value
+        elif not (hasattr(value, "as_sql") or hasattr(value, "resolve_expression")):
+            from . import claims
+
+            claims.untracked_write(self)
+        return super().get_db_prep_save(value, connection)
+
+
+class CdnRefField(_CdnRefMixin, models.CharField):
+    """One CDN ref, claimed by construction.
+
+    Holds "a ref if any": the column may also carry a URL, a Gravatar hash or
+    a named asset (a polymorphic avatar), and only values shaped like a
+    stapel-cdn hash ref (``<kind>/<64 hex>``) are claimed. Declaring it does
+    not require a wired CDN (no E002): a project without a CDN holds no refs,
+    and a claim published to nobody is harmless.
+
+    Every ``CdnRef*`` field of a model is part of ONE claim per entity, under
+    ``<service>/<entity_type>/<entity_id>`` (defaults: app label, model name,
+    pk; override with a ``cdn_claim = CdnClaim(...)`` class attribute). See
+    ``stapel_core.django.cdn.claims``.
+
+    Args:
+        kinds: optional allow-list of ref prefixes enforced by ``validate()``;
+            values that are not hash refs are not checked.
+        refs_from: optional module-level callable ``value -> iterable[str]``
+            for a value shape the default extraction does not cover.
+    """
+
+    description = "CDN ref (claimed by construction)"
+
+    def __init__(self, *args: Any, kinds=None, refs_from=None, **kwargs: Any) -> None:
+        _check_callable_or_none("refs_from", refs_from)
+        self._init_ref_options(kinds, refs_from)
+        kwargs.setdefault("max_length", 150)
+        super().__init__(*args, **kwargs)
+
+    def deconstruct(self):
+        name, path, args, kwargs = super().deconstruct()
+        if kwargs.get("max_length") == 150:
+            del kwargs["max_length"]
+        return name, path, args, kwargs
+
+    def _candidates(self, value):
+        return (value,) if isinstance(value, str) else ()
+
+    def validate(self, value, model_instance):
+        super().validate(value, model_instance)
+        self._validate_kinds(self.refs_of(value))
+
+
+class CdnRefListField(_CdnRefMixin, models.JSONField):
+    """A list of CDN refs (a gallery, attachments), claimed by construction.
+
+    Items are strings, or dicts whose ``item_key`` holds the ref (bare string
+    items are accepted alongside dicts — legacy rows). See ``CdnRefField``
+    for the claim and the extraction rule.
+
+    Args:
+        item_key: when items are dicts, the key that holds the ref.
+        kinds, refs_from: as on ``CdnRefField``.
+    """
+
+    description = "CDN ref list (claimed by construction)"
+
+    def __init__(self, *args: Any, item_key=None, kinds=None, refs_from=None, **kwargs: Any) -> None:
+        _check_callable_or_none("refs_from", refs_from)
+        self._init_ref_options(kinds, refs_from)
+        self.item_key = item_key
+        kwargs.setdefault("default", list)
+        super().__init__(*args, **kwargs)
+
+    def deconstruct(self):
+        name, path, args, kwargs = super().deconstruct()
+        if kwargs.get("default") is list:
+            del kwargs["default"]
+        return name, path, args, kwargs
+
+    def _candidates(self, value):
+        if not isinstance(value, (list, tuple)):
+            return ()
+        out = []
+        for item in value:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict) and self.item_key is not None:
+                out.append(item.get(self.item_key))
+        return out
+
+    def validate(self, value, model_instance):
+        super().validate(value, model_instance)
+        self._validate_kinds(self.refs_of(value))
+
+
+class CdnImageField(CdnRefField):
     """
     Django model field for storing a single CDN image reference.
+
+    A ``CdnRefField`` with a frozen ``image_type``: it claims its ref like
+    every ``CdnRef*`` field, and additionally validates the full ref shape,
+    carries the admin upload widget and ``get_<name>_url()``, and is covered
+    by ``stapel_core.cdn.E001``/``E002`` (it promises a working upload).
 
     Stores values in format: <type>/<id>
     - ref_kind='slug' (named assets, e.g. catalog/carousel): catalog/my-icon-name
@@ -192,7 +375,6 @@ class CdnImageField(models.CharField):
         _validate_ref_kind(ref_kind)
         self.image_type = image_type
         self.ref_kind = ref_kind
-        kwargs.setdefault('max_length', 150)
         super().__init__(**kwargs)
 
     def deconstruct(self):
@@ -200,8 +382,6 @@ class CdnImageField(models.CharField):
         kwargs['image_type'] = self.image_type
         if self.ref_kind != 'hash':
             kwargs['ref_kind'] = self.ref_kind
-        if kwargs.get('max_length') == 150:
-            del kwargs['max_length']
         return name, path, args, kwargs
 
     def validate(self, value, model_instance):
@@ -218,16 +398,13 @@ class CdnImageField(models.CharField):
         defaults.update(kwargs)
         return super().formfield(**defaults)
 
-    def contribute_to_class(self, cls, name):
-        super().contribute_to_class(cls, name)
+    def contribute_to_class(self, cls, name, *args, **kwargs):
+        super().contribute_to_class(cls, name, *args, **kwargs)
         # Add helper method to get the CDN URL. Unified with stapel-cdn's
         # canonical template `{base}{type}/{hash}/{tier}{branch}.webp`
-        # (images-and-cdn.md §0.1 — this used to be a second, drifted
-        # template). Tier semantics (0.6.0): thumbnail tiers (<= 120) are
-        # single min-side files; preview tiers are branched — `branch`
-        # defaults to "w", pass "h" for the height branch. The old
-        # signature get_<name>_url(variant='720') keeps working and now
-        # resolves to the w-branch file that actually exists.
+        # (images-and-cdn.md §0.1). Tier semantics (0.6.0): thumbnail tiers
+        # (<= 120) are single min-side files; preview tiers are branched —
+        # `branch` defaults to "w", pass "h" for the height branch.
         def get_cdn_url(instance, variant='720', branch=None):
             value = getattr(instance, name)
             if not value:
@@ -249,9 +426,11 @@ class CdnImageField(models.CharField):
         )
 
 
-class CdnImageListField(models.JSONField):
+class CdnImageListField(CdnRefListField):
     """
     Django model field for storing a list of CDN image references.
+
+    A ``CdnRefListField`` with a frozen ``image_type`` (see ``CdnImageField``).
 
     Stores values as JSON array: ["type/id1", "type/id2", ...]
 
@@ -272,7 +451,6 @@ class CdnImageListField(models.JSONField):
         self.image_type = image_type
         self.max_images = max_images
         self.ref_kind = ref_kind
-        kwargs.setdefault('default', list)
         kwargs.setdefault('blank', True)
         super().__init__(**kwargs)
 
@@ -282,9 +460,6 @@ class CdnImageListField(models.JSONField):
         kwargs['max_images'] = self.max_images
         if self.ref_kind != 'hash':
             kwargs['ref_kind'] = self.ref_kind
-        # Remove defaults
-        if kwargs.get('default') is list:
-            del kwargs['default']
         if kwargs.get('blank') is True:
             del kwargs['blank']
         return name, path, args, kwargs
@@ -367,3 +542,9 @@ class CdnImageListFormField(forms.JSONField):
                 validate_cdn_reference(item, self.image_type, self.ref_kind)
             except ValidationError as e:
                 raise ValidationError(f"Item {i}: {e.message}")
+
+
+# Connects the class_prepared receiver that registers claim models; it must be
+# in place before the first model declaring a CdnRef* field is created, and
+# every such model imports this module first.
+from . import claims as _claims  # noqa: E402,F401

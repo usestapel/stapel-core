@@ -38,7 +38,31 @@ cdn_settings = AppSettings(
     no_env=("ASSET_TYPES",),
 )
 
+#: ``STAPEL_CDN_CLAIMS`` — the claim mechanism of ``CdnRef*`` fields
+#: (``stapel_core.django.cdn.claims``). Separate from ``STAPEL_CDN`` because
+#: holders without a CDN of their own read it too.
+#:
+#: ``UNTRACKED_WRITE``: what a ``QuerySet.update()`` / ``bulk_update()`` of a
+#: ref field does — ``"error"`` (default; raises ``UntrackedCdnRefWrite``) or
+#: ``"warn"`` (logs and writes without a claim).
+#: ``EXEMPT_FIELDS``: ``{"app_label.ModelName.field": "reason"}`` for media-named
+#: fields of models the project cannot edit (``CDN_EXEMPT_FIELDS`` is the
+#: class-attribute form for models it can); read by ``stapel_core.cdn.E003``
+#: and ``cdn_claims_audit``.
+CLAIMS_DEFAULTS = {
+    "UNTRACKED_WRITE": "error",
+    "EXEMPT_FIELDS": {},
+}
+
+claims_settings = AppSettings(
+    "STAPEL_CDN_CLAIMS",
+    defaults=CLAIMS_DEFAULTS,
+    no_env=("EXEMPT_FIELDS",),
+)
+
 __all__ = [
+    "CLAIMS_DEFAULTS",
+    "claims_settings",
     "cdn_settings",
     "DEFAULTS",
     "DEFAULT_ASSET_TYPES",

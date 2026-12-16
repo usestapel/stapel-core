@@ -1,5 +1,58 @@
 # Changelog
 
+## [Unreleased]
+
+minor: CDN refs by construction. No migration in core; **behaviour change**
+for any model declaring `CdnImageField` / `CdnImageListField` (they now claim
+and are guarded), and new ERROR-level, non-silenceable boot checks.
+
+### Added
+
+- `CdnRefField` / `CdnRefListField` (`stapel_core.django.cdn`): fields that
+  claim the CDN refs they hold on every ORM write path. All `CdnRef*` fields
+  of a model form one claim per entity under
+  `<service>/<entity_type>/<entity_id>` (defaults: app label, model name, pk),
+  overridable with `cdn_claim = CdnClaim(service=…, entity_type=…,
+  entity_id=…, live=…, watch=…, extra_refs=…, proof=…)`. Only values shaped
+  `<kind>/<64 hex>` claim (`claims.CDN_HASH_REF_RE`). Kwargs `kinds`,
+  `item_key`, `refs_from` are not schema (never in `deconstruct()`).
+- `stapel_core.django.cdn.claims`: the registry (`registered_claims`,
+  `claim_for`, `claim_refs`, `claim_key`), `UntrackedCdnRefWrite`, the
+  sanctioned `update(queryset, **values)` / `bulk_update(objs, fields)`, and
+  `resync(model_or_queryset)`; `MEDIA_FIELD_NAMES`.
+- `manage.py cdn_claims_sync` (additive, idempotent reconcile and backfill;
+  measured `added` / `unresolved` through `cdn.refs_sync`) and
+  `manage.py cdn_claims_audit` (refs held outside a claiming field, in the
+  data). Daily beat entry: `stapel_core.django.cdn.tasks.get_cdn_claims_beat_schedule()`.
+- Boot checks `stapel_core.cdn.E003` (a media-named Char/Text/JSON column that
+  is not a `CdnRef*` field), `E004` (claim identity collision), `E005`
+  (broken `cdn_claim`). All three are security-critical in `check_guard`:
+  `SILENCED_SYSTEM_CHECKS` does not mute them. Exempt a field with
+  `CDN_EXEMPT_FIELDS = {"field": "reason"}` on the model, or
+  `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]` for a model the project cannot edit.
+- `STAPEL_CDN_CLAIMS` settings (`UNTRACKED_WRITE`: `error` default / `warn`;
+  `EXEMPT_FIELDS`).
+- `stapel_core.testing.cdn_untracked_write_gate` (autouse when imported):
+  untracked ref writes raise in a test suite whatever the settings say.
+- Metric `cdn_claim_publish_failures_total{service,entity_type}`.
+
+### Changed
+
+- `CdnImageField` / `CdnImageListField` are subclasses of `CdnRefField` /
+  `CdnRefListField`: they claim their refs, and `QuerySet.update()` /
+  `bulk_update()` of them raises `UntrackedCdnRefWrite`. Their validation,
+  widgets, `get_<name>_url`, E001/E002 and `deconstruct()` output are
+  unchanged.
+- Core's own transport and log models declare `CDN_EXEMPT_FIELDS` (outbox
+  `event_json`, task `payload`/`result`/`checkpoints`, event `payload`,
+  gateway `args`): copies of refs whose source entity holds the claim.
+
+### Upgrade
+
+- Run `manage.py check --tag stapel_cdn` before deploying: every plain field
+  named like media (`images`, `cover`, `avatar`, `attachments`, …) fails E003
+  until it becomes a `CdnRef*` field or is exempted with a reason.
+
 ## [0.104.0] — 2026-12-12
 
 minor: additive. No migration, no new error code; one new INFO check id.
