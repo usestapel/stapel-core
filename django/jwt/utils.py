@@ -377,6 +377,25 @@ class ShadowUserConflict(IntegrityError):
     """
 
 
+class _ShadowRowPresent(IntegrityError):
+    """The row appeared before this token's INSERT was sent.
+
+    Raised inside the INSERT's savepoint, nothing sent, so that the loser
+    takes the same path a primary-key collision takes: the row is re-read and
+    this token's claims are applied to it. It never leaves this module.
+    """
+
+
+def _lock_token_insert(User, pk) -> None:
+    """Take the shadow INSERT lock for *pk*; raise when its row exists."""
+    from django.db import DEFAULT_DB_ALIAS
+
+    from stapel_core.django.users.shadow import _shadow_row_absent_locked
+
+    if not _shadow_row_absent_locked(User.objects, pk, DEFAULT_DB_ALIAS):
+        raise _ShadowRowPresent(f"shadow row for {pk} is already present")
+
+
 def _apply_jwt_fields(user, user_data: Dict[str, Any], phone=None):
     """Apply optional JWT fields (is_anonymous, auth_type, phone) to user."""
     if hasattr(user, "is_anonymous") and "is_anonymous" in user_data:
@@ -835,6 +854,7 @@ def _insert_token_row(User, pk, user_data, *, email, username, phone):
     any column (a phone under a host unique index included) leaves nothing
     behind and is seen by the conflict handler."""
     with transaction.atomic():
+        _lock_token_insert(User, pk)
         user = User.objects.create_user(
             pk=pk,
             email=email,
@@ -1038,6 +1058,7 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
             try:
                 if legacy:
                     with transaction.atomic():
+                        _lock_token_insert(User, pk)
                         user = User.objects.create_user(
                             pk=pk,
                             email=email,

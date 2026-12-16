@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Shadow user rows: the loser of a first-sight race no longer sends an INSERT
+  the server refuses. `create_shadow_row` / `ensure_shadow_user` and the JWT
+  first-sight mirror (`get_or_create_user_from_jwt`, both identity-conflict
+  modes) take a transaction-level advisory lock on the user id (PostgreSQL)
+  and re-read the row inside the INSERT's savepoint; a concurrent writer of
+  the same id waits, finds the row and takes the existing loser path (the
+  event path returns the row untouched, the token path applies its claims).
+  Two consumers of the same registration event therefore no longer log
+  `duplicate key value violates unique constraint "users_pkey"` at ERROR.
+  The row is still written by `Model.save()`, so the model's `save()` and
+  `pre_save`/`post_save` receivers run as before. Other backends only get the
+  re-check; the primary-key fallback is unchanged.
+
 ## [0.105.2] — 2026-12-16
 
 patch (0.105.2): `cdn_claims_sync --json` `totals` carries `measured`.

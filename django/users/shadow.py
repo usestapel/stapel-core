@@ -101,6 +101,43 @@ RESERVED_HOLDER = "reserved username"
 _REFUSAL_PATHS = ("token", "event")
 
 
+#: First key of the advisory lock that serialises first-sight INSERTs of one
+#: user id; the second key is derived from the id.
+_INSERT_LOCK_CLASS = 0x53484457
+
+
+def _insert_lock_key(uid) -> int:
+    text = str(uid).strip()
+    if _is_uuid(text):
+        text = str(uuid.UUID(text))
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:4], "big", signed=True)
+
+
+def _shadow_row_absent_locked(manager, uid, using: str) -> bool:
+    """Is there still no row under *uid*? Asked under the INSERT lock.
+
+    Call it inside ``transaction.atomic(using=using)``, right before the
+    INSERT, and insert only on ``True``. On PostgreSQL it first takes a
+    transaction-level advisory lock keyed on the id, so a concurrent writer of
+    the same id waits until this transaction ends and then finds the row: the
+    loser of a first-sight race sends no INSERT, and the server logs no unique
+    violation. The row is still written by ``save()``, so the model's
+    ``save()`` and its ``pre_save``/``post_save`` receivers run as before. On
+    other backends only the re-check runs; a writer that does not take the
+    lock still loses on the primary key, which every caller handles.
+    """
+    from django.db import connections
+
+    connection = connections[using]
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(%s, %s)",
+                [_INSERT_LOCK_CLASS, _insert_lock_key(uid)],
+            )
+    return not manager.filter(pk=uid).exists()
+
+
 def _create_users_from_token() -> bool:
     from stapel_core.django.jwt.utils import _create_users_from_token as _flag
 
@@ -405,8 +442,11 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
       ``from None``.
 
     Every INSERT runs in a savepoint, so a caller's transaction stays usable
-    after any outcome. *uid* is the string form, exactly as the token seam
-    receives it from a claim. This function neither logs a refusal nor
+    after any outcome. Before it, the id is locked and re-read (see
+    :func:`_shadow_row_absent_locked`): a concurrent writer of the same id
+    returns the row without sending an INSERT the server would refuse. *uid*
+    is the string form, exactly as the token seam receives it from a claim.
+    This function neither logs a refusal nor
     remembers it; :func:`ensure_shadow_user` does both.
     """
     from django.contrib.auth import get_user_model
@@ -454,6 +494,8 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
     def insert() -> bool:
         try:
             with transaction.atomic(using=manager.db):
+                if not _shadow_row_absent_locked(manager, uid, manager.db):
+                    return False
                 user.save(force_insert=True, using=manager.db)
         except IntegrityError:
             return False
