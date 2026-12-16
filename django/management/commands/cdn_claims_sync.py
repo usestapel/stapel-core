@@ -116,6 +116,7 @@ class Command(BaseCommand):
             "refs": sum(r.refs for r, _ in results),
             "published": sum(r.published for r, _ in results),
             "failed": failed,
+            "measured": measured,
             "added": sum(r.added for r, _ in results) if measured else None,
             "unresolved": unresolved if measured else None,
         }
