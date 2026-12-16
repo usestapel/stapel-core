@@ -44,6 +44,19 @@ release, E004/E005 at ERROR).
   whole current set), so the last of two racing writers claims what its row
   holds. `QuerySet.update` / `bulk_update` of a `watch` or `entity_id` field
   are refused like ref fields (route through `claims.update`).
+- `stapel_core.cdn.E006` (security-critical): `Model.save_base` was replaced
+  after the guard captured it. `E005` also reports a `watch` / `entity_id`
+  field that lives on a multi-table-inheritance parent (the child's `update()`
+  of it escapes the guard); declare the claim on the parent.
+- Cost: every save of a holder with refs publishes one `cdn.refs_sync` event
+  (the full set, not a diff); in a monolith the media side takes
+  `SELECT ... FOR UPDATE` on the media rows it touches. Historical models
+  inherit the guarded field classes harmlessly (never registered).
+- Writes to a relation made by a deletion's collector (`SET_NULL`,
+  `SET_DEFAULT`, `SET(...)`) are not untracked writes, whatever the value
+  (a named residual: the reconcile re-asserts the claim). `F()` / `Func`
+  values on a ref or watched field save normally; unbound clones of guarded
+  fields pickle.
 - `stapel_core.cdn.W001`: a beat process with claim models whose schedule
   lacks the daily or the weekly full-scan reconcile entry.
 - `stapel_core.testing.cdn_untracked_write_gate` (autouse when imported):

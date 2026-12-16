@@ -3192,13 +3192,20 @@ class Post(models.Model):
   would revive refs nobody claims. Use `claims.update(qs, **values)` /
   `claims.bulk_update(objs, fields)`. `watch`/`entity_id` fields are guarded
   by swapping the field instance's class for a same-named subclass, so
-  `deconstruct()` and migrations are unchanged. Exception: `None` written to
-  a relation by a deletion's SET_NULL cascade (it can only leave a stale
-  claim — a leak).
+  `deconstruct()` and migrations are unchanged. Exception: any write
+  to a relation made by a deletion's collector (`SET_NULL`, `SET_DEFAULT`,
+  `SET(...)`) is allowed whatever the value — it cannot be routed elsewhere
+  and can only leave a stale claim (a leak the reconcile re-asserts; named
+  residual). A relation written by `update()` outside a deletion still raises.
+  Unbound clones of the guarded fields pickle as the base class.
 - Multi-table inheritance: a child of a holder is its own claim identity
   (`<app>/<child>/<pk>`), and a write through the parent model claims the
   same refs under the parent's key. Two keys hold the refs; dropping a ref
   through one leaves the other's claim — a leak, never a loss.
+  A `watch` / `entity_id` field that lives on an MTI PARENT is reported by
+  **E005**: the child's `.update()` of it writes the parent table through the
+  parent's queryset, which the child's claim cannot guard. Declare the claim
+  on the parent, or watch a field of the child (a primary key is fine).
 - Not seen at runtime: `F()` updates, raw SQL, another process, historical
   models in data migrations (end those with `claims.resync(Model)`).
   `manage.py cdn_claims_sync` re-asserts claims additively and idempotently
@@ -3215,7 +3222,17 @@ class Post(models.Model):
   on it (exempt with
   `CDN_EXEMPT_FIELDS = {"image": "reason"}` on the model or
   `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]`); **E004** two models with one claim
-  identity; **E005** a broken `cdn_claim`.
+  identity; **E005** a broken `cdn_claim`; **E006** `Model.save_base` was
+  replaced after the guard captured it (the guard reads that frame off the
+  stack; a wrapped or patched `save_base` makes every save look untracked).
+- Cost of the re-assert: one `cdn.refs_sync` event per save of a holder that
+  has refs (not per field; a holder with none publishes nothing), plus the one
+  stored-row read. In a monolith (the Function resolves in-process) the media
+  side takes `SELECT ... FOR UPDATE` on the media rows it touches inside the
+  event, so hot holders sharing media serialise on those rows briefly. Use
+  `update_fields` that touch no ref/`watch`/`entity_id` field to skip both.
+- Historical models (migrations) inherit the guarded field classes harmlessly:
+  they are not registered, so nothing is guarded or published for them.
 - `CdnImageField` / `CdnImageListField` are typed subclasses: they claim too,
   and keep E001/E002, their validation and their `deconstruct()`.
 - Test suites import `stapel_core.testing.cdn_untracked_write_gate` (autouse)

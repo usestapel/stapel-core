@@ -59,6 +59,10 @@ E005_BROKEN_CLAIM = declare_security_critical(
     "stapel_core.cdn.E005",
     "a claim declaration that cannot be evaluated claims nothing",
 )
+E006_SAVE_BASE_PATCHED = declare_security_critical(
+    "stapel_core.cdn.E006",
+    "Model.save_base was replaced; the claim guard can no longer tell a tracked save from an untracked write",
+)
 
 CDN_MEDIA_EXISTS = "cdn.media_exists"
 
@@ -313,7 +317,33 @@ def check_claim_declarations(app_configs=None, models=None, **kwargs):
     return findings
 
 
+@checks.register("stapel_cdn")
+def check_save_base_intact(app_configs=None, **kwargs):
+    """E006 — ``Model.save_base`` is no longer the function the guard captured.
+
+    The guard reads the ``save_base`` frame off the stack to tell ``save()``
+    from ``QuerySet.update()``; a patched or wrapped ``save_base`` hides that
+    frame and every save would then look untracked (or worse, the reverse).
+    """
+    from django.db.models.base import Model
+
+    from .claims import _SAVE_BASE_CODE
+
+    if Model.save_base.__code__ is _SAVE_BASE_CODE:
+        return []
+    return [SecurityCriticalError(
+        "django.db.models.Model.save_base was replaced after stapel_core's CDN "
+        "claims captured it (a monkey-patch, a wrapper or a patched Django). "
+        "The untracked-write guard cannot identify saves and cannot be trusted.",
+        hint="Remove the patch, or apply it before stapel_core.django.cdn.claims "
+             "is imported and keep the original code object.",
+        id=E006_SAVE_BASE_PATCHED,
+    )]
+
+
 __all__ = [
+    "E006_SAVE_BASE_PATCHED",
+    "check_save_base_intact",
     "E003_UNSANCTIONED_MEDIA_FIELD",
     "E004_CLAIM_IDENTITY_COLLISION",
     "E005_BROKEN_CLAIM",

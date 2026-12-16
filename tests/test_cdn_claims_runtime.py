@@ -156,8 +156,35 @@ class ClaimMtiChild(ClaimList):
         app_label = "users"
 
 
+class ClaimCounter(models.Model):
+    cover = CdnRefField(blank=True, default="")
+    counter = models.IntegerField(default=0)
+
+    cdn_claim = CdnClaim(service="claimtest", entity_type="counter", watch=("counter",))
+
+    class Meta:
+        app_label = "users"
+
+
+class ClaimFkInputs(models.Model):
+    """FKs a claim reads, whose on_delete writes the column through the collector."""
+
+    cover = CdnRefField(blank=True, default="")
+    owner = models.ForeignKey(ClaimParent, on_delete=models.SET_DEFAULT, default=0,
+                              db_constraint=False, related_name="+")
+    group = models.ForeignKey(ClaimParent, on_delete=models.SET(lambda: 0),
+                              db_constraint=False, related_name="+")
+
+    cdn_claim = CdnClaim(service="claimtest", entity_type="fkinputs", entity_id="owner",
+                         watch=("group",))
+
+    class Meta:
+        app_label = "users"
+
+
 MODELS = [ClaimSingle, ClaimList, ClaimDictItems, ClaimSoft, ClaimParent,
-          ClaimChild, ClaimOwned, ClaimTyped, ClaimBody, ClaimMtiChild]
+          ClaimChild, ClaimOwned, ClaimTyped, ClaimBody, ClaimMtiChild,
+          ClaimCounter, ClaimFkInputs]
 
 
 @pytest.fixture
@@ -978,3 +1005,71 @@ def test_beat_callable_calls_the_command(monkeypatch):
     func = getattr(tasks.cdn_claims_sync, "run", tasks.cdn_claims_sync)
     func()
     assert called == [(("cdn_claims_sync",), {"since": "72h"})]
+
+
+# ---------------------------------------------------------------------------
+# Final-review items
+# ---------------------------------------------------------------------------
+
+
+def test_f_expression_save_of_a_watched_field_reaches_the_compiler(cdn):
+    obj = ClaimCounter.objects.create(cover=A)
+    obj.counter = F("counter") + 1
+    obj.save()
+    assert ClaimCounter.objects.get(pk=obj.pk).counter == 1
+
+
+def test_f_expression_save_of_a_ref_field_reaches_the_compiler(cdn):
+    obj = ClaimSingle.objects.create(cover=A)
+    obj.cover = F("cover")
+    obj.save()
+    assert ClaimSingle.objects.get(pk=obj.pk).cover == A
+
+
+def test_deleting_the_row_an_fk_input_points_at_is_not_an_untracked_write(cdn):
+    p1, p2 = ClaimParent.objects.create(), ClaimParent.objects.create()
+    holder = ClaimFkInputs.objects.create(cover=A, owner=p1, group=p2)
+    p1.delete()  # SET_DEFAULT on the entity_id FK
+    p2.delete()  # SET(...) on the watch FK
+    holder.refresh_from_db()
+    assert (holder.owner_id, holder.group_id) == (0, 0)
+
+
+def test_fk_input_written_outside_a_deletion_still_raises(cdn):
+    p = ClaimParent.objects.create()
+    ClaimFkInputs.objects.create(cover=A, owner=p, group=p)
+    with pytest.raises(UntrackedCdnRefWrite):
+        ClaimFkInputs.objects.update(group=None)
+
+
+def test_unbound_clone_of_a_guarded_field_pickles(cdn):
+    import pickle
+
+    from django.db.migrations.state import ModelState
+
+    field = ClaimSoft._meta.get_field("status")
+    clone = field.clone()
+    assert pickle.loads(pickle.dumps(clone)).deconstruct()[1:] == field.deconstruct()[1:]
+    state = ModelState.from_model(ClaimSoft)
+    again = pickle.loads(pickle.dumps(state))
+    assert list(again.fields) == list(state.fields)
+    # a bound field still pickles by reference
+    assert pickle.loads(pickle.dumps(field)) is field
+
+
+def test_loaddata_of_a_claim_model_passes_the_guard_in_error_mode(cdn, tmp_path):
+    ClaimSingle.objects.create(cover=A, title="t")
+    fixture = tmp_path / "claims.json"
+    call_command("dumpdata", "users.claimsingle", output=str(fixture))
+    ClaimSingle.objects.all().delete()
+    cdn.reset_calls()
+    with force_untracked_write_mode("error"):
+        call_command("loaddata", str(fixture), verbosity=0)
+    assert ClaimSingle.objects.get().cover == A
+    assert [p[2] for p in cdn.published()] == [[A]]
+
+
+def test_save_base_code_is_the_one_the_guard_captured():
+    from django.db.models.base import Model
+
+    assert Model.save_base.__code__ is claims._SAVE_BASE_CODE

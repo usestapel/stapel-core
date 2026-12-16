@@ -16,6 +16,8 @@ from stapel_core.django.cdn.checks import (
     E003_UNSANCTIONED_MEDIA_FIELD,
     E004_CLAIM_IDENTITY_COLLISION,
     E005_BROKEN_CLAIM,
+    E006_SAVE_BASE_PATCHED,
+    check_save_base_intact,
     check_claim_declarations,
     check_claim_identity_unique,
     check_media_fields_use_ref_type,
@@ -248,3 +250,49 @@ def test_manage_py_check_reports_a_plain_field_and_silencing_does_not_mute_it(pl
         settings.STAPEL_CDN_CLAIMS = {"E003_LEVEL": level}
         found = [m for m in checks.run_checks(tags=["stapel_cdn"]) if m.id == E003_UNSANCTIONED_MEDIA_FIELD]
         assert found and found[0].level == severity and not found[0].is_silenced()
+
+
+@isolate_apps("stapel_core.django.users")
+def test_e005_reports_a_watch_field_that_lives_on_an_mti_parent():
+    class MtiBase(models.Model):
+        status = models.CharField(max_length=10, default="live")
+
+        class Meta:
+            app_label = "users"
+
+    class MtiHolder(MtiBase):
+        cover = CdnRefField(blank=True, default="")
+        mine = models.CharField(max_length=10, default="")
+
+        cdn_claim = CdnClaim(watch=("status",))
+
+        class Meta:
+            app_label = "users"
+
+    class MtiOk(MtiBase):
+        cover = CdnRefField(blank=True, default="")
+        mine = models.CharField(max_length=10, default="")
+
+        cdn_claim = CdnClaim(watch=("mine",), entity_id="id")
+
+        class Meta:
+            app_label = "users"
+
+    found = check_claim_declarations(models=[MtiHolder])
+    assert ids(found) == [E005_BROKEN_CLAIM]
+    assert "multi-table-inheritance" in found[0].msg
+    assert check_claim_declarations(models=[MtiOk]) == []
+
+
+def test_e006_fires_when_save_base_is_wrapped(monkeypatch):
+    from django.db.models.base import Model
+
+    assert check_save_base_intact() == []
+    original = Model.save_base
+
+    def wrapper(self, *a, **kw):
+        return original(self, *a, **kw)
+
+    monkeypatch.setattr(Model, "save_base", wrapper)
+    assert ids(check_save_base_intact()) == [E006_SAVE_BASE_PATCHED]
+    assert is_security_critical(E006_SAVE_BASE_PATCHED)

@@ -55,6 +55,8 @@ from typing import Any, Callable, Iterable, Iterator
 from django.apps import apps as global_apps
 from django.db import router, transaction
 from django.db.models.base import Model, ModelState
+from django.db.models.deletion import Collector
+from django.db.models.fields import _empty as _empty_field
 from django.db.models.signals import class_prepared, post_delete, post_save, pre_save
 
 logger = logging.getLogger(__name__)
@@ -183,6 +185,15 @@ def declared_claim(model) -> CdnClaim | None:
     return declared if isinstance(declared, CdnClaim) else None
 
 
+def _inherited_problem(what: str, name: str, meta) -> str:
+    return (
+        f"{what} names {name!r}, which lives on a multi-table-inheritance parent of "
+        f"{meta.label}: the parent table is written through the parent's "
+        "QuerySet, which this claim cannot guard. Declare the claim on the "
+        "parent, or watch a field of the child"
+    )
+
+
 def resolve_claim(model) -> ResolvedClaim:
     """Fill in the defaults of *model*'s claim; never raises (E005 reports)."""
     meta = model._meta
@@ -207,6 +218,9 @@ def resolve_claim(model) -> ResolvedClaim:
         if f is None or not getattr(f, "concrete", False):
             problems.append(f"watch names {name!r}, which is not a concrete field of {meta.label}")
             continue
+        if f not in meta.local_concrete_fields:
+            problems.append(_inherited_problem("watch", name, meta))
+            continue
         touch.update({f.name, f.attname})
         if f.name not in read:
             read.append(f.name)
@@ -216,6 +230,8 @@ def resolve_claim(model) -> ResolvedClaim:
         f = _field_named(entity_id)
         if f is None:
             problems.append(f"entity_id names {entity_id!r}, which is not a field of {meta.label}")
+        elif getattr(f, "concrete", False) and not f.primary_key and f not in meta.local_concrete_fields:
+            problems.append(_inherited_problem("entity_id", entity_id, meta))
         else:
             touch.update({f.name, f.attname})
             if f.name not in read and not f.primary_key:
@@ -346,7 +362,18 @@ class _ClaimInputFieldMixin:
     def pre_save(self, model_instance, add):
         from .fields import TrackedRefValue
 
-        return TrackedRefValue(super().pre_save(model_instance, add))
+        value = super().pre_save(model_instance, add)
+        if hasattr(value, "resolve_expression"):
+            return value  # F()/Func: the compiler must see the expression itself
+        return TrackedRefValue(value)
+
+    def __reduce__(self):
+        # An unbound clone is pickled by class; the guarded subclass shares its
+        # qualname with the base, so pickle would refuse it. Rebuild as the base.
+        reduced = super().__reduce__()
+        if reduced[0] is _empty_field and reduced[1] and reduced[1][0] is type(self):
+            reduced = (reduced[0], (type(self)._cdn_base,), *reduced[2:])
+        return reduced
 
     def get_db_prep_save(self, value, connection):
         from .fields import TrackedRefValue
@@ -369,6 +396,7 @@ def _guarded_class(cls: type) -> type:
         guarded = type(cls.__name__, (_ClaimInputFieldMixin, cls), {
             "__module__": cls.__module__,
             "__qualname__": cls.__qualname__,
+            "_cdn_base": cls,
         })
         _GUARDED_CLASSES[cls] = guarded
     return guarded
@@ -386,6 +414,8 @@ def _guard_claim_inputs(claim: ResolvedClaim) -> None:
             continue  # E005 reports it
         if not getattr(f, "concrete", False) or f.primary_key or _holds_refs(f):
             continue
+        if f not in meta.local_concrete_fields:
+            continue  # an MTI parent's field: E005 reports it
         f.__class__ = _guarded_class(type(f))
 
 
@@ -627,6 +657,19 @@ def _untracked_mode() -> str:
     return mode if mode in ("error", "warn") else "error"
 
 
+_COLLECTOR_DELETE_CODE = Collector.delete.__code__
+
+
+def _in_deletion_collector() -> bool:
+    """``Collector.delete`` is on this stack: the write is a deletion's."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_code is _COLLECTOR_DELETE_CODE:
+            return True
+        frame = frame.f_back
+    return False
+
+
 def _in_raw_save(model) -> bool:
     """A fixture (``raw=True``) save of *model* is running on this stack:
     Django skips ``Field.pre_save`` for it, and it is claimed by the signals."""
@@ -654,10 +697,11 @@ def untracked_write(field, value=None) -> None:
     if _in_raw_save(model):
         return
     holds_refs = _holds_refs(field)
-    if not holds_refs and value is None and field.is_relation:
-        # The SET_NULL / SET_DEFAULT cascade of a deletion writes this way and
-        # cannot be routed elsewhere; it can only move a claim to a stale key
-        # (a leak). Named residual; the reconcile re-asserts.
+    if not holds_refs and field.is_relation and _in_deletion_collector():
+        # The SET_NULL / SET_DEFAULT / SET(...) update of a deletion writes
+        # this way, whatever the value, and cannot be routed elsewhere; it can
+        # only move a claim to a stale key (a leak). Named residual; the
+        # reconcile re-asserts.
         return
     what = "a CDN ref field" if holds_refs else "a field its CDN claim reads (watch / entity_id)"
     message = (

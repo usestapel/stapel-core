@@ -245,6 +245,8 @@ class _CdnRefMixin:
 
         value = super().pre_save(model_instance, add)
         claims.field_pre_save(self, model_instance)
+        if hasattr(value, "resolve_expression"):
+            return value  # F()/Func: the compiler must see the expression itself
         return TrackedRefValue(value)
 
     def get_db_prep_save(self, value, connection):
