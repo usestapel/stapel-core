@@ -2,47 +2,65 @@
 
 ## [Unreleased]
 
+minor (0.106.0): bool settings read strictly from every source; new blocking
+checks `stapel_core.conf.E005` and `stapel_core.surface.E002`.
+
 ### Security
 
-- **A bool setting written as a string reads as a bool, from every source.**
-  `AppSettings` parsed a bool-declared key from the environment, but handed
-  a value from the `STAPEL_<MOD>` dict or a flat Django setting back as is.
-  A host forwarding an env var there (`"USE_MOCK_SMS_OTP":
-  os.environ.get(...)`) passed `"false"`, which is truthy: the switch turned
-  ON, and every `bool(getattr(conf, KEY))` / `if conf.KEY:` reader in every
-  library agreed. The dict, the flat setting and the environment now share
-  one rule, `stapel_core.conf.strict_bool`: a real bool stays; `0`/`1` and
-  `1/true/yes/on`, `0/false/no/off` (case- and space-insensitive) convert;
-  `None` or blank is unset (declared default); anything else runs the
-  declared default and is the new **`stapel_core.conf.E005`** (ERROR,
-  names `<NAMESPACE>.<KEY>`, where it was set and the value's type).
-  `AppSettings.bool_rejected(key)` reports it per key. New
-  `AppSettings(literal_bools=(...))` for a trust hatch that opens only on a
-  real `True` (a word there is rejected, default + E005);
-  `STAPEL_DELEGATION["ACCEPT"]` declares it, so its "only a real True"
-  rule is unchanged.
-- **Surface axes fail closed.** `stapel_core.django.surface.flags_on` read
-  each flag with `bool(...)`. It now goes through the new
-  `axis_on(settings, flag)` / `axis_value(value)`: a value that is not a
-  boolean answer reads as **off**, even for an axis whose default is on
-  (for a surface, off is always the safe side; for a general bool key the
-  declared default is the fallback, because `False` is not always safe).
-  A settings object or key `AppSettings` does not coerce (a key without a
-  bool default, a plain namespace) is reported by the new
-  **`stapel_core.surface.E002`** (ERROR); an `AppSettings` bool key by
-  E005/E004. `gated_urls(enabled=...)` accepts only `True`, `False` or
-  `None` (`TypeError` otherwise).
+- **A bool setting written as a string reads as a bool.** `AppSettings`
+  parsed a bool-declared key from the environment but handed a value from
+  the `STAPEL_<MOD>` dict or a flat Django setting back as is, so a host
+  forwarding an env var there (`"USE_MOCK_SMS_OTP": os.environ.get(...)`)
+  passed `"false"`, truthy for every `bool(getattr(conf, KEY))` /
+  `if conf.KEY:` reader. The rule now, for a key whose declared default is
+  a bool:
 
-  **Upgrade note.** Real booleans behave as before. A string in a bool
-  setting now means what it says (`"false"` is `False`). A value that is no
-  boolean answer, which used to be truthy, now runs the declared default (or
-  closes the surface) and fails `manage.py check`, which blocks
-  `migrate`/`runserver`: fix the value or parse the environment in the
-  settings module with `stapel_core.conf.env_bool`. `None` on a bool key now
-  means the declared default rather than falsy; a key whose default is
-  `True` set to `None` is now on. Library readers may keep `bool(getattr(...))`
-  on `AppSettings` bool keys; surface checks should call `axis_on` so the
-  view agrees with the URLconf.
+  | Source | `True`/`False` | `0`/`1` | true/false words¹ | `None` | blank / whitespace | anything else |
+  |---|---|---|---|---|---|---|
+  | dict / flat setting | as is | bool | bool | `False` | `False` | declared default² + **E005** + one `logger.error` |
+  | environment | — | bool | bool | — | unset → declared default | declared default² + **E004** + one `logger.error` |
+
+  ¹ `1/true/yes/on`, `0/false/no/off`, case- and space-insensitive
+  (`stapel_core.conf.strict_bool`). ² `False` instead for a surface axis
+  (below). `None` and blank in the settings module read `False` exactly as
+  `bool()` did in 0.105.x; only the environment treats blank as unset.
+  `AppSettings.bool_rejected(key)` reports the rejection recorded when the
+  value was read (cleared with the cache by `reload()`). E005 shows the
+  value's type, and the value only when it is a number or a short word.
+  `AppSettings(literal_bools=(...))` marks a trust hatch that opens only on
+  a real `True` (any word is rejected); `STAPEL_DELEGATION["ACCEPT"]`
+  declares it, so its rule is unchanged.
+- **Surface axes fail closed, for every reader.** `flags_on` read flags
+  with `bool(...)`; it now uses `axis_on(settings, flag)` / `axis_value`.
+  A value that is no boolean answer reads as **off**. `gated_urls` declares
+  every flag it registers `fail_closed` on the `AppSettings`
+  (`mark_fail_closed`), so a plain `settings.FLAG` read in a view agrees
+  with the URLconf; a package may also declare `fail_closed=(...)` itself
+  for reads before its URLconf is imported. A non-`AppSettings` object or a
+  key without a bool default is reported by **`stapel_core.surface.E002`**
+  (type only, never the value). `gated_urls(enabled=...)` accepts only
+  `True`, `False` or `None` (`TypeError` otherwise).
+
+### Fixed
+
+- `AppSettings` built before Django was importable (a conf module loaded as
+  a pytest plugin, before the test settings) never connected
+  `setting_changed` and kept serving its first values; it now retries at the
+  next read. With stapel-auth installed beside core, `tests/test_presets.py`
+  was order-dependent because of it.
+- `stapel_core.django.presets`: the posture check reads a bool posture key
+  from the raw dict by the same rule as `AppSettings` (and treats a rejected
+  value as written drift), so its finding no longer depends on whether the
+  owning library is installed in the process.
+
+**Upgrade note.** Real booleans behave as before; `None`/blank in the
+settings module are still `False`. A string in a bool setting now means what
+it says (`"false"` is `False`, `"true"` is `True`). A value that is no
+boolean answer, which used to be truthy, now runs the declared default (off
+for a surface axis) and fails `manage.py check`, which blocks
+`migrate`/`runserver`; processes that never run checks log it once at ERROR.
+Fix the value, or parse the environment in the settings module with
+`stapel_core.conf.env_bool`.
 
 ## [0.105.2] — 2026-12-16
 

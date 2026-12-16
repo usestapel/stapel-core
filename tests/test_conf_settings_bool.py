@@ -58,12 +58,20 @@ def test_mock_switch_with_a_no_env_declaration(settings, raw):
 
 
 @pytest.mark.parametrize("raw", [None, "", "   "])
-def test_no_answer_is_the_default(settings, raw):
+def test_none_and_blank_written_in_settings_are_false(settings, raw):
+    # As in 0.105.2 (bool() of them): a default-on key given "" or None by a
+    # host forwarding os.environ.get("X", "") must not flip on.
     settings.STAPEL_TESTBOOL = {"USE_MOCK_SMS_OTP": raw, "REQUIRE_SIGNATURE": raw}
     conf = _auth_like()
     assert conf.USE_MOCK_SMS_OTP is False
-    assert conf.REQUIRE_SIGNATURE is True
-    assert check_settings_bools() == []
+    assert conf.REQUIRE_SIGNATURE is False
+    assert [f for f in check_settings_bools() if "STAPEL_TESTBOOL" in f.msg] == []
+
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_blank_in_the_environment_is_unset(monkeypatch, raw):
+    monkeypatch.setenv("REQUIRE_SIGNATURE", raw)
+    assert _auth_like().REQUIRE_SIGNATURE is True
 
 
 @pytest.mark.parametrize("raw", UNRECOGNISED)
@@ -82,7 +90,76 @@ def test_e005_names_namespace_key_and_type(settings, raw):
     assert [f.id for f in findings] == [E005_BOOL_SETTING]
     assert "STAPEL_TESTBOOL.USE_MOCK_SMS_OTP" in findings[0].msg
     assert type(raw).__name__ in findings[0].msg
+    assert "runs its declared default (False)" in findings[0].msg
+    assert "surface" not in findings[0].msg
+    assert "1/true/yes/on" in findings[0].hint
     assert conf.bool_rejected("USE_MOCK_SMS_OTP") is True
+
+
+def test_e005_does_not_print_a_long_value(settings):
+    dsn = "postgres://admin:hunter2@db.internal:5432/main"
+    settings.STAPEL_TESTBOOL = {"USE_MOCK_SMS_OTP": dsn}
+    _auth_like()
+    [finding] = [f for f in check_settings_bools() if "STAPEL_TESTBOOL" in f.msg]
+    assert "hunter2" not in finding.msg and "postgres" not in finding.msg
+    assert "a str" in finding.msg
+
+
+def test_e005_shows_a_short_word(settings):
+    settings.STAPEL_TESTBOOL = {"USE_MOCK_SMS_OTP": "nope"}
+    _auth_like()
+    [finding] = [f for f in check_settings_bools() if "STAPEL_TESTBOOL" in f.msg]
+    assert "'nope'" in finding.msg
+
+
+def test_rejection_is_logged_once(settings, caplog):
+    from stapel_core import conf as conf_module
+
+    conf_module._LOGGED_REJECTIONS.discard(("STAPEL_TESTBOOL", "REQUIRE_SIGNATURE"))
+    settings.STAPEL_TESTBOOL = {"REQUIRE_SIGNATURE": "nope"}
+    conf = _auth_like()
+    with caplog.at_level("ERROR", logger="stapel_core.conf"):
+        assert conf.REQUIRE_SIGNATURE is True
+        conf.reload()
+        assert conf.REQUIRE_SIGNATURE is True
+    lines = [r for r in caplog.records if "STAPEL_TESTBOOL.REQUIRE_SIGNATURE" in r.getMessage()]
+    assert len(lines) == 1
+    assert lines[0].levelname == "ERROR"
+
+
+class _TwoNames(AppSettings):
+    def env_var_names(self, key):
+        return ("P_A", "P_B")
+
+
+def test_bool_rejected_agrees_with_the_value_read(monkeypatch):
+    # The first name is blank (skipped), the second is not a word: the value
+    # read is the default, and the rejection is the one recorded then.
+    monkeypatch.setenv("P_A", "")
+    monkeypatch.setenv("P_B", "nope")
+    conf = _TwoNames("STAPEL_TESTTWO", defaults={"GATE": True})
+    assert conf.GATE is True
+    assert conf.bool_rejected("GATE") is True
+
+
+def test_reload_clears_the_rejection(settings):
+    settings.STAPEL_TESTBOOL = {"USE_MOCK_SMS_OTP": "nope"}
+    conf = _auth_like()
+    assert conf.bool_rejected("USE_MOCK_SMS_OTP") is True
+    settings.STAPEL_TESTBOOL = {"USE_MOCK_SMS_OTP": "false"}
+    assert conf.bool_rejected("USE_MOCK_SMS_OTP") is False
+
+
+@pytest.mark.parametrize("raw", UNRECOGNISED)
+def test_fail_closed_key_reads_false_on_a_rejected_value(settings, raw):
+    settings.STAPEL_TESTFC = {"REQUIRE_SIGNATURE": raw}
+    conf = AppSettings(
+        "STAPEL_TESTFC", defaults={"REQUIRE_SIGNATURE": True},
+        fail_closed=("REQUIRE_SIGNATURE",),
+    )
+    assert conf.REQUIRE_SIGNATURE is False
+    [finding] = [f for f in check_settings_bools() if "STAPEL_TESTFC" in f.msg]
+    assert "a URL surface it gates stays closed" in finding.msg
 
 
 def test_e005_sees_a_flat_setting(settings):
@@ -92,7 +169,7 @@ def test_e005_sees_a_flat_setting(settings):
     assert "USE_MOCK_SMS_OTP" in finding.msg
 
 
-@pytest.mark.parametrize("raw", [True, False, None, 0, 1, "false", "on", ""])
+@pytest.mark.parametrize("raw", [True, False, None, 0, 1, "false", "on", "", "  "])
 def test_e005_is_silent_on_answers(settings, raw):
     settings.STAPEL_TESTBOOL = {"USE_MOCK_SMS_OTP": raw}
     conf = _auth_like()
@@ -109,6 +186,7 @@ def test_non_bool_keys_are_untouched(settings):
 
 @pytest.mark.parametrize("value,expected", [
     (True, True), (False, False), (1, True), (0, False), ("Yes", True), ("off", False),
+    (None, False), ("", False), ("  ", False),
 ])
 def test_strict_bool(value, expected):
     assert strict_bool(value) is expected
@@ -136,12 +214,18 @@ def test_literal_bool_refuses_words(settings, raw):
     assert conf.bool_rejected("ACCEPT") is True
     [finding] = [f for f in check_settings_bools() if "STAPEL_TESTHATCH" in f.msg]
     assert finding.id == E005_BOOL_SETTING
+    assert "only a real True or False" in finding.hint
+    assert "1/true/yes/on" not in finding.hint
 
 
-@pytest.mark.parametrize("raw,expected", [(True, True), (False, False), (None, False)])
+@pytest.mark.parametrize("raw,expected", [(True, True), (False, False), (None, False), ("", None)])
 def test_literal_bool_takes_real_bools(settings, raw, expected):
     settings.STAPEL_TESTHATCH = {"ACCEPT": raw}
-    assert _hatch().ACCEPT is expected
+    conf = _hatch()
+    if expected is None:  # a blank string is a word, not a literal: rejected
+        assert conf.ACCEPT is False and conf.bool_rejected("ACCEPT") is True
+    else:
+        assert conf.ACCEPT is expected
 
 
 def test_literal_bools_need_a_bool_default():

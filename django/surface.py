@@ -32,8 +32,9 @@ Checks
 E001  a ``sensitive`` block is mounted although none of its flags is on
       (``SecurityCriticalError``: waivable per id, never silenceable).
 W001  any other block is mounted although none of its flags is on.
-E002  a flag holds a value that is not a boolean (a blank string, ``"nope"``,
-      ``2``): the surface stays closed and the check names the setting.
+E002  a flag holds a value that is not a boolean (``"nope"``, ``2``): the
+      surface stays closed and the check names the setting and the value's
+      type (never the value: the key may not be bool-declared).
 
 Reading a flag
 --------------
@@ -41,8 +42,10 @@ Every flag is read through :func:`axis_on`, never ``bool(value)``. A value can
 reach a flag as a string (a host forwarding an environment variable into its
 ``STAPEL_<MOD>`` dict, a flat setting copied from a compose file), and
 ``bool("false")`` is ``True``: the surface the operator closed would mount.
-:func:`axis_value` accepts real booleans, ``None``, ``0``/``1`` and the boolean
-words; anything else reads as off and is E002.
+:func:`axis_value` accepts real booleans, ``None`` and blank (off), ``0``/``1``
+and the boolean words; anything else reads as off and is E002 (E005/E004 on an
+``AppSettings`` bool key, whose attribute also reads off once ``gated_urls``
+has registered the flag).
 
 Outside the canon
 -----------------
@@ -102,18 +105,14 @@ SURFACE_REGISTRY: dict[str, SurfaceBlock] = {}
 def axis_value(value: Any) -> bool | None:
     """``True``/``False`` for a value a surface axis may hold, ``None`` otherwise.
 
-    The rule of :func:`stapel_core.conf.strict_bool` (real bools, ``0``/``1``,
-    ``1/true/yes/on``, ``0/false/no/off``), plus ``None``, which is off: an
-    axis nobody set does not exist. Anything else, a blank string included,
-    is not an answer.
+    The rule of :func:`stapel_core.conf.strict_bool`: real bools, ``None`` and
+    blank (off), ``0``/``1``, ``1/true/yes/on``, ``0/false/no/off``. Anything
+    else is not an answer.
     """
-    if value is None:
-        return False
     try:
-        parsed = strict_bool(value)
+        return strict_bool(value)
     except ValueError:
         return None
-    return parsed if isinstance(parsed, bool) else None
 
 
 def axis_on(settings: Any, flag: str) -> bool:
@@ -121,10 +120,13 @@ def axis_on(settings: Any, flag: str) -> bool:
 
     The one reading of an axis: the URLconf, the capabilities answer and any
     view-level check should agree, so they all go through here. A value that
-    is not a boolean answer reads as OFF here, even where ``AppSettings``
-    hands general readers the declared default: for a surface, off is always
-    the safe side. ``stapel_core.surface.E002`` (or ``stapel_core.conf.E005``
-    / ``E004`` for an ``AppSettings`` bool key) names it at check time.
+    is not a boolean answer reads as OFF: for a surface, off is always the
+    safe side. ``gated_urls`` declares every flag it registers
+    ``fail_closed`` on an ``AppSettings``, so a plain ``settings.FLAG`` read
+    agrees; this function also asks ``bool_rejected`` for a flag read before
+    its block was registered. ``stapel_core.surface.E002`` (or
+    ``stapel_core.conf.E005`` / ``E004`` for an ``AppSettings`` bool key)
+    names it at check time.
     """
     rejected = getattr(type(settings), "bool_rejected", None)
     if rejected is not None and rejected(settings, flag):
@@ -201,6 +203,11 @@ def gated_urls(
             f"{name}: enabled= is True, False or None, not {enabled!r}; "
             "parse an environment value before passing it"
         )
+    mark = getattr(type(settings), "mark_fail_closed", None)
+    if mark is not None:
+        # A rejected value on a surface axis reads as False for every reader
+        # of the attribute, not only for axis_on.
+        mark(settings, flags)
     mounted = enabled if enabled is not None else flags_on(settings, flags)
     SURFACE_REGISTRY[name] = SurfaceBlock(
         name, flags, tuple(patterns), settings, sensitive, reason, mounted,
@@ -274,9 +281,10 @@ def check_surface(app_configs=None, **kwargs):
         return []
     findings = [
         checks.Error(
-            f"Surface axis {namespace}.{flag} is {value!r}, which is not a "
-            "boolean. It reads as OFF, so every URL block it gates stays "
-            "unmounted and its capability answers false.",
+            f"Surface axis {namespace}.{flag} is set to a "
+            f"{type(value).__name__}, which is not a boolean. It reads as OFF, "
+            "so every URL block it gates stays unmounted and its capability "
+            "answers false.",
             hint=(
                 "Set a real True/False. A value forwarded from the environment "
                 "is parsed in the settings module first "

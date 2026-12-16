@@ -184,26 +184,30 @@ itself (a ceiling that also takes the word `unlimited`) is declared
 `env_raw=("KEY",)` and is passed verbatim. Int/float values from the
 settings dict and flat settings are never converted.
 
-**A bool key reads the same from every source.** The `STAPEL_<MOD>` dict, a
-flat setting and the environment all go through `stapel_core.conf.strict_bool`:
-a real bool stays, `0`/`1` and the words above convert, `None` or a blank
-string is "unset" (declared default). Anything else (`"nope"`, `2`, a list)
-runs the **declared default** and fails `manage.py check`:
-`stapel_core.conf.E005` for the dict/flat setting (names
-`<NAMESPACE>.<KEY>`, where it came from and the value's type), E004 for the
-environment. So a host that forwards `os.environ.get(...)` into its dict gets
-`"false"` → `False`, and `bool(getattr(conf, KEY))` in a library is correct.
-`AppSettings.bool_rejected(key)` says whether the value in force was not an
-answer. A trust hatch that must open only on a real `True` declares
-`literal_bools=("KEY",)`: there a word, even `"true"`, is not an answer (default
-+ E005/E004); `STAPEL_DELEGATION["ACCEPT"]` is one.
+**A bool key reads strictly from every source** (`stapel_core.conf.strict_bool`):
 
-**Two fallbacks, on purpose.** For a general bool key the declared default is
-the fallback, because `False` is not always the safe side (a default-on
-signature check or rate limit turned off by a typo is a hole). For a **surface
-axis** (`stapel_core.django.surface.axis_on`, used by `flags_on`) off is always
-the safe side, so a rejected value reads as **off** there even when the
-default is on. Both cases are a blocking ERROR at check time.
+| Source | `True`/`False` | `0`/`1` | true/false words | `None` | blank | anything else |
+|---|---|---|---|---|---|---|
+| `STAPEL_<MOD>` dict / flat setting | as is | bool | bool | `False` | `False` | fallback + E005 |
+| environment | — | bool | bool | — | unset (declared default) | fallback + E004 |
+
+Words: `1/true/yes/on`, `0/false/no/off`, case- and space-insensitive. The
+fallback is the declared default, or `False` for a `fail_closed` key. A
+rejection is recorded when the value is read (`AppSettings.bool_rejected(key)`,
+cleared by `reload()`) and logged once at ERROR, for processes that never run
+checks. E005 names `<NAMESPACE>.<KEY>`, where it was set and the value's type;
+the value itself only when it is a number or a short word. A trust hatch that
+must open only on a real `True` declares `literal_bools=("KEY",)`: any word,
+even `"true"`, is rejected there (`STAPEL_DELEGATION["ACCEPT"]`).
+
+**Two fallbacks, on purpose.** A general bool key falls back to its declared
+default, because `False` is not always the safe side (a default-on signature
+check turned off by a typo is a hole). A **surface axis** falls back to
+`False`, because for a surface off is always safe. `gated_urls` marks every
+flag it registers with `AppSettings.mark_fail_closed`, so the attribute
+(`settings.FLAG`), `axis_on` and the URLconf give one answer; a package may
+declare `fail_closed=(...)` in its `AppSettings` so reads before its URLconf
+is imported agree too. Both fallbacks are a blocking ERROR at check time.
 
 **Keys in `import_strings` skip the environment step** — they are implicitly
 `no_env`. Such a key does not carry a value, it names the class the process
@@ -3495,15 +3499,13 @@ Stapel module's route outside its canonical sub-surfaces (no `api`,
 path; the module is found by the view's `__module__`).
 
 **Reading an axis — `axis_on(settings, flag)`.** `flags_on` and every
-capabilities or view-level reader of a surface axis go through
-`stapel_core.django.surface.axis_on` (built on `axis_value`), never
-`bool(value)`: a string such as `"false"` forwarded from the environment is
-truthy. Accepted: booleans, `None`, `0`/`1`, `1/true/yes/on`,
-`0/false/no/off`; anything else reads as off. On an `AppSettings` bool key the
-rejected value is reported as `stapel_core.conf.E005`/`E004` (and `axis_on`
-consults `bool_rejected`, so the surface stays closed even when the default is
-on); on any other settings object or key it is `stapel_core.surface.E002`
-(ERROR, names `<NAMESPACE>.<FLAG>`).
+capabilities or view-level reader of a surface axis agree: `axis_on`
+(built on `axis_value`) never uses `bool(value)`, and on an `AppSettings` the
+flag is `fail_closed`, so `settings.FLAG` reads the same. Accepted: booleans,
+`None`/blank (off), `0`/`1`, the true/false words; anything else reads as off.
+On an `AppSettings` bool key it is E005/E004; on any other settings object or
+key it is `stapel_core.surface.E002` (ERROR, names `<NAMESPACE>.<FLAG>` and
+the value's type, never the value).
 
 **Declared exemption from E004 — `outside_canon`.** A block whose paths a
 protocol fixes (an OAuth 2.1 authorisation server's `/o/...` and

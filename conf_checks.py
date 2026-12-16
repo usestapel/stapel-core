@@ -18,9 +18,10 @@ the privileged path is simply wrong, and nothing says so.
 The upgrade note could only offer "grep your manifests". This is the same
 obligation as a mechanism: ``manage.py check`` names the variable.
 
-Warning, not Error. The process is running the safe implementation; what is
-broken is the operator's intent, and blocking a deploy over a stray env var
-would punish the safe state.
+W001 is a Warning, not an Error: the process is running the safe
+implementation; what is broken is the operator's intent, and blocking a deploy
+over a stray env var would punish the safe state. The others are Errors because
+the process is NOT running what the operator wrote (see each check).
 """
 from __future__ import annotations
 
@@ -251,13 +252,13 @@ def check_settings_bools(app_configs=None, **kwargs):
     """E005 — a bool key set in the settings module to a non-boolean.
 
     ``AppSettings`` reads the ``STAPEL_<MOD>`` dict and flat settings of a
-    bool-declared key by the same rule as the environment
-    (:func:`stapel_core.conf.strict_bool`): ``"false"`` is False. A value
-    that is no boolean answer runs the declared default, which is not what
-    the operator wrote, so it is an Error. Bool keys only, so printing the
-    value leaks nothing.
+    bool-declared key with :func:`stapel_core.conf.strict_bool`: ``"false"``
+    is False, ``None``/blank are False. A value that is no boolean answer
+    runs the declared default (``False`` on a surface axis), which is not
+    what the operator wrote, so it is an Error. The value is shown only when
+    it is a number or a short word (:func:`stapel_core.conf.describe_value`).
     """
-    from .conf import registered_settings
+    from .conf import describe_value, registered_settings
 
     found = []
     seen: set[tuple[str, str]] = set()
@@ -266,16 +267,25 @@ def check_settings_bools(app_configs=None, **kwargs):
             if (app_settings.namespace, key) in seen:
                 continue
             seen.add((app_settings.namespace, key))
-            found.append(checks.Error(
-                f"{app_settings.namespace}.{key} is set ({where}) to a "
-                f"{type(value).__name__}, {value!r}, which is not a boolean. "
-                f"It runs its declared default ({app_settings.defaults[key]!r}); "
-                "a URL surface it gates stays closed.",
-                hint=(
+            if key in app_settings.fail_closed:
+                effect = "It reads as False: a URL surface it gates stays closed."
+            else:
+                effect = f"It runs its declared default ({app_settings.defaults[key]!r})."
+            if key in app_settings.literal_bools:
+                hint = (
+                    f"{key} takes only a real True or False (no words): it opens "
+                    "a trust hatch only on a literal True."
+                )
+            else:
+                hint = (
                     "Set True/False, or one of 1/true/yes/on, 0/false/no/off. "
                     "Parse an environment value in the settings module with "
                     "stapel_core.conf.env_bool."
-                ),
+                )
+            found.append(checks.Error(
+                f"{app_settings.namespace}.{key} is set ({where}) to "
+                f"{describe_value(value)}, which is not a boolean. {effect}",
+                hint=hint,
                 id=E005_BOOL_SETTING,
             ))
     return found
@@ -294,15 +304,15 @@ def _bool_error(env_name, raw, target, fallback, alternative):
 
 
 __all__ = [
-    "check_env_enum_values",
-    "check_scalar_env_vars",
-    "W002_SCALAR_ENV_VAR",
-    "E004_BOOL_ENV_VAR",
-    "check_settings_bools",
-    "E005_BOOL_SETTING",
-    "check_ignored_env_vars",
-    "check_structured_env_vars",
     "E002_STRUCTURED_ENV_VAR",
     "E003_ENV_ENUM_REJECTED",
+    "E004_BOOL_ENV_VAR",
+    "E005_BOOL_SETTING",
     "W001_ENV_VAR_IGNORED",
+    "W002_SCALAR_ENV_VAR",
+    "check_env_enum_values",
+    "check_ignored_env_vars",
+    "check_scalar_env_vars",
+    "check_settings_bools",
+    "check_structured_env_vars",
 ]
