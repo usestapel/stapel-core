@@ -253,7 +253,7 @@ class _CdnRefMixin:
         elif not (hasattr(value, "as_sql") or hasattr(value, "resolve_expression")):
             from . import claims
 
-            claims.untracked_write(self)
+            claims.untracked_write(self, value)
         return super().get_db_prep_save(value, connection)
 
 

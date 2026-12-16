@@ -48,12 +48,13 @@ from __future__ import annotations
 import contextvars
 import logging
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator
 
 from django.apps import apps as global_apps
 from django.db import router, transaction
-from django.db.models.base import ModelState
+from django.db.models.base import Model, ModelState
 from django.db.models.signals import class_prepared, post_delete, post_save, pre_save
 
 logger = logging.getLogger(__name__)
@@ -324,8 +325,68 @@ def _on_class_prepared(sender, **kwargs):
         return
     if not is_claim_candidate(model):
         return
-    _REGISTRY[model] = resolve_claim(model)
+    claim = resolve_claim(model)
+    _REGISTRY[model] = claim
+    _guard_claim_inputs(claim)
     _connect(model)
+
+
+class _ClaimInputFieldMixin:
+    """Tracks writes of a non-ref field a claim reads (``watch``, ``entity_id``).
+
+    ``QuerySet.update(status="live")`` on a soft-delete holder would restore
+    the row without re-claiming its refs; the same guard as the ref fields
+    refuses it. Installed by swapping the field instance's class for a
+    subclass with the SAME module and qualname, so ``deconstruct()`` and
+    migrations see the original field.
+    """
+
+    _cdn_claim_input = True
+
+    def pre_save(self, model_instance, add):
+        from .fields import TrackedRefValue
+
+        return TrackedRefValue(super().pre_save(model_instance, add))
+
+    def get_db_prep_save(self, value, connection):
+        from .fields import TrackedRefValue
+
+        if isinstance(value, TrackedRefValue):
+            value = value.value
+        elif not (hasattr(value, "as_sql") or hasattr(value, "resolve_expression")):
+            untracked_write(self, value)
+        return super().get_db_prep_save(value, connection)
+
+
+_GUARDED_CLASSES: dict[type, type] = {}
+
+
+def _guarded_class(cls: type) -> type:
+    if getattr(cls, "_cdn_claim_input", False):
+        return cls
+    guarded = _GUARDED_CLASSES.get(cls)
+    if guarded is None:
+        guarded = type(cls.__name__, (_ClaimInputFieldMixin, cls), {
+            "__module__": cls.__module__,
+            "__qualname__": cls.__qualname__,
+        })
+        _GUARDED_CLASSES[cls] = guarded
+    return guarded
+
+
+def _guard_claim_inputs(claim: ResolvedClaim) -> None:
+    meta = claim.model._meta
+    names = list(claim.declared.watch)
+    if isinstance(claim.declared.entity_id, str):
+        names.append(claim.declared.entity_id)
+    for name in names:
+        try:
+            f = meta.get_field(name)
+        except Exception:
+            continue  # E005 reports it
+        if not getattr(f, "concrete", False) or f.primary_key or _holds_refs(f):
+            continue
+        f.__class__ = _guarded_class(type(f))
 
 
 def _connect(model) -> None:
@@ -367,13 +428,21 @@ def _count_failure(service: str, entity_type: str) -> None:
 
 
 def _schedule(using, old_key, old_refs, new_key, new_refs) -> None:
-    """Publish the move from (old_key, old_refs) to (new_key, new_refs) on commit."""
+    """Publish the move from (old_key, old_refs) to (new_key, new_refs) on commit.
+
+    Under one key the publish RE-ASSERTS: ``old = stored - new`` and ``new`` is
+    the full current set, not the diff. The CDN applies both halves
+    idempotently, so whichever writer commits last claims everything its row
+    holds — two writers racing on stale baselines cannot leave a held ref
+    unclaimed.
+    """
     old_refs = frozenset(old_refs or ())
     new_refs = frozenset(new_refs or ())
     events: list[tuple] = []
     if old_key is None or old_key == new_key:
-        if old_refs != new_refs:
-            events.append((new_key, old_refs, new_refs))
+        released = old_refs - new_refs
+        if released or new_refs:
+            events.append((new_key, released, new_refs))
     else:
         if old_refs:
             events.append((old_key, old_refs, frozenset()))
@@ -389,11 +458,6 @@ def _schedule(using, old_key, old_refs, new_key, new_refs) -> None:
 # Signal receivers and the field hooks
 # ---------------------------------------------------------------------------
 
-#: Concrete models with a ``raw`` (fixture) save in progress: Django skips
-#: ``Field.pre_save`` for those, and the guard must treat them as tracked.
-_RAW_MODELS: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
-    "stapel_cdn_claims_raw", default=frozenset()
-)
 #: Set while a sanctioned helper writes (``update``, ``bulk_update``).
 _SANCTIONED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "stapel_cdn_claims_sanctioned", default=False
@@ -425,13 +489,34 @@ def _stored_state(claim: ResolvedClaim, instance, using):
     return claim_key(stored), claim_refs(stored)
 
 
+_SAVE_BASE_CODE = Model.save_base.__code__
+
+
+def _save_base_frame(*, instance=None, model=None):
+    """The ``Model.save_base`` frame on the current stack saving *instance*
+    (or an instance of *model*), else None.
+
+    The claim's per-save state is read from the stack, never kept in a
+    variable a failed save could leave behind: a save that raises after the
+    pre_save signal has no frame left, so nothing it marked outlives it.
+    """
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_code is _SAVE_BASE_CODE:
+            obj = frame.f_locals.get("self")
+            if instance is not None and obj is instance:
+                return frame
+            if model is not None and isinstance(obj, model):
+                return frame
+        frame = frame.f_back
+    return None
+
+
 def _pre_save(sender, instance, raw=False, using=None, update_fields=None, **kwargs):
     claim = claim_for(sender)
     if claim is None:
         return
-    state: dict = {"raw_token": None}
-    if raw:
-        state["raw_token"] = _RAW_MODELS.set(_RAW_MODELS.get() | {claim.model})
+    state: dict = {}
     if update_fields is not None and not (set(update_fields) & claim.touch_names):
         state["pending"] = _SKIP
     else:
@@ -443,11 +528,6 @@ def _post_save(sender, instance, created=False, raw=False, using=None, **kwargs)
     state = instance.__dict__.pop(_STATE, None)
     if state is None:
         return
-    if state.get("raw_token") is not None:
-        try:
-            _RAW_MODELS.reset(state["raw_token"])
-        except ValueError:  # pragma: no cover - reset from another context
-            _RAW_MODELS.set(frozenset())
     pending = state.get("pending")
     if pending is _SKIP or pending is None:
         return
@@ -470,7 +550,10 @@ def field_pre_save(field, instance) -> None:
     yet, so the claim is computed on commit, additively.
     """
     if _STATE in instance.__dict__:
-        return
+        if _save_base_frame(instance=instance) is not None:
+            return  # an ordinary save: post_save publishes
+        # Left behind by a save that raised after pre_save: not this write's.
+        instance.__dict__.pop(_STATE, None)
     model = type(instance)
     claim = claim_for(model)
     # Once per instance, not once per ref field: the claim is the union.
@@ -491,7 +574,7 @@ def field_pre_save(field, instance) -> None:
             _publish(claim_key(instance), frozenset(), refs)
 
     if transaction.get_connection(using).in_atomic_block:
-        transaction.on_commit(_claim_inserted, using=using)
+        transaction.on_commit(_claim_inserted, using=using, robust=True)
     else:
         # Autocommit: on_commit would run NOW, before the INSERT and before
         # an auto pk exists. bulk_create marks each object inserted
@@ -544,7 +627,20 @@ def _untracked_mode() -> str:
     return mode if mode in ("error", "warn") else "error"
 
 
-def untracked_write(field) -> None:
+def _in_raw_save(model) -> bool:
+    """A fixture (``raw=True``) save of *model* is running on this stack:
+    Django skips ``Field.pre_save`` for it, and it is claimed by the signals."""
+    frame = _save_base_frame(model=model)
+    while frame is not None:
+        if frame.f_locals.get("raw"):
+            return True
+        frame = frame.f_back
+        while frame is not None and frame.f_code is not _SAVE_BASE_CODE:
+            frame = frame.f_back
+    return False
+
+
+def untracked_write(field, value=None) -> None:
     """``get_db_prep_save`` without ``pre_save``: refuse (or warn).
 
     Only for registered claim models — historical (migration) models and
@@ -555,14 +651,22 @@ def untracked_write(field) -> None:
         return
     if _SANCTIONED.get():
         return
-    if claim_for(model).model in _RAW_MODELS.get():
+    if _in_raw_save(model):
         return
+    holds_refs = _holds_refs(field)
+    if not holds_refs and value is None and field.is_relation:
+        # The SET_NULL / SET_DEFAULT cascade of a deletion writes this way and
+        # cannot be routed elsewhere; it can only move a claim to a stale key
+        # (a leak). Named residual; the reconcile re-asserts.
+        return
+    what = "a CDN ref field" if holds_refs else "a field its CDN claim reads (watch / entity_id)"
     message = (
-        f"{model._meta.label}.{field.name} is a CDN ref field written without "
-        "Field.pre_save (QuerySet.update() or bulk_update()): the stored refs "
-        "change and no claim is published, so the CDN destroys the media after "
-        "its unclaimed TTL. Use stapel_core.django.cdn.claims.update(queryset, "
-        "**values) or claims.bulk_update(objs, fields), which publish the diff."
+        f"{model._meta.label}.{field.name} is {what}, written without "
+        "Field.pre_save (QuerySet.update() or bulk_update()): the row changes "
+        "and no claim is published, so the CDN can destroy media the row "
+        "holds after its unclaimed TTL. Use stapel_core.django.cdn.claims."
+        "update(queryset, **values) or claims.bulk_update(objs, fields), which "
+        "publish the claims."
     )
     if _untracked_mode() == "warn":
         logger.warning(message)
@@ -758,7 +862,7 @@ def resync(queryset, *, dry_run: bool = False, limit: int | None = None,
     """
     if not hasattr(queryset, "model"):
         queryset = queryset._base_manager.all()  # a model class
-    measured = _function_reachable() if measure is None else measure
+    measured = False if dry_run else (_function_reachable() if measure is None else measure)
     result = ResyncResult(model=queryset.model._meta.label, measured=measured)
     for key, refs in iter_claims(queryset):
         if limit is not None and result.scanned >= limit:
@@ -779,6 +883,16 @@ def resync(queryset, *, dry_run: bool = False, limit: int | None = None,
         result.unresolved += len(unresolved)
         result.unresolved_refs.extend(unresolved)
     return result
+
+
+def timestamp_field(model):
+    """The ``auto_now`` (preferred) or ``auto_now_add`` field of *model*, or None."""
+    fields = model._meta.concrete_fields
+    for attr in ("auto_now", "auto_now_add"):
+        for f in fields:
+            if getattr(f, attr, False):
+                return f
+    return None
 
 
 def exempt_fields(model) -> dict[str, str]:
@@ -834,5 +948,6 @@ __all__ = [
     "registered_claims",
     "resolve_claim",
     "resync",
+    "timestamp_field",
     "update",
 ]

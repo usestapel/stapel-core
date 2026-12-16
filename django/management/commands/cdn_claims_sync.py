@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 
 _SINCE_RE = re.compile(r"^\s*(\d+)\s*([smhdw])\s*$")
@@ -40,17 +41,15 @@ def parse_since(value: str) -> timedelta:
 
 
 def timestamp_field(model):
-    """The ``auto_now`` (preferred) or ``auto_now_add`` field, or None."""
-    fields = model._meta.concrete_fields
-    for attr in ("auto_now", "auto_now_add"):
-        for f in fields:
-            if getattr(f, attr, False):
-                return f
-    return None
+    from stapel_core.django.cdn.claims import timestamp_field as _timestamp_field
+
+    return _timestamp_field(model)
 
 
 class Command(BaseCommand):
-    help = "Re-assert CDN claims of every claim model additively (idempotent)."
+    help = ("Re-assert CDN claims of every claim model additively (idempotent). "
+            "--since filters on auto_now, which QuerySet.update()/F() writes do not "
+            "bump: schedule a full scan as well (get_cdn_claims_beat_schedule does).")
 
     def add_arguments(self, parser):
         parser.add_argument("--app", help="Only claim models of this app label.")
@@ -92,7 +91,12 @@ class Command(BaseCommand):
                     qs = qs.filter(**{f"{ts.name}__gte": cutoff})
                     window = ts.name
             try:
-                result = resync(qs.order_by("pk"), dry_run=dry_run, limit=options.get("limit"))
+                # A savepoint only inside a caller's transaction (where a failed
+                # query would poison it); otherwise no long transaction.
+                guard = (transaction.atomic(using=qs.db)
+                         if transaction.get_connection(qs.db).in_atomic_block else nullcontext())
+                with guard:
+                    result = resync(qs.order_by("pk"), dry_run=dry_run, limit=options.get("limit"))
                 error = None
             except DatabaseError as exc:  # e.g. a table this database does not have
                 result = ResyncResult(model=claim.model._meta.label, failed=1)

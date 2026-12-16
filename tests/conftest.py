@@ -145,3 +145,18 @@ def pytest_runtest_makereport(item, call):
             "a PostgreSQL-only test was skipped although STAPEL_TEST_DATABASE_URL "
             f"is set: {reason}"
         )
+
+
+@pytest.fixture(autouse=True)
+def metrics_backend_unpinned():
+    """Unpin a metrics backend a test pinned with ``set_backend``.
+
+    Several tests pin a recording backend and clean up with
+    ``reset_backend()``, which forgets the memoized backend but keeps the pin,
+    so the next test in the same worker measured into a stranger's recorder
+    (seen as an order-dependent W006 failure under xdist).
+    """
+    yield
+    from stapel_core.observability import metrics
+
+    metrics.set_backend(None)

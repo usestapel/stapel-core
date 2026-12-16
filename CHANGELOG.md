@@ -22,9 +22,12 @@ release, E004/E005 at ERROR).
   sanctioned `update(queryset, **values)` / `bulk_update(objs, fields)`, and
   `resync(model_or_queryset)`; `MEDIA_FIELD_NAMES`.
 - `manage.py cdn_claims_sync` (additive, idempotent reconcile and backfill;
-  measured `added` / `unresolved` through `cdn.refs_sync`) and
+  measured `added` / `unresolved` through `cdn.refs_sync`; a dry run is
+  always unmeasured) and
   `manage.py cdn_claims_audit` (refs held outside a claiming field, in the
-  data). Daily beat entry: `stapel_core.django.cdn.tasks.get_cdn_claims_beat_schedule()`.
+  data, sampling the most recent rows by `auto_now`/`auto_now_add`). Beat
+  entries: `stapel_core.django.cdn.tasks.get_cdn_claims_beat_schedule()` —
+  daily `--since 72h` and a weekly full scan.
 - Boot checks `stapel_core.cdn.E003` (a media-named Char/Text/JSON column that
   is not a `CdnRef*` field), `E004` (claim identity collision), `E005`
   (broken `cdn_claim`). All three are security-critical in `check_guard`:
@@ -37,6 +40,12 @@ release, E004/E005 at ERROR).
   `STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]` for a model the project cannot edit.
 - `STAPEL_CDN_CLAIMS` settings (`UNTRACKED_WRITE`: `error` default / `warn`;
   `E003_LEVEL`: `warn` default / `error`; `EXEMPT_FIELDS`).
+- Every save re-asserts the full claim (`old = stored − new`, `new` = the
+  whole current set), so the last of two racing writers claims what its row
+  holds. `QuerySet.update` / `bulk_update` of a `watch` or `entity_id` field
+  are refused like ref fields (route through `claims.update`).
+- `stapel_core.cdn.W001`: a beat process with claim models whose schedule
+  lacks the daily or the weekly full-scan reconcile entry.
 - `stapel_core.testing.cdn_untracked_write_gate` (autouse when imported):
   untracked ref writes raise in a test suite whatever the settings say.
 - Metric `cdn_claim_publish_failures_total{service,entity_type}`.

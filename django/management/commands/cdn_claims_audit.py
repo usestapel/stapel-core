@@ -5,7 +5,7 @@
 The boot check E003 and the lint read declarations; neither can see a ref
 inside a field with a neutral name (a ``body`` with embedded refs, a JSON
 ``blocks`` column). This walks real rows: for every installed model, the most
-recent ``--sample`` rows of each text and JSON column that is not a
+recent ``--sample`` rows (by ``auto_now``/``auto_now_add``, else pk) of each text and JSON column that is not a
 ``CdnRef*`` field, not exempt (``CDN_EXEMPT_FIELDS`` /
 ``STAPEL_CDN_CLAIMS["EXEMPT_FIELDS"]``) and not a source of a claim's
 ``extra_refs`` (named in its ``watch``) are searched for the hash-ref shape.
@@ -67,11 +67,15 @@ def audit_model(model, sample: int) -> dict:
         return report
     from django.db import router, transaction
 
+    from stapel_core.django.cdn.claims import timestamp_field
+
     try:
         # A savepoint, so a missing table cannot poison a caller's transaction.
+        ts = timestamp_field(model)
+        order = (f"-{ts.name}", "-pk") if ts is not None else ("-pk",)
         with transaction.atomic(using=router.db_for_read(model)):
             rows = list(
-                model._base_manager.order_by("-pk")
+                model._base_manager.order_by(*order)
                 .values_list(*[f.attname for f in fields])[: sample + 1]
             )
     except Exception as exc:  # a table that does not exist here, a dead DB alias

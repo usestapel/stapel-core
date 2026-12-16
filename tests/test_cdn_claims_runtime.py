@@ -88,7 +88,7 @@ def _soft_live(obj) -> bool:
 class ClaimSoft(models.Model):
     images = CdnRefListField(blank=True)
     status = models.CharField(max_length=20, default="live")
-    note = models.CharField(max_length=50, blank=True, default="")
+    note = models.CharField(max_length=100, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
 
     cdn_claim = CdnClaim(service="claimtest", entity_type="soft", live=_soft_live, watch=("status",))
@@ -147,8 +147,17 @@ class ClaimBody(models.Model):
         app_label = "users"
 
 
+class ClaimMtiChild(ClaimList):
+    """Multi-table child of a holder: a second identity for the same refs."""
+
+    extra = models.CharField(max_length=10, blank=True, default="")
+
+    class Meta:
+        app_label = "users"
+
+
 MODELS = [ClaimSingle, ClaimList, ClaimDictItems, ClaimSoft, ClaimParent,
-          ClaimChild, ClaimOwned, ClaimTyped, ClaimBody]
+          ClaimChild, ClaimOwned, ClaimTyped, ClaimBody, ClaimMtiChild]
 
 
 @pytest.fixture
@@ -259,13 +268,20 @@ def test_update_publishes_the_diff(cdn):
     cdn.reset_calls()
     obj.images = [B, C]
     obj.save()
-    assert cdn.published() == [(key(ClaimList, obj.pk), [A, B], [B, C])]
+    # old = stored - new, new = the full current set: every save re-asserts.
+    assert cdn.published() == [(key(ClaimList, obj.pk), [A], [B, C])]
     assert cdn.held(A) == set() and cdn.held(C) == {key(ClaimList, obj.pk)}
 
 
-def test_no_op_save_publishes_nothing(cdn):
+def test_no_op_save_re_asserts_the_claim(cdn):
     obj = ClaimList.objects.create(images=[A])
     cdn.reset_calls()
+    obj.save()
+    assert cdn.published() == [(key(ClaimList, obj.pk), [], [A])]
+
+
+def test_save_of_an_empty_holder_publishes_nothing(cdn):
+    obj = ClaimList.objects.create(images=[])
     obj.save()
     assert cdn.published() == []
 
@@ -370,6 +386,38 @@ def test_fixture_load_raw_save_is_tracked_and_claims(cdn):
     assert cdn.published() == [(key(ClaimSingle, 4242), [], [A])]
 
 
+def _failing_receiver(sender, instance, **kwargs):
+    raise RuntimeError("save fails after the claim receiver ran")
+
+
+def test_failed_raw_save_does_not_unguard_the_model(cdn):
+    from django.db.models.signals import pre_save
+
+    pre_save.connect(_failing_receiver, sender=ClaimSingle, dispatch_uid="claims-test-fail")
+    try:
+        with pytest.raises(RuntimeError):
+            ClaimSingle(pk=5, cover=A).save_base(raw=True)
+    finally:
+        pre_save.disconnect(sender=ClaimSingle, dispatch_uid="claims-test-fail")
+    ClaimSingle.objects.create(cover=A)
+    with pytest.raises(UntrackedCdnRefWrite):
+        ClaimSingle.objects.update(cover=B)
+
+
+def test_failed_save_does_not_stop_a_later_bulk_create_claiming(cdn):
+    from django.db.models.signals import pre_save
+
+    obj = ClaimSingle(cover=A)
+    pre_save.connect(_failing_receiver, sender=ClaimSingle, dispatch_uid="claims-test-fail")
+    try:
+        with pytest.raises(RuntimeError):
+            obj.save()
+    finally:
+        pre_save.disconnect(sender=ClaimSingle, dispatch_uid="claims-test-fail")
+    ClaimSingle.objects.bulk_create([obj])
+    assert cdn.published() == [(key(ClaimSingle, obj.pk), [], [A])]
+
+
 # ---------------------------------------------------------------------------
 # Untracked writes and the sanctioned helpers
 # ---------------------------------------------------------------------------
@@ -430,6 +478,44 @@ def test_settings_warn_mode_applies_without_the_gate(cdn, settings, caplog):
     assert ClaimSingle.objects.get().cover == B
 
 
+def test_queryset_update_of_a_watch_field_raises(cdn):
+    """Restoring through update() would revive refs nobody claims."""
+    obj = ClaimSoft.objects.create(images=[A], status="deleted")
+    with pytest.raises(UntrackedCdnRefWrite, match="status"):
+        ClaimSoft.objects.update(status="live")
+    assert ClaimSoft.objects.get(pk=obj.pk).status == "deleted"
+
+
+def test_queryset_update_of_the_entity_id_field_raises(cdn):
+    ClaimOwned.objects.create(owner_id=77, avatar=A)
+    with pytest.raises(UntrackedCdnRefWrite, match="owner_id"):
+        ClaimOwned.objects.update(owner_id=78)
+
+
+def test_bulk_update_of_a_watch_field_raises(cdn):
+    obj = ClaimSoft.objects.create(images=[A], status="deleted")
+    obj.status = "live"
+    with pytest.raises(UntrackedCdnRefWrite):
+        ClaimSoft.objects.bulk_update([obj], ["status"])
+
+
+def test_unwatched_fields_of_a_holder_stay_free(cdn):
+    ClaimSoft.objects.create(images=[A])
+    assert ClaimSoft.objects.update(note="n") == 1
+
+
+def test_guarded_watch_field_keeps_its_deconstruct_path():
+    field = ClaimSoft._meta.get_field("status")
+    assert field.deconstruct()[1] == "django.db.models.CharField"
+    assert isinstance(field, models.CharField)
+
+
+def test_claims_update_of_a_watch_field_restores_the_claim(cdn):
+    obj = ClaimSoft.objects.create(images=[A], status="deleted")
+    assert claims.update(ClaimSoft.objects.filter(pk=obj.pk), status="live") == 1
+    assert cdn.published() == [("claimtest/soft/%s" % obj.pk, [], [A])]
+
+
 def test_claims_update_publishes_the_diffs(cdn):
     one = ClaimSingle.objects.create(cover=A)
     two = ClaimSingle.objects.create(cover=B)
@@ -450,7 +536,7 @@ def test_claims_bulk_update_publishes_the_diffs(cdn):
     two.images = []
     assert claims.bulk_update([one, two], ["images"]) == 2
     assert sorted(cdn.published()) == sorted([
-        (key(ClaimList, one.pk), [A], [A, C]),
+        (key(ClaimList, one.pk), [], [A, C]),
         (key(ClaimList, two.pk), [B], []),
     ])
 
@@ -504,7 +590,7 @@ def test_union_across_two_fields_is_one_claim(cdn):
     cdn.reset_calls()
     obj.images = [B]  # A is still the cover
     obj.save()
-    assert cdn.published() == []
+    assert cdn.published() == [(key(ClaimList, obj.pk), [], [A, B])]
     assert cdn.held(A) == {key(ClaimList, obj.pk)}
 
 
@@ -546,6 +632,22 @@ def test_extra_refs_claim_refs_outside_ref_fields(cdn):
     obj.blocks = [{"media": B}]
     obj.save(update_fields=["blocks"])
     assert cdn.published() == [("claimtest/body/%s" % obj.pk, [A], [B])]
+
+
+def test_mti_child_claims_under_its_own_identity_and_leaks_rather_than_loses(cdn):
+    child = ClaimMtiChild.objects.create(images=[A])
+    assert cdn.published() == [(key(ClaimMtiChild, child.pk), [], [A])]
+    parent = ClaimList.objects.get(pk=child.pk)
+    parent.save()  # a parent-level write claims the same refs under the parent key
+    assert cdn.held(A) == {key(ClaimMtiChild, child.pk), key(ClaimList, child.pk)}
+    p = ClaimList.objects.get(pk=child.pk)
+    p.images = []
+    p.save()  # dropped through the parent: the child's claim still holds A
+    assert cdn.held(A) == {key(ClaimMtiChild, child.pk)}  # leak, not loss
+    ClaimMtiChild.objects.get(pk=child.pk).delete()
+    # The child's in-memory set is already empty, so its stale claim stays:
+    # the named MTI residual leaks A until a prune exists; nothing is lost.
+    assert cdn.held(A) == {key(ClaimMtiChild, child.pk)}
 
 
 def test_typed_fields_claim(cdn):
@@ -602,6 +704,8 @@ def test_sync_dry_run_and_apply_count_equal(cdn):
         assert cdn.published() == []
         applied = _sync("--model", label)
         d, a = _model_row(dry, model), _model_row(applied, model)
+        assert dry["measured"] is False and d["added"] is None and d["unresolved"] is None
+        assert dry["totals"]["added"] is None
         assert (d["scanned"], d["claims"], d["refs"]) == (a["scanned"], a["claims"], a["refs"])
         assert a["claims"] == {ClaimList: 2, ClaimSoft: 0}[model]  # not live: claims nothing
 
@@ -692,10 +796,11 @@ def test_sync_reports_a_model_whose_table_is_missing_and_goes_on(cdn):
     _seed_unclaimed()
     out = StringIO()
     with pytest.raises(CommandError, match="failed"):
-        call_command(cdn_claims_sync.Command(), "--app", "users", stdout=out)
-    text = out.getvalue()
-    assert "users.ClaimNoTable: scanned 0" in text and "OperationalError" in text
-    assert "users.ClaimList: scanned 2, claims 2, refs 6, added 6" in text
+        call_command(cdn_claims_sync.Command(), "--app", "users", "--json", stdout=out)
+    report = json.loads(out.getvalue())
+    missing = _model_row(report, ClaimNoTable)
+    assert missing["failed"] == 1 and missing["error"]  # whatever the backend calls it
+    assert _model_row(report, ClaimList)["added"] == 6
 
 
 def test_sync_text_output_prints_counts(cdn):
@@ -788,6 +893,18 @@ def test_audit_prints_its_cap(cdn, audit_table):
     assert "truncated at 2 rows" in out
 
 
+def test_audit_samples_the_most_recent_rows_by_timestamp(cdn, audit_table):
+    """pk order is not recency: sample=1 must read the row written last."""
+    recent = ClaimSoft.objects.create(images=[])
+    stale = ClaimSoft.objects.create(images=[])
+    ClaimSoft.objects.filter(pk=stale.pk).update(note=A, updated_at=timezone.now() - timedelta(days=3))
+    ClaimSoft.objects.filter(pk=recent.pk).update(note="clean", updated_at=timezone.now())
+    from stapel_core.django.management.commands.cdn_claims_audit import audit_model
+
+    assert audit_model(ClaimSoft, 1)["fields"] == {}
+    assert audit_model(ClaimSoft, 2)["fields"] == {"note": 1}
+
+
 def test_audit_json(cdn, audit_table):
     AuditPlain.objects.create(payload={"x": [A]})
     out = StringIO()
@@ -800,6 +917,43 @@ def test_audit_json(cdn, audit_table):
 # ---------------------------------------------------------------------------
 # Beat
 # ---------------------------------------------------------------------------
+
+
+def test_beat_has_a_weekly_full_scan_without_since():
+    """--since filters on auto_now, which QuerySet.update() never bumps."""
+    from stapel_core.django.cdn.tasks import (
+        CLAIMS_FULL_SYNC_BEAT_KEY,
+        CLAIMS_SYNC_TASK_NAME,
+        get_cdn_claims_beat_schedule,
+    )
+
+    entry = get_cdn_claims_beat_schedule()[CLAIMS_FULL_SYNC_BEAT_KEY]
+    assert entry["task"] == CLAIMS_SYNC_TASK_NAME
+    assert entry["schedule"] == 7 * 86400.0
+    assert entry["kwargs"] == {"since": None}
+
+
+def test_beat_callable_without_since_runs_a_full_scan(monkeypatch):
+    from stapel_core.django.cdn import tasks
+
+    called = []
+    monkeypatch.setattr("django.core.management.call_command",
+                        lambda *a, **k: called.append((a, k)))
+    func = getattr(tasks.cdn_claims_sync, "run", tasks.cdn_claims_sync)
+    func(since=None)
+    assert called == [(("cdn_claims_sync",), {})]
+
+
+def test_w001_when_beat_runs_without_the_claims_entries(settings):
+    from stapel_core.django.cdn.checks import W001_CLAIMS_SYNC_NOT_SCHEDULED, check_claims_sync_is_scheduled
+    from stapel_core.django.cdn.tasks import get_cdn_claims_beat_schedule
+
+    settings.CELERY_BEAT_SCHEDULE = {}
+    assert check_claims_sync_is_scheduled(None) == []  # no beat in this process
+    settings.CELERY_BEAT_SCHEDULE = {"other": {"task": "x", "schedule": 60.0}}
+    assert [w.id for w in check_claims_sync_is_scheduled(None)] == [W001_CLAIMS_SYNC_NOT_SCHEDULED]
+    settings.CELERY_BEAT_SCHEDULE = {"other": {"task": "x", "schedule": 60.0}, **get_cdn_claims_beat_schedule()}
+    assert check_claims_sync_is_scheduled(None) == []
 
 
 def test_beat_entry_runs_the_reconcile_daily_over_72h():

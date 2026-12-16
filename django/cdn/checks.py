@@ -215,6 +215,54 @@ def check_media_fields_use_ref_type(app_configs=None, models=None, **kwargs):
     return findings
 
 
+W001_CLAIMS_SYNC_NOT_SCHEDULED = "stapel_core.cdn.W001"
+
+
+def _claims_sync_scheduled(schedule) -> tuple[bool, bool]:
+    """(windowed entry present, full-scan entry present), matched by task name."""
+    from .tasks import CLAIMS_SYNC_TASK_NAME
+
+    windowed = full = False
+    for entry in schedule.values():
+        if not isinstance(entry, dict) or entry.get("task") != CLAIMS_SYNC_TASK_NAME:
+            continue
+        if (entry.get("kwargs") or {}).get("since"):
+            windowed = True
+        else:
+            full = True
+    return windowed, full
+
+
+@checks.register("stapel_cdn")
+def check_claims_sync_is_scheduled(app_configs=None, **kwargs):
+    """W001 — this process runs beat, claim models exist, the reconcile is not in it.
+
+    Like ``stapel_taskstore.W001``: silent in a process without a beat
+    schedule (the reconcile has to run somewhere, not everywhere).
+    """
+    from django.conf import settings
+
+    from .claims import registered_claims
+
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None) or {}
+    if not schedule or not registered_claims():
+        return []
+    windowed, full = _claims_sync_scheduled(schedule)
+    if windowed and full:
+        return []
+    missing = [name for name, ok in (("daily --since 72h", windowed), ("weekly full scan", full)) if not ok]
+    return [checks.Warning(
+        "This process runs a Celery beat schedule and has CDN claim models, but "
+        "the claim reconcile is not fully scheduled (missing: " + ", ".join(missing) + ").",
+        hint="Add **get_cdn_claims_beat_schedule() from stapel_core.django.cdn.tasks to "
+             "CELERY_BEAT_SCHEDULE. The daily entry repairs lost publishes; the weekly "
+             "full scan covers writes that do not bump auto_now. Without Celery, run "
+             "`manage.py cdn_claims_sync --since 72h` daily and `manage.py "
+             "cdn_claims_sync` weekly from cron.",
+        id=W001_CLAIMS_SYNC_NOT_SCHEDULED,
+    )]
+
+
 def _claims_of(models=None):
     from .claims import declared_claim, ref_fields_of, resolve_claim
 
@@ -269,6 +317,8 @@ __all__ = [
     "E003_UNSANCTIONED_MEDIA_FIELD",
     "E004_CLAIM_IDENTITY_COLLISION",
     "E005_BROKEN_CLAIM",
+    "W001_CLAIMS_SYNC_NOT_SCHEDULED",
+    "check_claims_sync_is_scheduled",
     "e003_level",
     "check_claim_declarations",
     "check_claim_identity_unique",

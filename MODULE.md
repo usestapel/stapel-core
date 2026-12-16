@@ -3177,19 +3177,37 @@ class Post(models.Model):
   pk (`entity_id="user_id"` to keep an existing key). Only values shaped
   `<kind>/<64 hex>` (`claims.CDN_HASH_REF_RE`) claim; URLs and named assets
   are ignored, so a polymorphic column can be a ref field.
-- Covered by construction: `save()` (diff against the STORED row, one query,
-  skipped for `update_fields` that touch no ref/`watch` field), delete
-  (instance, queryset, cascade), `bulk_create`, fixtures. Published after
-  commit; a rollback publishes nothing; a failed publish never fails the
-  write (`cdn_claim_publish_failures_total`).
-- Refused: `QuerySet.update(<ref>=…)` / `bulk_update(…, [<ref>])` raise
-  `UntrackedCdnRefWrite` (`STAPEL_CDN_CLAIMS["UNTRACKED_WRITE"]`). Use
-  `claims.update(qs, **values)` / `claims.bulk_update(objs, fields)`.
+- Covered by construction: `save()` (reads the STORED row, one query,
+  skipped for `update_fields` that touch no ref/`watch`/`entity_id` field),
+  delete (instance, queryset, cascade), `bulk_create`, fixtures. Published
+  after commit; a rollback publishes nothing; a failed publish never fails
+  the write (`cdn_claim_publish_failures_total`).
+- Every save RE-ASSERTS: it publishes `old = stored − new` and `new` = the
+  full current set, not a diff. Two writers on stale baselines therefore
+  cannot leave a held ref unclaimed: whoever commits last claims what its
+  row holds (`tests/test_cdn_claims_race_postgres.py`).
+- Refused: `QuerySet.update` / `bulk_update` of a ref field, of a `watch`
+  field or of the `entity_id` field raise `UntrackedCdnRefWrite`
+  (`STAPEL_CDN_CLAIMS["UNTRACKED_WRITE"]`) — a restore through `update()`
+  would revive refs nobody claims. Use `claims.update(qs, **values)` /
+  `claims.bulk_update(objs, fields)`. `watch`/`entity_id` fields are guarded
+  by swapping the field instance's class for a same-named subclass, so
+  `deconstruct()` and migrations are unchanged. Exception: `None` written to
+  a relation by a deletion's SET_NULL cascade (it can only leave a stale
+  claim — a leak).
+- Multi-table inheritance: a child of a holder is its own claim identity
+  (`<app>/<child>/<pk>`), and a write through the parent model claims the
+  same refs under the parent's key. Two keys hold the refs; dropping a ref
+  through one leaves the other's claim — a leak, never a loss.
 - Not seen at runtime: `F()` updates, raw SQL, another process, historical
   models in data migrations (end those with `claims.resync(Model)`).
   `manage.py cdn_claims_sync` re-asserts claims additively and idempotently
   (measured `added` / `unresolved` through `cdn.refs_sync`; `--since 72h`,
-  `--dry-run`, `--json`); daily via `cdn.tasks.get_cdn_claims_beat_schedule()`.
+  `--dry-run` (always unmeasured), `--json`).
+  `cdn.tasks.get_cdn_claims_beat_schedule()` ships two entries: daily
+  `--since 72h`, and a weekly full scan — `--since` filters on `auto_now`,
+  which `F()` updates and raw SQL never bump. `stapel_core.cdn.W001` warns
+  in a beat process with claim models when either entry is missing.
   `manage.py cdn_claims_audit [--sample 500]` finds refs held in other columns.
 - Boot checks (non-silenceable, tag `stapel_cdn`): **E003** a column named in
   `claims.MEDIA_FIELD_NAMES` that is a plain Char/Text/JSON field — WARNING by
