@@ -1,9 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [0.107.0] — 2026-12-17
 
-minor: additive — a new table (`stapel_eventstore.0002_eventidclaim`), new
-facade functions, one new setting.
+minor (0.107.0): additive — a new table (`stapel_eventstore.0002_eventidclaim`),
+new facade functions, one new setting.
 
 ### Added
 
@@ -51,6 +51,24 @@ facade functions, one new setting.
 - Schedule `manage.py sweep_eventstore` (daily is enough) if it is not
   already: it now prunes the claim table, which otherwise grows without
   bound (`stapel_eventstore.W003`).
+
+### Upgrade
+
+1. Run `manage.py migrate stapel_eventstore` (applies `0002_eventidclaim`)
+   before deploying any code that claims ids (`append_unique`,
+   `claim_event_ids`, or a library that calls them): without the table
+   every claim fails.
+2. Schedule `manage.py sweep_eventstore`. `stapel_eventstore.W003` warns
+   when claims older than twice `CLAIM_RETENTION_DAYS` exist, i.e. nothing
+   is pruning them.
+3. Claims need PostgreSQL, or SQLite ≥ 3.35, at READ COMMITTED
+   (`stapel_eventstore.W001` otherwise). Under REPEATABLE READ or
+   SERIALIZABLE only a transaction `append_unique` opened itself is retried
+   once on a serialization failure; inside a caller's transaction the error
+   reaches the caller.
+4. The claim and the stored events commit in one transaction only while
+   `EventIdClaim` and `EventRecord` route to the same database
+   (`stapel_eventstore.W002` warns when a router splits them).
 
 ## [0.106.0] - 2026-12-17
 
