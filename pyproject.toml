@@ -108,6 +108,8 @@ dev = [
     # only ever exercise the degraded no-op path of the backend every
     # deployment gets out of the box.
     "prometheus-client>=0.19",
+    # the `settings` fixture most Django-facing tests use.
+    "pytest-django>=4.5",
 ]
 all = [
     "stapel-core[kafka,nats,redis-bus,sentry,prometheus,netintel-maxmind,gateway,channels]",

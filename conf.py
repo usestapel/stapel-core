@@ -38,11 +38,15 @@ read. Nobody has to remember to grep a manifest.
 """
 from __future__ import annotations
 
+import logging
 import os
+import re
 import weakref
 from typing import Any, Iterable
 
 _EMPTY = object()
+
+logger = logging.getLogger(__name__)
 
 # Declared shapes an environment string cannot carry. ``str``/``bytes`` are
 # sequences too and are deliberately absent: a scalar IS what the environment
@@ -95,6 +99,61 @@ def parse_bool_word(raw: str) -> Any:
     if text in _FALSE_WORDS:
         return False
     raise ValueError(f"{raw!r} is not a boolean")
+
+
+def strict_bool(value: Any) -> bool:
+    """The one reading of a boolean setting written in the settings module.
+
+    Returns ``True``/``False`` for a real bool, ``None`` (False), the ints
+    ``0``/``1``, a blank string (False) or a word :func:`parse_bool_word`
+    recognises. Raises ``ValueError`` for anything else. ``None`` and blank
+    are ``False`` because that is what ``bool()`` always made of them; only
+    the ENVIRONMENT step treats a blank value as "unset" (declared default),
+    and it does so before calling this.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        parsed = parse_bool_word(value)
+        return False if parsed is _BLANK else parsed
+    raise ValueError("not a boolean")
+
+
+_SHOWABLE = re.compile(r"[A-Za-z]{1,8}")
+_SHOWABLE_INT = 1000
+
+
+def describe_value(value: Any) -> str:
+    """How a check or log line may show a rejected value.
+
+    ``True``/``False``/``None`` print as themselves. A string is shown only
+    when it is at most 8 ASCII letters, an integer only when its absolute
+    value is at most 1000; anything else prints its type and size, never its
+    content, so a token, a key or a DSN cannot reach an error tracker.
+    """
+    if value is None or isinstance(value, bool):
+        return repr(value)
+    kind = type(value).__name__
+    if isinstance(value, int) and abs(value) <= _SHOWABLE_INT:
+        return f"a {kind} ({value!r})"
+    if isinstance(value, str) and _SHOWABLE.fullmatch(value.strip()):
+        return f"a {kind} ({value.strip()!r})"
+    if isinstance(value, int):
+        return f"a {kind} ({len(str(abs(value)))} digits)"
+    if isinstance(value, (str, bytes)):
+        return f"a {kind} ({len(value)} chars)"
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return f"a {kind} ({len(value)} items)"
+    return f"a {kind}"
+
+
+#: ``(namespace, key)`` pairs already logged as rejected, so a process logs
+#: each once however often the namespace reloads.
+_LOGGED_REJECTIONS: set[tuple[str, str]] = set()
 
 
 #: Every variable read through :func:`env_bool`, with the value it falls back
@@ -220,6 +279,8 @@ class AppSettings:
         resolvers: dict[str, Any] | None = None,
         env_enum: dict[str, Any] | None = None,
         env_raw: Iterable[str] = (),
+        literal_bools: Iterable[str] = (),
+        fail_closed: Iterable[str] = (),
     ) -> None:
         self.namespace = namespace
         self.defaults = dict(defaults)
@@ -291,6 +352,18 @@ class AppSettings:
         # numeric ceiling that also takes the word "unlimited"): read back
         # verbatim, never coerced to the default's type nor reported by W002.
         self.env_raw = frozenset(env_raw)
+        # Bool keys that open something only on a REAL ``True`` (a trust
+        # hatch such as accepting delegated tokens): a word, even "true", is
+        # not an answer there, runs the default and is E005/E004.
+        self.literal_bools = frozenset(literal_bools)
+        not_bool = {
+            k for k in self.literal_bools if not isinstance(self.defaults.get(k), bool)
+        }
+        if not_bool:
+            raise ValueError(
+                f"{namespace}: literal_bools names {sorted(not_bool)}, which "
+                "have no bool default"
+            )
         unknown_raw = self.env_raw - set(self.defaults)
         if unknown_raw:
             raise ValueError(
@@ -339,7 +412,25 @@ class AppSettings:
                 "import_strings and resolvers — a resolver key already "
                 "belongs to the import_strings family; list it in one place"
             )
+        # Bool keys whose rejected value reads as False instead of the
+        # declared default: surface axes, where off is always the safe side.
+        # gated_urls() adds every flag it registers (mark_fail_closed).
+        self.fail_closed = frozenset(fail_closed)
+        not_bool = {k for k in self.fail_closed if not isinstance(self.defaults.get(k), bool)}
+        if not_bool:
+            raise ValueError(
+                f"{namespace}: fail_closed names {sorted(not_bool)}, which "
+                "have no bool default"
+            )
         self._cache: dict[str, Any] = {}
+        # {key: (source, where, value)} for bool keys whose value in force is
+        # not a boolean answer; filled where the value is coerced, cleared
+        # with the cache.
+        self._rejected: dict[str, tuple[str, str, Any]] = {}
+        # An instance built before Django is importable (a conf module loaded
+        # early, e.g. as a pytest plugin) could not connect setting_changed and
+        # used to keep serving its first values forever; __getattr__ retries.
+        self._reload_connected = False
         self._connect_reload()
         _INSTANCES.append(weakref.ref(self))
 
@@ -575,7 +666,7 @@ class AppSettings:
         if not text:
             return self.defaults[key]
         if kind is bool:
-            return parse_bool_word(text)
+            return self._parse_bool(key, text)
         return kind(text)
 
     def rejected_scalar_env_vars(self) -> list[tuple[str, str, str, str]]:
@@ -602,17 +693,18 @@ class AppSettings:
         """The env string in the default's scalar type.
 
         A bool key set to an unrecognised word resolves to its declared
-        default — the value the library ships as safe — and ``manage.py
-        check`` refuses it (``stapel_core.conf.E004``). An int/float that does
-        not parse is passed through as the string it is (a library may accept
-        a word such as "unlimited" for a numeric key); ``manage.py check``
-        names it (``stapel_core.conf.W002``).
+        default — the value the library ships as safe — or to ``False`` for a
+        :attr:`fail_closed` key, is recorded (:meth:`bool_rejected`, a log
+        line) and ``manage.py check`` refuses it (``stapel_core.conf.E004``).
+        An int/float that does not parse is passed through as the string it
+        is (a library may accept a word such as "unlimited" for a numeric
+        key); ``manage.py check`` names it (``stapel_core.conf.W002``).
         """
         try:
             return self.coerce_env_value(key, raw)
         except ValueError:
             if self.scalar_type(key) is bool:
-                return self.defaults[key]
+                return self._reject(key, "env", name, raw)
             return raw
 
     def _connect_reload(self) -> None:
@@ -623,22 +715,116 @@ class AppSettings:
                 if setting == self.namespace or setting in self.defaults:
                     self.reload()
 
-            setting_changed.connect(_reload, weak=False)
-        except Exception:  # Django not ready — tests will call reload()
+            setting_changed.connect(
+                _reload, weak=False, dispatch_uid=("stapel_conf_reload", id(self)),
+            )
+            self._reload_connected = True
+        except Exception:  # Django not importable yet: retried at the next read
             pass
 
     def reload(self) -> None:
         self._cache.clear()
+        self._rejected.clear()
 
-    def _raw(self, key: str) -> Any:
+    def mark_fail_closed(self, keys: Iterable[str]) -> None:
+        """Declare *keys* surface axes: a rejected value reads as ``False``.
+
+        Called by ``stapel_core.django.surface.gated_urls`` for every flag of
+        a block it registers, so ``settings.FLAG`` and ``axis_on`` give one
+        answer without each library repeating its axis list. Keys that are
+        not bool-declared are ignored.
+        """
+        new = {
+            k for k in keys
+            if isinstance(self.defaults.get(k), bool) and k not in self.fail_closed
+        }
+        if not new:
+            return
+        self.fail_closed = self.fail_closed | new
+        for key in new:
+            self._cache.pop(key, None)
+            self._rejected.pop(key, None)
+
+    def _parse_bool(self, key: str, value: Any) -> bool:
+        """:func:`strict_bool`, or only a real bool / ``None`` for a
+        ``literal_bools`` key."""
+        if key in self.literal_bools and not (value is None or isinstance(value, bool)):
+            raise ValueError(f"{key} takes only True or False")
+        return strict_bool(value)
+
+    def _settings_source(self, key: str) -> tuple[str, Any] | None:
+        """``(where, value)`` when the settings module sets *key*: the
+        ``STAPEL_<MOD>`` dict first, then a flat Django setting."""
         from django.conf import settings
 
         overrides = getattr(settings, self.namespace, None) or {}
         if key in overrides:
-            return overrides[key]
+            return f"{self.namespace}[{key!r}]", overrides[key]
         flat = getattr(settings, key, _EMPTY)
         if flat is not _EMPTY:
-            return flat
+            return key, flat
+        return None
+
+    def _from_settings(self, key: str, where: str, value: Any) -> Any:
+        """A settings-module value, read as a bool when the key is one.
+
+        ``None`` and a blank string are ``False``, as ``bool()`` always read
+        them. Not a boolean answer (``"nope"``, ``2``, a list) → recorded,
+        and the declared default (``False`` for a :attr:`fail_closed` key);
+        ``stapel_core.conf.E005`` names it at check time.
+        """
+        if self.scalar_type(key) is not bool:
+            return value
+        try:
+            return self._parse_bool(key, value)
+        except ValueError:
+            return self._reject(key, "settings", where, value)
+
+    def _reject(self, key: str, source: str, where: str, value: Any) -> bool:
+        """Record a value bool key *key* could not read; return its fallback."""
+        self._rejected[key] = (source, where, value)
+        mark = (self.namespace, key)
+        if mark not in _LOGGED_REJECTIONS:
+            _LOGGED_REJECTIONS.add(mark)
+            logger.error(
+                "%s.%s is set (%s) to %s, which is not a boolean; value "
+                "rejected; see check stapel_core.conf.%s.",
+                self.namespace, key, where, describe_value(value),
+                "E004" if source == "env" else "E005",
+            )
+        return self._fallback(key)
+
+    def _fallback(self, key: str) -> bool:
+        return False if key in self.fail_closed else bool(self.defaults[key])
+
+    def bool_rejected(self, key: str) -> bool:
+        """Did bool key *key* resolve from a value that is not a boolean?
+
+        The answer recorded when the value was read (it resolves the key
+        first), so it can never disagree with what ``getattr`` returned.
+        """
+        if self.scalar_type(key) is not bool:
+            return False
+        getattr(self, key)
+        return key in self._rejected
+
+    def rejected_settings_bools(self) -> list[tuple[str, str, Any]]:
+        """``(key, where, value)`` for every bool key the settings module sets
+        to something that is not a boolean answer."""
+        found = []
+        for key in self.defaults:
+            if not self.bool_rejected(key):
+                continue
+            source, where, value = self._rejected[key]
+            if source == "settings":
+                found.append((key, where, value))
+        return found
+
+    def _raw(self, key: str) -> Any:
+        self._rejected.pop(key, None)
+        source = self._settings_source(key)
+        if source is not None:
+            return self._from_settings(key, *source)
         if self._env_allowed(key):
             for name in self.env_var_names(key):
                 env = os.environ.get(name)
@@ -675,6 +861,8 @@ class AppSettings:
             raise AttributeError(key)
         if key in self._cache:
             return self._cache[key]
+        if not self._reload_connected:
+            self._connect_reload()
         value = self._raw(key)
         if isinstance(value, str) and value:
             if key in self.resolvers:
@@ -693,10 +881,12 @@ class AppSettings:
 
 __all__ = [
     "AppSettings",
+    "describe_value",
     "env_bool",
     "env_number",
     "parse_bool_word",
     "registered_settings",
     "rejected_env_bools",
     "rejected_env_numbers",
+    "strict_bool",
 ]

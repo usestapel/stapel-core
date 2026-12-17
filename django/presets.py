@@ -611,7 +611,7 @@ def stage_finding(
     )
 
 
-def _effective(namespace: str, key: str) -> Any:
+def _effective(namespace: str, key: str, expected: Any = None) -> Any:
     """What this process will actually read for ``namespace[key]``.
 
     The owning module's ``AppSettings`` instance is asked first when it is
@@ -619,23 +619,41 @@ def _effective(namespace: str, key: str) -> Any:
     environment variable quietly reopened is still caught. The raw settings
     dict is the fallback — a split deployment that only spreads the fragment
     has no instance to ask, and reading the dict is reading this deployment's
-    own settings, never importing another module.
+    own settings, never importing another module. When the posture value
+    (*expected*) is a bool, the dict is read as ``AppSettings`` reads a bool
+    key (:func:`stapel_core.conf.strict_bool`), so the finding does not depend
+    on whether the owning library is installed in this process; a value that
+    is no boolean answer is returned as written (drift).
     """
-    from stapel_core.conf import registered_settings
+    from stapel_core.conf import registered_settings, strict_bool
 
     for instance in registered_settings():
         if getattr(instance, "namespace", None) == namespace:
             try:
-                return getattr(instance, key)
+                value = getattr(instance, key)
             except Exception:  # pragma: no cover - unknown key on that instance
                 break
+            rejected = getattr(type(instance), "bool_rejected", None)
+            if rejected is not None and rejected(instance, key):
+                # Not a boolean answer: what was WRITTEN is the drift to
+                # report, not the fallback the instance runs.
+                break
+            return value
 
     from django.conf import settings
 
     raw = getattr(settings, namespace, None)
     if not isinstance(raw, dict):
         return _ABSENT
-    return raw.get(key, _ABSENT)
+    value = raw.get(key, _ABSENT)
+    if isinstance(expected, bool) and value is not _ABSENT:
+        # Read as AppSettings reads a bool key, so the answer does not depend
+        # on whether the owning library is installed in this process.
+        try:
+            return strict_bool(value)
+        except ValueError:
+            return value
+    return value
 
 
 def _shown(value: Any) -> str:
@@ -697,7 +715,7 @@ def _anything_is_stubbed() -> bool:
     if _prototype_fetch_hosts():
         return True
     for namespace, key in _STUB_CHANNEL_KEYS:
-        value = _effective(namespace, key)
+        value = _effective(namespace, key, expected=False)
         if value is not _ABSENT and value:
             return True
 
@@ -807,7 +825,7 @@ def check_posture_coherence(app_configs=None, **kwargs):
 
     for namespace, entries in spec.items():
         for key, item in entries.items():
-            live = _effective(namespace, key)
+            live = _effective(namespace, key, expected=item.value)
             if live == item.value and type(live) is type(item.value):
                 continue
             message = (

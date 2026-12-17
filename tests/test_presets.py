@@ -425,8 +425,15 @@ def test_the_same_error_is_untouched_when_live_or_undeclared():
 
 def test_a_prototype_stage_with_nothing_stubbed_is_a_visibility_warning():
     """The stage must not outlive its reason."""
+    preset = public_space(stage="prototype")
+    settings_dict = spread(preset)
+    # "Nothing stubbed" stated, not inherited: with stapel-auth installed the
+    # prototype stage itself turns the mock channels on by default.
+    settings_dict["STAPEL_AUTH"] = {
+        **preset["STAPEL_AUTH"], "USE_MOCK_SMS_OTP": False, "USE_MOCK_EMAIL_OTP": False,
+    }
     with override_settings(
-        **spread(public_space(stage="prototype")),
+        **settings_dict,
         EMAIL_BACKEND="django.core.mail.backends.smtp.EmailBackend",
     ):
         assert ids_of(check_posture_coherence()) == [W003_PROTOTYPE_STAGE_IDLE]
@@ -487,14 +494,26 @@ def test_opening_a_door_the_private_posture_shuts_is_still_red():
     assert ids_of(findings) == [E001_POSTURE_VALUE_OVERRIDDEN]
 
 
-def test_a_shut_door_written_as_a_non_bool_is_not_narrower():
-    """Only the exact safe value narrows: a falsy string is drift, not a door."""
+@pytest.mark.parametrize("written", ["nope", 2, ["x"]])
+def test_a_shut_door_written_as_a_non_bool_is_not_narrower(written):
+    """Only a boolean answer narrows: a value that is not one is drift."""
     preset = public_space()
     settings_dict = spread(preset)
-    settings_dict["STAPEL_AUTH"] = {**preset["STAPEL_AUTH"], "AUTH_SSO_REGISTRATION": ""}
+    settings_dict["STAPEL_AUTH"] = {**preset["STAPEL_AUTH"], "AUTH_SSO_REGISTRATION": written}
     with override_settings(**settings_dict):
         findings = check_posture_coherence()
     assert ids_of(findings) == [E001_POSTURE_VALUE_OVERRIDDEN]
+
+
+@pytest.mark.parametrize("written", ["", "false", "0", None])
+def test_a_shut_door_written_as_a_false_word_is_narrower(written):
+    """Every AppSettings reader sees False for these (stapel_core.conf.strict_bool)."""
+    preset = public_space()
+    settings_dict = spread(preset)
+    settings_dict["STAPEL_AUTH"] = {**preset["STAPEL_AUTH"], "AUTH_SSO_REGISTRATION": written}
+    with override_settings(**settings_dict):
+        findings = check_posture_coherence()
+    assert ids_of(findings) == [W001_POSTURE_VALUE_DIFFERS]
 
 
 def test_only_open_doors_carry_a_narrower_value():

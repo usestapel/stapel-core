@@ -181,8 +181,33 @@ default)`, with the same rules and the same E004; the shipped
 same way uses `stapel_core.conf.env_number(NAME, default)` (blank or
 unparseable → default, W002 names the latter). A key whose library parses the string
 itself (a ceiling that also takes the word `unlimited`) is declared
-`env_raw=("KEY",)` and is passed verbatim. Values from the settings dict and
-flat settings are never converted.
+`env_raw=("KEY",)` and is passed verbatim. Int/float values from the
+settings dict and flat settings are never converted.
+
+**A bool key reads strictly from every source** (`stapel_core.conf.strict_bool`):
+
+| Source | `True`/`False` | `0`/`1` | true/false words | `None` | blank | anything else |
+|---|---|---|---|---|---|---|
+| `STAPEL_<MOD>` dict / flat setting | as is | bool | bool | `False` | `False` | fallback + E005 |
+| environment | — | bool | bool | — | unset (declared default) | fallback + E004 |
+
+Words: `1/true/yes/on`, `0/false/no/off`, case- and space-insensitive. The
+fallback is the declared default, or `False` for a `fail_closed` key. A
+rejection is recorded when the value is read (`AppSettings.bool_rejected(key)`,
+cleared by `reload()`) and logged once at ERROR, for processes that never run
+checks. E005 names `<NAMESPACE>.<KEY>`, where it was set and the value's type;
+the value itself only when it is a number or a short word. A trust hatch that
+must open only on a real `True` declares `literal_bools=("KEY",)`: any word,
+even `"true"`, is rejected there (`STAPEL_DELEGATION["ACCEPT"]`).
+
+**Two fallbacks, on purpose.** A general bool key falls back to its declared
+default, because `False` is not always the safe side (a default-on signature
+check turned off by a typo is a hole). A **surface axis** falls back to
+`False`, because for a surface off is always safe. `gated_urls` marks every
+flag it registers with `AppSettings.mark_fail_closed`, so the attribute
+(`settings.FLAG`), `axis_on` and the URLconf give one answer; a package may
+declare `fail_closed=(...)` in its `AppSettings` so reads before its URLconf
+is imported agree too. Both fallbacks are a blocking ERROR at check time.
 
 **Keys in `import_strings` skip the environment step** — they are implicitly
 `no_env`. Such a key does not carry a value, it names the class the process
@@ -3472,6 +3497,15 @@ time instead of 404-ing users after redirect; `E003` — malformed
 Stapel module's route outside its canonical sub-surfaces (no `api`,
 `swagger`, `admin`, `schema`, `schema.json` segment anywhere in the full
 path; the module is found by the view's `__module__`).
+
+**Reading an axis — `axis_on(settings, flag)`.** `flags_on` and every
+capabilities or view-level reader of a surface axis agree: `axis_on`
+(built on `axis_value`) never uses `bool(value)`, and on an `AppSettings` the
+flag is `fail_closed`, so `settings.FLAG` reads the same. Accepted: booleans,
+`None`/blank (off), `0`/`1`, the true/false words; anything else reads as off.
+On an `AppSettings` bool key it is E005/E004; on any other settings object or
+key it is `stapel_core.surface.E002` (ERROR, names `<NAMESPACE>.<FLAG>` and
+the value's type, never the value).
 
 **Declared exemption from E004 — `outside_canon`.** A block whose paths a
 protocol fixes (an OAuth 2.1 authorisation server's `/o/...` and
