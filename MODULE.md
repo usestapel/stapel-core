@@ -2308,14 +2308,30 @@ answer is lost. `append_unique` stores such a re-send at most once:
   commit stores the re-send again (at-least-once there).
 - **Concurrency.** Two transactions claiming one key: the second waits on
   the unique index and gets it back as a duplicate when the first commits,
-  or claims it when the first rolls back.
+  or claims it when the first rolls back. Opposite key orders from two
+  processes cannot deadlock (keys are inserted sorted; a test runs the race
+  from two processes, and the same race without the sort deadlocks).
+- **Isolation.** Claims assume READ COMMITTED (Django's default). Under
+  REPEATABLE READ / SERIALIZABLE the waiting transaction gets a
+  serialization failure (SQLSTATE 40001) instead of a duplicate: when
+  `append_unique` owns the transaction it retries once (the retry reports
+  the duplicate); inside a caller's `atomic()` the error propagates and the
+  caller re-runs its transaction.
+- **Where it runs.** PostgreSQL or SQLite 3.35+; elsewhere `append_unique`
+  raises `NotImplementedError` before any SQL and `claims_supported()` is
+  False (`stapel_eventstore.W001` at boot). The one-transaction guarantee
+  needs `EventIdClaim` and `EventRecord` on the same database
+  (`stapel_eventstore.W002` when a router splits them).
 - **Cost** (PostgreSQL 16, local, median): a 20-event batch 1.4 ms written
   through with its claims vs 1.2 ms for the bare INSERT; a 500-event batch
   14 ms vs 8.3 ms; an all-duplicate batch 0.9 ms / 4.9 ms (claim only, no
   INSERT). Storage: one short row per stored keyed event for the retention
   window.
 - **Retention.** `sweep_eventstore` deletes claims older than
-  `CLAIM_RETENTION_DAYS` (default 7). After the window the same key is
+  `CLAIM_RETENTION_DAYS` (default 7) — schedule it (cron / beat, daily);
+  unscheduled, the table grows without bound and
+  `stapel_eventstore.W003` fires once claims older than twice the window
+  exist (one `EXISTS` on the `claimed_at` index). After the window the same key is
   accepted again — a sender re-sending older events must be refused by its
   own age rule (analytics: `too_old`).
 - **No backfill.** The migration (`0002_eventidclaim`) creates an empty

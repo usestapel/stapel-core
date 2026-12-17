@@ -59,10 +59,68 @@ def _model():
 
 
 def database_alias() -> str:
-    """The database the claim table is written to (router-aware)."""
+    """The database the claim table is written to (router-aware).
+
+    The one-transaction guarantee of ``append_unique`` (claim and event row
+    commit together) holds only while ``EventIdClaim`` and ``EventRecord``
+    route to the SAME database — the default. A router that splits them
+    turns it into at-least-once (never lost, a crash between the event write
+    and the claim commit stores the re-send again); ``stapel_eventstore.W002``
+    warns about that split.
+    """
     from django.db import router
 
     return router.db_for_write(_model()) or "default"
+
+
+#: Oldest SQLite with ``INSERT … ON CONFLICT DO NOTHING RETURNING``.
+MIN_SQLITE = (3, 35, 0)
+
+
+def unsupported_reason(alias: str | None = None) -> str | None:
+    """Why claims cannot run on the claim table's database, or ``None``."""
+    from django.db import connections
+
+    connection = connections[alias or database_alias()]
+    if connection.vendor == "postgresql":
+        return None
+    if connection.vendor == "sqlite":
+        import sqlite3
+
+        if sqlite3.sqlite_version_info >= MIN_SQLITE:
+            return None
+        return (
+            f"SQLite {sqlite3.sqlite_version} has no INSERT … RETURNING "
+            f"(needs {'.'.join(map(str, MIN_SQLITE))}+)"
+        )
+    return (
+        f"the {connection.vendor!r} database backend is not supported (event id "
+        "claims need INSERT … ON CONFLICT DO NOTHING RETURNING: PostgreSQL or "
+        "SQLite 3.35+)"
+    )
+
+
+def supported(alias: str | None = None) -> bool:
+    """Whether claims work on the claim table's database."""
+    return unsupported_reason(alias) is None
+
+
+def split_from_events() -> bool:
+    """Whether ``EventIdClaim`` and ``EventRecord`` route to different
+    databases (the one-transaction guarantee is then gone)."""
+    from django.db import router
+
+    from stapel_core.django.eventstore.models import EventRecord
+
+    events = router.db_for_write(EventRecord) or "default"
+    return events != database_alias()
+
+
+def is_serialization_failure(exc: BaseException) -> bool:
+    """A PostgreSQL serialization failure (SQLSTATE 40001)."""
+    cause = exc.__cause__ or exc.__context__
+    code = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+    return code == "40001"
 
 
 def check_part(value, what: str) -> str:
@@ -97,12 +155,11 @@ def claim(keys: Iterable[Key], *, now: datetime | None = None) -> set[Key]:
     if not unique:
         return set()
     model = _model()
-    connection = connections[database_alias()]
-    if connection.vendor not in ("postgresql", "sqlite"):
-        raise NotImplementedError(
-            f"event id claims need INSERT … ON CONFLICT DO NOTHING RETURNING; "
-            f"the {connection.vendor!r} backend is not supported"
-        )
+    alias = database_alias()
+    connection = connections[alias]
+    reason = unsupported_reason(alias)
+    if reason is not None:
+        raise NotImplementedError(f"event id claims: {reason}")
     quote = connection.ops.quote_name
     table = quote(model._meta.db_table)
     columns = ", ".join(quote(c) for c in ("stream", "source", "event_id", "claimed_at"))
@@ -151,4 +208,16 @@ def prune(*, older_than: datetime | None = None) -> int:
     return deleted
 
 
-__all__ = ["MAX_KEY_LENGTH", "STATEMENT_ROWS", "claim", "database_alias", "prune", "retention"]
+__all__ = [
+    "MAX_KEY_LENGTH",
+    "MIN_SQLITE",
+    "STATEMENT_ROWS",
+    "claim",
+    "database_alias",
+    "is_serialization_failure",
+    "prune",
+    "retention",
+    "split_from_events",
+    "supported",
+    "unsupported_reason",
+]

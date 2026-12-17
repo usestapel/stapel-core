@@ -6,3 +6,6 @@ class EventstoreConfig(AppConfig):
     name = "stapel_core.django.eventstore"
     label = "stapel_eventstore"
     verbose_name = "Stapel Event Store"
+
+    def ready(self):
+        from . import checks  # noqa: F401

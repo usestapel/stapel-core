@@ -282,3 +282,73 @@ def test_sweep_eventstore_prunes_claims():
     eventstore.claim_event_ids(STREAM, "web", ["b"])
     call_command("sweep_eventstore")
     assert list(EventIdClaim.objects.values_list("event_id", flat=True)) == ["b"]
+
+
+# ── system checks ────────────────────────────────────────────────────
+
+
+def _ids(messages):
+    return [m.id for m in messages]
+
+
+@pytest.mark.skipif(connection.vendor != "sqlite", reason="the SQLite version rule")
+def test_w001_an_old_sqlite_cannot_run_claims(monkeypatch):
+    import sqlite3
+
+    from stapel_core.django.eventstore import checks
+
+    assert checks.check_claims_engine(None) == []
+    assert eventstore.claims_supported() is True
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 31, 1))
+    monkeypatch.setattr(sqlite3, "sqlite_version", "3.31.1")
+    assert _ids(checks.check_claims_engine(None)) == ["stapel_eventstore.W001"]
+    assert eventstore.claims_supported() is False
+
+
+def test_w001_an_unsupported_engine(monkeypatch):
+    from stapel_core.django.eventstore import checks
+
+    monkeypatch.setattr(connection, "vendor", "mysql")
+    (message,) = checks.check_claims_engine(None)
+    assert message.id == "stapel_eventstore.W001" and "mysql" in message.msg
+
+
+@pytest.mark.django_db
+def test_an_unsupported_engine_refuses_before_any_sql(monkeypatch):
+    monkeypatch.setattr(connection, "vendor", "mysql")
+    with pytest.raises(NotImplementedError, match="mysql"):
+        eventstore.append_unique(*_batch(["a"]))
+    monkeypatch.undo()
+    assert EventIdClaim.objects.count() == 0 and EventRecord.objects.count() == 0
+
+
+class _SplitRouter:
+    def db_for_write(self, model, **hints):
+        return "replica" if model is EventIdClaim else None
+
+
+def test_w002_claims_and_events_on_different_databases(settings):
+    from stapel_core.django.eventstore import checks
+
+    assert checks.check_claims_colocated(None) == []
+    settings.DATABASE_ROUTERS = [f"{__name__}._SplitRouter"]
+    assert _ids(checks.check_claims_colocated(None)) == ["stapel_eventstore.W002"]
+
+
+@pytest.mark.django_db
+def test_w003_claims_nobody_prunes():
+    from stapel_core.django.eventstore import checks
+
+    eventstore.claim_event_ids(STREAM, "web", ["fresh"])
+    eventstore.claim_event_ids(STREAM, "web", ["week"], now=timezone.now() - timedelta(days=8))
+    assert checks.check_claims_pruned(None) == []  # inside 2 x 7 days
+    eventstore.claim_event_ids(STREAM, "web", ["old"], now=timezone.now() - timedelta(days=15))
+    assert _ids(checks.check_claims_pruned(None)) == ["stapel_eventstore.W003"]
+    call_command("sweep_eventstore")
+    assert checks.check_claims_pruned(None) == []
+
+
+def test_w003_is_silent_without_a_database():
+    from stapel_core.django.eventstore import checks
+
+    assert checks.check_claims_pruned(None) == []

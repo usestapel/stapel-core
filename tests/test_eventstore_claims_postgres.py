@@ -214,3 +214,163 @@ def test_cost_of_a_batch(size):
     }
     print(f"\nCOST batch={size} median ms: " + json.dumps({k: round(v, 2) for k, v in report.items()}))
     assert report["append_unique_new"] > 0
+
+
+# ── isolation above READ COMMITTED ───────────────────────────────────
+
+
+def _lock_waiters() -> int:
+    with connections["default"].cursor() as cursor:
+        cursor.execute(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE wait_event_type = 'Lock' AND datname = current_database()"
+        )
+        return cursor.fetchone()[0]
+
+
+def _race_under(level, *, caller_atomic, monkeypatch):
+    """Writer A claims and holds; writer B blocks on the key; A commits."""
+    import psycopg
+    from django.db import transaction
+
+    real_flush = eventstore._flush_batch
+    a_claimed, a_go = threading.Event(), threading.Event()
+
+    def flush(batch):
+        if threading.current_thread().name == "A":
+            a_claimed.set()
+            assert a_go.wait(20)
+        return real_flush(batch)
+
+    monkeypatch.setattr(eventstore, "_flush_batch", flush)
+    results: dict = {}
+
+    def writer():
+        name = threading.current_thread().name
+        try:
+            connection.ensure_connection()
+            connection.connection.isolation_level = getattr(psycopg.IsolationLevel, level)
+            if caller_atomic and name == "B":
+                with transaction.atomic():
+                    results[name] = eventstore.append_unique(*_batch(["iso"]))
+            else:
+                results[name] = eventstore.append_unique(*_batch(["iso"]))
+        except Exception as exc:  # noqa: BLE001 — the subject of the test
+            results[name] = exc
+        finally:
+            connections.close_all()
+
+    a = threading.Thread(target=writer, name="A")
+    a.start()
+    assert a_claimed.wait(20)
+    b = threading.Thread(target=writer, name="B")
+    b.start()
+    deadline = time.monotonic() + 20
+    while _lock_waiters() < 1:
+        assert time.monotonic() < deadline, "B never waited on A's claim"
+        time.sleep(0.02)
+    a_go.set()
+    a.join(30)
+    b.join(30)
+    return results
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("level", ["REPEATABLE_READ", "SERIALIZABLE"])
+def test_owning_the_transaction_a_serialization_failure_is_retried(level, monkeypatch):
+    results = _race_under(level, caller_atomic=False, monkeypatch=monkeypatch)
+    assert results["A"].stored == [0]
+    assert results["B"].duplicates == [0], results["B"]
+    assert EventRecord.objects.filter(stream=STREAM).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_inside_a_callers_transaction_the_failure_propagates(monkeypatch):
+    from django.db import OperationalError
+
+    results = _race_under("REPEATABLE_READ", caller_atomic=True, monkeypatch=monkeypatch)
+    assert isinstance(results["B"], OperationalError), results["B"]
+    assert EventRecord.objects.filter(stream=STREAM).count() == 1
+
+
+# ── opposite key orders from two processes ───────────────────────────
+
+_RACER = textwrap.dedent(
+    """
+    import json, sys, time
+    import django
+    from django.conf import settings
+
+    db, direction, start_at, unsorted, ids = json.loads(sys.argv[1])
+    settings.configure(
+        DATABASES={"default": db},
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth",
+                        "stapel_core.django.eventstore"],
+        USE_TZ=True,
+        STAPEL_EVENTSTORE={"BUFFER_SYNC": True},
+    )
+    django.setup()
+    from django.db import OperationalError
+    from stapel_core import eventstore
+    from stapel_core.eventstore import Event, claims
+
+    if unsorted:
+        # Inversion: insert in this process's own order, as without the sort.
+        claims.sorted = lambda keys: __builtins__.sorted(keys, reverse=direction == "desc")
+    order = ids if direction == "asc" else ids[::-1]
+    events = [Event(stream="analytics", payload={"event_id": i}) for i in order]
+    while time.time() < start_at:
+        time.sleep(0.001)
+    try:
+        result = eventstore.append_unique(events, [("web", i) for i in order])
+        print(json.dumps({"stored": len(result.stored)}))
+    except OperationalError as exc:
+        cause = exc.__cause__
+        print(json.dumps({"error": getattr(cause, "sqlstate", None) or str(exc)}))
+    """
+)
+
+
+def _race_processes(tmp_path, *, unsorted, n=4000):
+    db = dict(connection.settings_dict)
+    spec = {k: db[k] for k in ("ENGINE", "NAME", "USER", "PASSWORD", "HOST", "PORT")}
+    ids = [f"k{i:05d}" for i in range(n)]
+    start_at = time.time() + 1.5
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _RACER,
+             json.dumps([spec, direction, start_at, unsorted, ids])],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=tmp_path,
+        )
+        for direction in ("asc", "desc")
+    ]
+    outs = []
+    for proc in procs:
+        out, err = proc.communicate(timeout=120)
+        assert proc.returncode == 0, err
+        outs.append(json.loads(out.strip().splitlines()[-1]))
+    return outs
+
+
+@pytest.mark.django_db(transaction=True)
+def test_opposite_orders_from_two_processes_never_deadlock(tmp_path):
+    for _ in range(3):
+        EventIdClaim.objects.all().delete()
+        EventRecord.objects.all().delete()
+        outs = _race_processes(tmp_path, unsorted=False)
+        assert all("error" not in out for out in outs), outs
+        assert sum(out["stored"] for out in outs) == 4000
+        assert EventRecord.objects.filter(stream=STREAM).count() == 4000
+
+
+@pytest.mark.django_db(transaction=True)
+def test_inversion_without_the_sort_the_same_race_deadlocks(tmp_path):
+    seen = []
+    for _ in range(5):
+        EventIdClaim.objects.all().delete()
+        EventRecord.objects.all().delete()
+        outs = _race_processes(tmp_path, unsorted=True)
+        seen.extend(out.get("error") for out in outs)
+        if "40P01" in seen:
+            break
+    assert "40P01" in seen, seen  # deadlock_detected

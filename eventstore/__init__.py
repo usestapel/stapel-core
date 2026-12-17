@@ -245,8 +245,16 @@ def append_unique(
     Concurrent batches with the same key: one transaction claims it, the
     other waits on the unique index and then reports it as a duplicate (or
     claims it, if the first rolled back).
+
+    Isolation: claims assume READ COMMITTED (Django's default). Under
+    REPEATABLE READ / SERIALIZABLE the waiting transaction gets a
+    serialization failure instead of a duplicate. When this function owns
+    the transaction (no ``atomic()`` around the call) it retries once, and
+    the retry reports the duplicate; inside a caller's transaction the
+    error propagates — retrying is the caller's (the whole transaction must
+    be re-run).
     """
-    from django.db import transaction
+    from django.db import DatabaseError, connections, transaction
 
     from . import claims
 
@@ -275,13 +283,30 @@ def append_unique(
 
     stored: list[int] = []
     if first:
-        with transaction.atomic(using=claims.database_alias(), savepoint=False):
-            claimed = claims.claim(first, now=now)
-            for triple, index in first.items():
-                (stored if triple in claimed else duplicates).append(index)
-            stored.sort()
-            if stored:
-                _flush_batch([events[i] for i in stored])
+        alias = claims.database_alias()
+        reason = claims.unsupported_reason(alias)
+        if reason is not None:  # before any SQL: the caller's transaction stays usable
+            raise NotImplementedError(f"event id claims: {reason}")
+        owns_transaction = not connections[alias].in_atomic_block
+        attempts = 2 if owns_transaction else 1
+        for attempt in range(attempts):
+            new: list[int] = []
+            lost: list[int] = []
+            try:
+                with transaction.atomic(using=alias, savepoint=False):
+                    claimed = claims.claim(first, now=now)
+                    for triple, index in first.items():
+                        (new if triple in claimed else lost).append(index)
+                    new.sort()
+                    if new:
+                        _flush_batch([events[i] for i in new])
+            except DatabaseError as exc:
+                if attempt + 1 < attempts and claims.is_serialization_failure(exc):
+                    continue
+                raise
+            stored = new
+            duplicates.extend(lost)
+            break
     if keyless:
         append_batch([events[i] for i in keyless])
     return UniqueAppend(
@@ -310,6 +335,15 @@ def claim_event_ids(
 
     keys = [(stream, source, event_id) for event_id in ids]
     return {event_id for _, _, event_id in claims.claim(keys, now=now)}
+
+
+def claims_supported() -> bool:
+    """Whether :func:`append_unique` / :func:`claim_event_ids` can run on
+    the claim table's database (PostgreSQL, SQLite 3.35+). A consumer asks
+    before relying on them; ``stapel_eventstore.W001`` says so at boot."""
+    from . import claims
+
+    return claims.supported()
 
 
 def prune_claims(*, older_than: datetime | None = None) -> int:
@@ -514,6 +548,7 @@ __all__ = [
     "append_batch",
     "append_unique",
     "claim_event_ids",
+    "claims_supported",
     "flush",
     "purge",
     "prune_claims",

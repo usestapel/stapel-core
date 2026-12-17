@@ -22,6 +22,16 @@ facade functions, one new setting.
   the buffered path unchanged.
 - `STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` (default 7):
   `sweep_eventstore` now also prunes claims older than that.
+- `eventstore.claims_supported()` and three checks:
+  `stapel_eventstore.W001` (the claim table's database cannot run claims:
+  not PostgreSQL, or SQLite < 3.35), `W002` (`EventIdClaim` and
+  `EventRecord` routed to different databases: claim and row no longer
+  commit together), `W003` (claims older than twice the retention exist:
+  nothing runs `sweep_eventstore`).
+- Isolation: claims assume READ COMMITTED. Under REPEATABLE READ /
+  SERIALIZABLE `append_unique` retries a serialization failure once when it
+  owns the transaction; inside a caller's transaction the failure
+  propagates.
 
 ### Fixed
 
@@ -38,6 +48,9 @@ facade functions, one new setting.
 
 - `0002_eventidclaim` creates an empty table and touches nothing else; no
   backfill — duplicates stored before it stay until retention removes them.
+- Schedule `manage.py sweep_eventstore` (daily is enough) if it is not
+  already: it now prunes the claim table, which otherwise grows without
+  bound (`stapel_eventstore.W003`).
 
 ## [0.106.0] - 2026-12-17
 
