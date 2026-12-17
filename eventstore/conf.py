@@ -39,6 +39,13 @@ eventstore_settings = AppSettings(
         # separate backend (ROUTES) lists its streams here explicitly —
         # discovery cannot see across backends.
         "AUDIT_STREAMS": [],
+        # How long a write-time de-duplication claim (append_unique /
+        # claim_event_ids) is kept, in days. It must cover the window in which
+        # a sender can still re-send an event: the analytics ingest refuses
+        # events older than its MAX_EVENT_AGE_SECONDS (7 days by default), so
+        # the same 7 days here. After the window the same id is accepted
+        # again. Pruned by `manage.py sweep_eventstore`.
+        "CLAIM_RETENTION_DAYS": 7,
     },
     # BACKEND/ROUTES pick which store code runs and where a stream lands —
     # generic names that must never be silently overridden by a stray env var.

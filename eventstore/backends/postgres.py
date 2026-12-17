@@ -104,14 +104,20 @@ class PostgresEventStore(EventStore):
         if after is not None:
             # Mirrored comparison, same tie-break: reversed pages advance
             # strictly into the past, so a burst sharing one ts is still
-            # walked exactly once.
+            # walked exactly once. The plain range bound in front of the OR
+            # is what PostgreSQL uses as the index condition on
+            # (stream, ts, id); the OR alone is applied as a filter, so
+            # page k re-read every row of pages 1..k-1 (a one-million-row
+            # walk took 64 s).
             if reverse:
                 queryset = queryset.filter(
-                    Q(ts__lt=after.ts) | Q(ts=after.ts, id__lt=after.id)
+                    Q(ts__lte=after.ts),
+                    Q(ts__lt=after.ts) | Q(ts=after.ts, id__lt=after.id),
                 )
             else:
                 queryset = queryset.filter(
-                    Q(ts__gt=after.ts) | Q(ts=after.ts, id__gt=after.id)
+                    Q(ts__gte=after.ts),
+                    Q(ts__gt=after.ts) | Q(ts=after.ts, id__gt=after.id),
                 )
         ordering = ("-ts", "-id") if reverse else ("ts", "id")
         # Fetch one extra to learn whether a further page exists.

@@ -5,7 +5,8 @@
 Deletes raw events older than ``STAPEL_EVENTSTORE["RETENTION"][stream]`` days
 and rollup buckets older than ``STAPEL_EVENTSTORE["RETENTION_ROLLUP"][stream]``
 days (raw retention ≠ rollup retention). Streams absent from a map are kept
-forever. Deletion goes through the resolved backend, so a routed stream is
+forever. Also prunes event id claims older than
+``STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]`` (write-time de-duplication). Deletion goes through the resolved backend, so a routed stream is
 purged in whatever engine holds it.
 """
 from datetime import timedelta
@@ -45,6 +46,13 @@ class Command(BaseCommand):
                 f"sweep_eventstore: purged {count} rollup {stream!r} (<{days}d)"
             )
 
+        claims = eventstore.prune_claims()
         self.stdout.write(
-            f"sweep_eventstore: done (raw={total_raw}, rollup={total_rollup})"
+            f"sweep_eventstore: pruned {claims} event id claim(s) "
+            f"(<{eventstore_settings.CLAIM_RETENTION_DAYS}d)"
+        )
+
+        self.stdout.write(
+            f"sweep_eventstore: done (raw={total_raw}, rollup={total_rollup}, "
+            f"claims={claims})"
         )

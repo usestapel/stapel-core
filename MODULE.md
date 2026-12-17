@@ -2186,7 +2186,9 @@ core primitive, not N bespoke tables). Facade API (root export
 - `query(stream, *, after=None, limit=100, time_range=None, filters=None,
   reverse=False) -> EventPage` — cursor read in `(ts, id)` order (id
   tie-break, so bursts never skip/repeat); `EventPage.cursor` (opaque
-  `Cursor` token) feeds the next `after=`. `filters` match identity columns
+  `Cursor` token) feeds the next `after=`. On PostgreSQL the cursor is an
+  index range (`ts >= c.ts` next to the tie-break OR), so a long walk stays
+  linear. `filters` match identity columns
   or payload keys. `reverse=True` walks newest-first (`(-ts, -id)`; `after`
   then advances into the past) — the journal read order.
 - `anchor.anchor_page(stream, *, filters=None, anchor=None,
@@ -2229,6 +2231,17 @@ core primitive, not N bespoke tables). Facade API (root export
   it raises `RekeyUnsupported` rather than falling back to the sequence it
   exists to remove (`rekey_supported(backend)` is the check behind it).
 
+- `append_unique(events, keys, *, now=None) -> UniqueAppend` — write-time
+  de-duplication for at-least-once senders. `keys[i]` is `(source,
+  event_id)` or `None`; an event whose `(stream, source, event_id)` is
+  already stored is skipped (`UniqueAppend.duplicates`, batch indices; a key
+  repeated inside the batch counts too), the rest are written
+  (`UniqueAppend.stored`). The same id from another source, or in another
+  stream, is another event. Keyless events are buffered exactly like
+  `append_batch`. `claim_event_ids(stream, source, ids) -> set[str]` is the
+  primitive under it; `prune_claims(older_than=None) -> int` the retention.
+  See [Write-time de-duplication](#write-time-de-duplication-claim-table).
+
 | Key | Default | Semantics | What it customizes |
 |---|---|---|---|
 | `BACKEND` | `…backends.postgres.PostgresEventStore` | replace (dotted path/class/instance) | The `EventStore` ABC impl (`append_batch`/`query`/`rollup`/`purge`/`rekey`) |
@@ -2240,6 +2253,7 @@ core primitive, not N bespoke tables). Facade API (root export
 | `RETENTION_ROLLUP` | `{}` | replace | Per-stream rollup retention in days (raw ≠ rollup) |
 | `PARTITION_PERIOD` | `"month"` | replace | PG time-partition granularity (`month`/`day`); structural only off PostgreSQL |
 | `AUDIT_STREAMS` | `[]` | replace | Streams `manage.py audit_trail <person>` reads for one person's cross-module history; empty = discover by the `audit`/`*.audit` naming convention (a deployment that ROUTES an audit stream to another backend lists it here — discovery cannot see across backends) |
+| `CLAIM_RETENTION_DAYS` | `7` | replace (env `CLAIM_RETENTION_DAYS`) | How long an event id claim is kept; pruned by `manage.py sweep_eventstore`. Must cover the senders' re-send window (the analytics ingest refuses events older than its `MAX_EVENT_AGE_SECONDS`, 7 days) |
 
 `BACKEND`/`ROUTES` decide which store code runs and where a stream lands —
 generic names, so `AppSettings(no_env=…)` blocks a stray same-named env var
@@ -2260,6 +2274,70 @@ is the documented evolution point — the ABC already permits it; it is **not**
 implemented here (add a backend, flip `BACKEND`/`ROUTES`). Consumers (Studio
 steel thread): LLM-call ledger with the five-component usage split, gateway
 audit (SN-4), delivery logs.
+
+#### Write-time de-duplication (claim table)
+
+Senders deliver at least once and re-send with the same event id when an
+answer is lost. `append_unique` stores such a re-send at most once:
+
+- **Why not a unique key on the event table.** On PostgreSQL the event table
+  is partitioned by `ts`, and a unique index on a partitioned table must
+  include the partition key. `ts` is not stable across a re-send (an ingest
+  replaces a client clock running ahead with server time), so `UNIQUE
+  (stream, source, event_id, ts)` misses exactly the duplicates it is for.
+  And event writes are buffered: the INSERT runs later, in another thread,
+  where a conflict cannot be reported to the sender.
+- **The claim table.** `EventIdClaim` (`stapel_eventstore_eventidclaim`,
+  unpartitioned): `UNIQUE (stream, source, event_id)` plus an index on
+  `claimed_at` for the prune. One `INSERT … ON CONFLICT DO NOTHING
+  RETURNING` per batch (≤1000 keys per statement), the same SQL on
+  PostgreSQL and SQLite ≥3.35; other engines raise `NotImplementedError`.
+  Keys are inserted sorted, so two batches with overlapping keys take their
+  row locks in one order and cannot deadlock. A key part longer than 255
+  characters is refused, never truncated (two truncated ids would merge).
+- **Atomic with the append.** The claim and the INSERT of the newly claimed
+  events run in one transaction on the claim table's database; those events
+  are written through, not buffered. Inside a caller's `transaction.atomic()`
+  it joins that transaction (an outbox emit next to it commits with it). A
+  crash before the commit leaves neither claim nor row, so the re-send is
+  stored; a crash after it leaves both, so the re-send is a duplicate. A
+  claim never outlives its event (`tests/test_eventstore_claims_postgres.py`
+  SIGKILLs a writer between the two statements). A stream `ROUTES`d to a
+  backend outside that database is written inside the transaction before
+  the claims commit: never lost, but a crash between that write and the
+  commit stores the re-send again (at-least-once there).
+- **Concurrency.** Two transactions claiming one key: the second waits on
+  the unique index and gets it back as a duplicate when the first commits,
+  or claims it when the first rolls back. Opposite key orders from two
+  processes cannot deadlock (keys are inserted sorted; a test runs the race
+  from two processes, and the same race without the sort deadlocks).
+- **Isolation.** Claims assume READ COMMITTED (Django's default). Under
+  REPEATABLE READ / SERIALIZABLE the waiting transaction gets a
+  serialization failure (SQLSTATE 40001) instead of a duplicate: when
+  `append_unique` owns the transaction it retries once (the retry reports
+  the duplicate); inside a caller's `atomic()` the error propagates and the
+  caller re-runs its transaction.
+- **Where it runs.** PostgreSQL or SQLite 3.35+; elsewhere `append_unique`
+  raises `NotImplementedError` before any SQL and `claims_supported()` is
+  False (`stapel_eventstore.W001` at boot). The one-transaction guarantee
+  needs `EventIdClaim` and `EventRecord` on the same database
+  (`stapel_eventstore.W002` when a router splits them).
+- **Cost** (PostgreSQL 16, local, median): a 20-event batch 1.4 ms written
+  through with its claims vs 1.2 ms for the bare INSERT; a 500-event batch
+  14 ms vs 8.3 ms; an all-duplicate batch 0.9 ms / 4.9 ms (claim only, no
+  INSERT). Storage: one short row per stored keyed event for the retention
+  window.
+- **Retention.** `sweep_eventstore` deletes claims older than
+  `CLAIM_RETENTION_DAYS` (default 7) — schedule it (cron / beat, daily);
+  unscheduled, the table grows without bound and
+  `stapel_eventstore.W003` fires once claims older than twice the window
+  exist (one `EXISTS` on the `claimed_at` index). After the window the same key is
+  accepted again — a sender re-sending older events must be refused by its
+  own age rule (analytics: `too_old`).
+- **No backfill.** The migration (`0002_eventidclaim`) creates an empty
+  table and does not touch the event table, so it is safe on a large one;
+  duplicates stored before it stay until the stream's retention removes
+  them.
 
 ### JWT credential seam — who may receive tokens (`django/jwt/`)
 
