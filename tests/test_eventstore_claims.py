@@ -159,7 +159,10 @@ def test_a_batch_costs_one_claim_statement_and_one_insert(size):
     with CaptureQueriesContext(connection) as captured:
         eventstore.append_unique(events, keys)
     assert len(_claim_inserts(captured)) == 1
-    assert len(_event_inserts(captured)) == 1
+    # The event rows are one bulk INSERT on PostgreSQL; Django splits it on
+    # SQLite when it assumes the old 999-parameter limit (Django < 6).
+    inserts = len(_event_inserts(captured))
+    assert inserts == 1 if connection.vendor == "postgresql" else inserts >= 1
     with CaptureQueriesContext(connection) as again:
         result = eventstore.append_unique(events, keys)
     assert len(result.duplicates) == size
