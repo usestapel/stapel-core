@@ -256,7 +256,7 @@ def check_settings_bools(app_configs=None, **kwargs):
     is False, ``None``/blank are False. A value that is no boolean answer
     runs the declared default (``False`` on a surface axis), which is not
     what the operator wrote, so it is an Error. The value is shown only when
-    it is a number or a short word (:func:`stapel_core.conf.describe_value`).
+    it is a small number or a short word (:func:`stapel_core.conf.describe_value`).
     """
     from .conf import describe_value, registered_settings
 

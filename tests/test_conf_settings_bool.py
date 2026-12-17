@@ -112,6 +112,68 @@ def test_e005_shows_a_short_word(settings):
     assert "'nope'" in finding.msg
 
 
+LEAKS = [
+    "sk_live_AbC123xy", "ghp_shorttoken12", 1234567890123456,
+    "redis://cache.internal:6379/0",
+]
+
+
+@pytest.mark.parametrize("raw", LEAKS)
+def test_e005_and_log_never_print_a_token(settings, caplog, raw):
+    from stapel_core import conf as conf_module
+
+    conf_module._LOGGED_REJECTIONS.discard(("STAPEL_TESTBOOL", "USE_MOCK_SMS_OTP"))
+    settings.STAPEL_TESTBOOL = {"USE_MOCK_SMS_OTP": raw}
+    conf = _auth_like()
+    with caplog.at_level("ERROR", logger="stapel_core.conf"):
+        assert conf.USE_MOCK_SMS_OTP is False
+    [finding] = [f for f in check_settings_bools() if "STAPEL_TESTBOOL" in f.msg]
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "USE_MOCK_SMS_OTP" in logged
+    for text in (finding.msg, logged):
+        assert str(raw) not in text
+        assert str(raw)[:6] not in text
+    assert type(raw).__name__ in finding.msg
+
+
+@pytest.mark.parametrize("raw,shown", [
+    ("nope", "'nope'"), ("enabled", "'enabled'"), ("maybe", "'maybe'"),
+    (2, "(2)"), (1000, "(1000)"), (-1000, "(-1000)"),
+])
+def test_describe_value_shows_small_things(raw, shown):
+    from stapel_core.conf import describe_value
+
+    assert shown in describe_value(raw)
+
+
+@pytest.mark.parametrize("raw", ["abcdefghi", "abc123", "a_b", "ab-cd", 1001, -1001, 1.5])
+def test_describe_value_hides_the_rest(raw):
+    from stapel_core.conf import describe_value
+
+    assert str(raw) not in describe_value(raw)
+
+
+def test_describe_value_prints_size_not_content():
+    from stapel_core.conf import describe_value
+
+    assert describe_value("sk_live_AbC123xy") == "a str (16 chars)"
+    assert describe_value(True) == "True"
+    assert describe_value(None) == "None"
+
+
+def test_log_line_asserts_no_fallback_value(settings, caplog):
+    from stapel_core import conf as conf_module
+
+    conf_module._LOGGED_REJECTIONS.discard(("STAPEL_TESTBOOL", "REQUIRE_SIGNATURE"))
+    settings.STAPEL_TESTBOOL = {"REQUIRE_SIGNATURE": "nope"}
+    conf = _auth_like()
+    with caplog.at_level("ERROR", logger="stapel_core.conf"):
+        conf.REQUIRE_SIGNATURE
+    [line] = [r.getMessage() for r in caplog.records if "REQUIRE_SIGNATURE" in r.getMessage()]
+    assert "reads as" not in line
+    assert "stapel_core.conf.E005" in line
+
+
 def test_rejection_is_logged_once(settings, caplog):
     from stapel_core import conf as conf_module
 

@@ -123,18 +123,31 @@ def strict_bool(value: Any) -> bool:
     raise ValueError("not a boolean")
 
 
-_SHOWABLE = re.compile(r"[A-Za-z0-9_.+-]{1,16}")
+_SHOWABLE = re.compile(r"[A-Za-z]{1,8}")
+_SHOWABLE_INT = 1000
 
 
 def describe_value(value: Any) -> str:
-    """How a check or log line may show a rejected value: its type, plus the
-    value itself only when it is a number or a short word (never a long or
-    structured string that could be a credential or a DSN)."""
+    """How a check or log line may show a rejected value.
+
+    ``True``/``False``/``None`` print as themselves. A string is shown only
+    when it is at most 8 ASCII letters, an integer only when its absolute
+    value is at most 1000; anything else prints its type and size, never its
+    content, so a token, a key or a DSN cannot reach an error tracker.
+    """
+    if value is None or isinstance(value, bool):
+        return repr(value)
     kind = type(value).__name__
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, int) and abs(value) <= _SHOWABLE_INT:
         return f"a {kind} ({value!r})"
     if isinstance(value, str) and _SHOWABLE.fullmatch(value.strip()):
         return f"a {kind} ({value.strip()!r})"
+    if isinstance(value, int):
+        return f"a {kind} ({len(str(abs(value)))} digits)"
+    if isinstance(value, (str, bytes)):
+        return f"a {kind} ({len(value)} chars)"
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return f"a {kind} ({len(value)} items)"
     return f"a {kind}"
 
 
@@ -774,10 +787,10 @@ class AppSettings:
         if mark not in _LOGGED_REJECTIONS:
             _LOGGED_REJECTIONS.add(mark)
             logger.error(
-                "%s.%s is set (%s) to %s, which is not a boolean; it reads as "
-                "%r. manage.py check reports it as %s.",
+                "%s.%s is set (%s) to %s, which is not a boolean; value "
+                "rejected; see check stapel_core.conf.%s.",
                 self.namespace, key, where, describe_value(value),
-                self._fallback(key), "E004" if source == "env" else "E005",
+                "E004" if source == "env" else "E005",
             )
         return self._fallback(key)
 
