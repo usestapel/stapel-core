@@ -23,6 +23,17 @@ facade functions, one new setting.
 - `STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` (default 7):
   `sweep_eventstore` now also prunes claims older than that.
 
+### Fixed
+
+- **Cursor paging no longer re-reads earlier pages on PostgreSQL.**
+  `PostgresEventStore.query(after=…)` expressed the keyset condition only as
+  `ts > c.ts OR (ts = c.ts AND id > c.id)`, which PostgreSQL applies as a
+  filter over the `(stream, ts, id)` index scan, so page k re-read pages
+  1..k-1. The query now also carries the plain bound `ts >= c.ts`
+  (`ts <= c.ts` reversed), which becomes the index condition. Same rows,
+  same order; walking 1 000 000 rows in pages of 1000 went from 31 s to
+  4.3 s (PostgreSQL 16, local).
+
 ### Migration
 
 - `0002_eventidclaim` creates an empty table and touches nothing else; no

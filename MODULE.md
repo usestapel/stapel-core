@@ -2186,7 +2186,9 @@ core primitive, not N bespoke tables). Facade API (root export
 - `query(stream, *, after=None, limit=100, time_range=None, filters=None,
   reverse=False) -> EventPage` — cursor read in `(ts, id)` order (id
   tie-break, so bursts never skip/repeat); `EventPage.cursor` (opaque
-  `Cursor` token) feeds the next `after=`. `filters` match identity columns
+  `Cursor` token) feeds the next `after=`. On PostgreSQL the cursor is an
+  index range (`ts >= c.ts` next to the tie-break OR), so a long walk stays
+  linear. `filters` match identity columns
   or payload keys. `reverse=True` walks newest-first (`(-ts, -id)`; `after`
   then advances into the past) — the journal read order.
 - `anchor.anchor_page(stream, *, filters=None, anchor=None,
