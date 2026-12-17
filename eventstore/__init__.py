@@ -32,13 +32,17 @@ Design rules:
 - **Buffered writes** — appends batch through a :class:`WriteBuffer`; reads
   flush first, so a caller always sees its own writes.
 - **Retention/rollup are settings**, applied by ``manage.py sweep_eventstore``.
+- **Write-time de-duplication** — :func:`append_unique` stores an event whose
+  ``(stream, source, event_id)`` was already stored at most once
+  (``claims.py``); keyless events take the buffered path as before.
 """
 from __future__ import annotations
 
 import atexit
 import threading
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from .base import (
     IDENTITY_FIELDS,
@@ -194,6 +198,126 @@ def flush() -> None:
     buffer = _buffer
     if buffer is not None:
         buffer.flush()
+
+
+@dataclass(slots=True)
+class UniqueAppend:
+    """What :func:`append_unique` did with each event of the batch, by index.
+
+    ``stored`` — written now (keyed events) or buffered (keyless events).
+    ``duplicates`` — not stored: the key was already stored, or it repeats an
+    earlier event of the same batch.
+    """
+
+    stored: list[int] = field(default_factory=list)
+    duplicates: list[int] = field(default_factory=list)
+
+
+def append_unique(
+    events: Sequence[Event],
+    keys: Sequence[tuple[str, str] | None],
+    *,
+    now: datetime | None = None,
+) -> UniqueAppend:
+    """Append *events*, skipping every one whose key is already stored.
+
+    ``keys[i]`` is ``(source, event_id)`` for ``events[i]``, or ``None`` for
+    an event that carries no id — those are buffered exactly like
+    :func:`append_batch` (nothing to de-duplicate on). The key space is per
+    stream: the same ``(source, event_id)`` in another stream, or the same id
+    from another source, is a different event.
+
+    The keyed half is ONE transaction on the claim table's database: claim
+    the keys (one ``INSERT … ON CONFLICT DO NOTHING RETURNING``), then write
+    the newly claimed events THROUGH (not via the buffer) with the default
+    backend's INSERT. Called inside the caller's ``transaction.atomic()``, it
+    joins that transaction, so an outbox emit next to it commits with it.
+    A crash anywhere before the commit leaves neither claim nor row: the
+    re-send is stored. A crash after it leaves both: the re-send is a
+    duplicate. A claim never outlives its event.
+
+    A stream ROUTED to a backend outside that database (``ROUTES``) is still
+    written inside the transaction, before the claims commit: a failed write
+    rolls the claims back (never lost), but a crash between that backend's
+    write and the commit stores the re-send again — at-least-once there,
+    exactly-once on the default backend.
+
+    Concurrent batches with the same key: one transaction claims it, the
+    other waits on the unique index and then reports it as a duplicate (or
+    claims it, if the first rolled back).
+    """
+    from django.db import transaction
+
+    from . import claims
+
+    if len(keys) != len(events):
+        raise ValueError(
+            f"append_unique: {len(events)} events but {len(keys)} keys — one "
+            "key (or None) per event"
+        )
+    first: dict[tuple[str, str, str], int] = {}
+    duplicates: list[int] = []
+    keyless: list[int] = []
+    for index, (event, key) in enumerate(zip(events, keys)):
+        if key is None:
+            keyless.append(index)
+            continue
+        source, event_id = key
+        triple = (
+            claims.check_part(event.stream, "stream"),
+            claims.check_part(source, "source"),
+            claims.check_part(event_id, "event_id"),
+        )
+        if triple in first:
+            duplicates.append(index)
+        else:
+            first[triple] = index
+
+    stored: list[int] = []
+    if first:
+        with transaction.atomic(using=claims.database_alias(), savepoint=False):
+            claimed = claims.claim(first, now=now)
+            for triple, index in first.items():
+                (stored if triple in claimed else duplicates).append(index)
+            stored.sort()
+            if stored:
+                _flush_batch([events[i] for i in stored])
+    if keyless:
+        append_batch([events[i] for i in keyless])
+    return UniqueAppend(
+        stored=sorted(stored + keyless), duplicates=sorted(duplicates)
+    )
+
+
+def claim_event_ids(
+    stream: str,
+    source: str,
+    ids: Iterable[str],
+    *,
+    now: datetime | None = None,
+) -> set[str]:
+    """Claim *ids* of *source* in *stream*; return the ids claimed now.
+
+    The primitive under :func:`append_unique`, for a caller that writes the
+    events itself. One statement per batch, in the caller's transaction —
+    which is the caller's whole obligation: the claim must commit or roll
+    back TOGETHER with the write of the events it admits. Claiming in one
+    transaction and writing in another (or through the buffer) means a crash
+    in between turns every re-send of those events into a "duplicate" of an
+    event that was never stored.
+    """
+    from . import claims
+
+    keys = [(stream, source, event_id) for event_id in ids]
+    return {event_id for _, _, event_id in claims.claim(keys, now=now)}
+
+
+def prune_claims(*, older_than: datetime | None = None) -> int:
+    """Delete event id claims older than *older_than* (default: now −
+    ``CLAIM_RETENTION_DAYS``); return how many. ``sweep_eventstore`` runs it."""
+    from . import claims
+
+    return claims.prune(older_than=older_than)
 
 
 def query(
@@ -384,11 +508,15 @@ __all__ = [
     "PurgeFiltersUnsupported",
     "RekeyUnsupported",
     "RollupRow",
+    "UniqueAppend",
     "WriteBuffer",
     "append",
     "append_batch",
+    "append_unique",
+    "claim_event_ids",
     "flush",
     "purge",
+    "prune_claims",
     "purge_accepts_filters",
     "query",
     "rekey",

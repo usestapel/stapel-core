@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased]
+
+minor: additive — a new table (`stapel_eventstore.0002_eventidclaim`), new
+facade functions, one new setting.
+
+### Added
+
+- **Write-time de-duplication in the event store.**
+  `eventstore.append_unique(events, keys)` stores an event whose
+  `(stream, source, event_id)` is already stored at most once and reports
+  which batch indices were duplicates (`UniqueAppend.stored` /
+  `.duplicates`); `claim_event_ids(stream, source, ids)` is the primitive
+  and `prune_claims()` the retention. The keys live in a new unpartitioned
+  table `EventIdClaim` (unique `(stream, source, event_id)`, index on
+  `claimed_at`): a unique key on the `ts`-partitioned event table would
+  have to include `ts`, which a re-send does not keep. One `INSERT … ON
+  CONFLICT DO NOTHING RETURNING` per batch on PostgreSQL and SQLite; the
+  claim and the write of the new events share one transaction (a crash in
+  between leaves neither, so the re-send is stored). Keyless events take
+  the buffered path unchanged.
+- `STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]` (default 7):
+  `sweep_eventstore` now also prunes claims older than that.
+
+### Migration
+
+- `0002_eventidclaim` creates an empty table and touches nothing else; no
+  backfill — duplicates stored before it stay until retention removes them.
+
 ## [0.106.0] - 2026-12-17
 
 minor (0.106.0): bool settings read strictly from every source; new blocking

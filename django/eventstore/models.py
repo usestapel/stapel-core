@@ -9,6 +9,13 @@ minimal profile it degrades to one plain table — same rows, no partitions.
 
 ``EventRollup`` holds pre-aggregated buckets so dashboards read summaries
 instead of scanning raw events (raw retention ≠ rollup retention).
+
+``EventIdClaim`` records which client event ids a stream has already stored,
+so an at-least-once re-send is recognised at write time. It is a separate,
+UNPARTITIONED table on purpose: a unique key on the partitioned event table
+must include ``ts``, and ``ts`` is not stable across a re-send (an ingest may
+replace a client clock with server time), so such a key would miss exactly
+the duplicates it exists for. See ``stapel_core.eventstore.claims``.
 """
 from django.db import models
 
@@ -67,3 +74,29 @@ class EventRollup(models.Model):
 
     def __str__(self):
         return f"{self.name}:{self.stream} {self.group_key}"
+
+
+@access.ops  # write-time de-duplication keys: bookkeeping, not business data
+class EventIdClaim(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    stream = models.CharField(max_length=255)
+    # Who minted the id (a client, a write key's source). The same id from a
+    # different source is a different event.
+    source = models.CharField(max_length=255)
+    event_id = models.CharField(max_length=255)
+    claimed_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["stream", "source", "event_id"],
+                name="evt_claim_key_uniq",
+            ),
+        ]
+        indexes = [
+            # Serves the retention prune (``claimed_at < cutoff``).
+            models.Index(fields=["claimed_at"], name="evt_claim_at_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.stream}:{self.source}:{self.event_id}"
