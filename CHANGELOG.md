@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.106.0] - 2026-12-17
 
 minor (0.106.0): bool settings read strictly from every source; new blocking
 checks `stapel_core.conf.E005` and `stapel_core.surface.E002`.
