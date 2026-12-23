@@ -294,6 +294,18 @@
       "intent": "The endpoint an outside observer asks 'which build is this, and does it contain library X at version Y'. Reports commit, image tag, build time and the INSTALLED version of every stapel-* distribution. Public unless STAPEL_VERSION_ENDPOINT['PUBLIC'] is False, which closes it to staff."
     },
     {
+      "name": "is_safe_redirect_target",
+      "kind": "predicate",
+      "path": "stapel_core.django.redirects.is_safe_redirect_target",
+      "intent": "The same rules as safe_redirect_path as a bool, for a serializer or a form that refuses the value instead of replacing it."
+    },
+    {
+      "name": "safe_redirect_path",
+      "kind": "factory",
+      "path": "stapel_core.django.redirects.safe_redirect_path",
+      "intent": "The destination for a redirect the caller named (next, return_to, a stored return URL): the value when it is a page of this deployment, else your default."
+    },
+    {
       "name": "pseudonymize",
       "kind": "factory",
       "path": "stapel_core.gdpr.owners.pseudonymize",

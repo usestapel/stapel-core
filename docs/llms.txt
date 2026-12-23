@@ -2,7 +2,7 @@
 
 The Django substrate every Stapel module sits on: comm (Action/Function/Task/Signal/Projection inter-module communication over a transactional outbox), the transport-agnostic bus, AppSettings namespaces, step-up verification, self-documenting flows, i18n catalogs, the media/netintel/eventstore/captcha/secrets seams, the privilege gateway, the staff mandate, DRF API conventions (StapelResponse, error registry, permission classes, presenters, the serializer seam and thin-view base) and the URL-mount + cross-service navigation registries. No HTTP surface of its own worth cataloguing and no CTO-facing feature axes — the core is what the feature modules are made of.
 
-Contract: surface 59 · extension points 21 · error codes 44.
+Contract: surface 61 · extension points 21 · error codes 44.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Usage surface — call these before writing your own
@@ -73,6 +73,8 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 ### predicate
 - current_trace — stapel_core.observability.context.current_trace
   The TraceContext in flight. Never None — an unbound context is empty, so callers never branch on presence.
+- is_safe_redirect_target — stapel_core.django.redirects.is_safe_redirect_target
+  The same rules as safe_redirect_path as a bool, for a serializer or a form that refuses the value instead of replacing it.
 - parse_traceparent — stapel_core.observability.context.parse_traceparent
   Read a W3C traceparent header, or None if it is not one. A malformed header is a header we did not write, never a reason to fail a request.
 - registered_gdpr_owners — stapel_core.gdpr.owners.registered_gdpr_owners
@@ -134,6 +136,8 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 - register_schema_check — stapel_core.django.monitoring.schema_health.register_schema_check
   instead of: a product-local schema_health.py copied into every service directory
   Put the schema-drift probe on /api/health/ and /api/metrics/. CommonDjangoConfig.ready() already calls it, so a service that installs stapel_core.django gets it without wiring anything — call it yourself ONLY from a process that does not install that app config. A product carrying its own copy of this module (a per-service core/schema_health.py) should delete the copy and rely on this: the answer is the same in every Django service, and a per-service duplicate is a per-service place to drift.
+- safe_redirect_path — stapel_core.django.redirects.safe_redirect_path
+  The destination for a redirect the caller named (next, return_to, a stored return URL): the value when it is a page of this deployment, else your default.
 - sanitize_id — stapel_core.observability.context.sanitize_id
   Make an untrusted correlation id safe to log, label and forward — closed alphabet, length-capped. Apply it to any id read off the network before it reaches a log field or a metric label.
 - start_trace — stapel_core.observability.context.start_trace

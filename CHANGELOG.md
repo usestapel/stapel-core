@@ -16,9 +16,16 @@
 - `REST_FRAMEWORK` and `SPECTACULAR_SETTINGS` are in force on a host that
   imports core's settings and does not install the core app; DRF and
   drf-spectacular used their own defaults there.
+- Redirect targets are validated as same-site paths. `JWTCookieLoginView`, both
+  for a user who is already signed in and after the form, and
+  `setup_centralized_admin_login()` follow `next` only to a page of this
+  deployment. Any other value leads to the default page of the view.
 
 ### Added
 
+- `stapel_core.django.redirects`: `safe_redirect_path()` and
+  `is_safe_redirect_target()`, the shared validator for a destination that comes
+  from the request. The rules are in MODULE.md, "Redirect targets".
 - `stapel_core.settings.E001` (Error): the settings module imports
   `stapel_core.django.settings` and the core app is not in `INSTALLED_APPS`.
   Add `stapel_core.django.apps.CommonDjangoConfig`; until then `manage.py check`
@@ -33,6 +40,16 @@
 - Every exported name keeps its import path. Code that did only
   `import stapel_core.django` and then used a submodule as an attribute
   (`stapel_core.django.jwt.utils`) has to import that submodule.
+
+### Upgrade
+
+- A host that deliberately redirected to another host after login must list that
+  host: in `STAPEL_SITES` if this deployment serves it (`https` only), otherwise
+  in `success_url_allowed_hosts` of its `JWTCookieLoginView` subclass. Until
+  then the user lands on the default page. `setup_centralized_admin_login()`
+  reads `STAPEL_SITES` only.
+- `next` has to start with `/` or be a full URL. A URL name or a relative name
+  in `next` leads to the default page.
 
 ## [0.107.1] — 2026-12-23
 
