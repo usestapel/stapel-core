@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.107.1] — 2026-12-23
+
 ### This patch can stop a start, or requests that carry a token
 
 **The start is refused** when
