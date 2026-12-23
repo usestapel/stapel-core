@@ -3454,6 +3454,11 @@ without the core app too:
 | `stapel_core.settings.W001` | Warning | the settings module uses core's settings helpers (`stapel_core.django.settings`, or `openapi.swagger`, which reads it) and the core app (`stapel_core.django.apps.CommonDjangoConfig`) is not in `INSTALLED_APPS`, so its start-up refusals and checks do not run |
 | `stapel_core.settings.E002` | Error | the settings module failed to import and Django is running on its defaults, because something in it used `django.conf.settings` first; carries the original error. Not registered when the module fails before importing anything from `stapel_core.django`; not seen by commands that run no checks (`shell`) |
 
+A settings module that fails while Django keeps no settings object is no
+finding: the command stops with the module's own error, whichever check runs
+first. For that, importing `stapel_core.django` makes the global app registry
+ask the settings before it raises "Models aren't loaded yet."
+
 #### Embedded-library static — `get_staticfiles_dirs()` / `stapel_core.staticfiles`
 
 Django collects a library's assets by walking `INSTALLED_APPS`

@@ -18,6 +18,16 @@ E002  ``stapel_core.settings.E002`` — the settings module failed to import and
       commands go on with no installed apps. The finding carries the original
       error.
 
+A failed import when Django keeps no settings object
+----------------------------------------------------
+Management commands then go on to the checks and the first one that needs the
+settings or the app registry raises. Django runs checks in the order of a set,
+and only ``Apps.check_apps_ready`` asks the settings before it raises; a check
+that needs the models raised ``AppRegistryNotReady`` and the original error was
+not printed. :func:`_report_settings_before_models` makes
+``Apps.check_models_ready`` do the same, so the original error is what the
+command prints whichever check runs first.
+
 What this does not catch
 ------------------------
 * E002 is registered by importing this package. A settings module that fails
@@ -51,6 +61,34 @@ def note_settings_import() -> None:
 
     if loading_layers() is not None:
         _imported_by_settings_module = True
+
+
+def _report_settings_before_models() -> None:
+    """Let the global app registry raise the settings error, when there is
+    one, instead of "Models aren't loaded yet." See the module docstring."""
+    from django.apps import apps
+
+    if getattr(apps.check_models_ready, "_stapel_settings_first", False):
+        return
+    not_ready = apps.check_models_ready
+
+    def check_models_ready():
+        if not apps.models_ready:
+            from django.conf import settings
+
+            from stapel_core.settings_loading import loading_layers
+
+            # Not while the settings module executes: Django would build its
+            # settings from what the module has defined so far.
+            if loading_layers() is None:
+                settings.INSTALLED_APPS  # noqa: B018 - raises when it cannot load
+        not_ready()
+
+    check_models_ready._stapel_settings_first = True
+    apps.check_models_ready = check_models_ready
+
+
+_report_settings_before_models()
 
 
 @checks.register("stapel_settings")

@@ -36,6 +36,12 @@
   `is_active: false`; code that calls it with something other than a token has
   to handle that.
 
+### Fixed
+
+- A settings module that fails to import is reported with its own error
+  whichever system check runs first. `makemigrations` could print
+  "Models aren't loaded yet." instead.
+
 ### Known limits
 
 Not closed in this release; the next core patch continues here.

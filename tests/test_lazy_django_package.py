@@ -97,6 +97,75 @@ def test_a_failing_settings_module_fails_the_command(host, case, argv):
     assert error in result.stderr
 
 
+# Runs the command once per registered check, with that check first and the
+# model check right behind it: Django itself takes the order of a set.
+EVERY_ORDER = """
+import json, os, sys
+os.environ["DJANGO_SETTINGS_MODULE"] = "config.settings"
+from django.core.checks.registry import CheckRegistry
+from django.core.management import execute_from_command_line
+registered, turn, first, outcomes = CheckRegistry.get_checks, 0, None, {}
+
+def name(check):
+    return f"{check.__module__}.{check.__name__}"
+
+def ordered(self, *args):
+    global first, total
+    checks = sorted(
+        registered(self, *args), key=lambda c: (c.__name__ != "check_all_models", name(c)))
+    total = len(checks)
+    checks.insert(0, checks.pop(turn))
+    first = name(checks[0])
+    return checks
+
+CheckRegistry.get_checks = ordered
+total = 1
+while turn < total:
+    first = None
+    try:
+        execute_from_command_line(sys.argv)
+        outcome = "passed"
+    except BaseException as exc:
+        outcome = f"{type(exc).__name__}: {exc}"
+    outcomes[first] = outcome
+    turn += 1
+print("@@" + json.dumps([total, outcomes]))
+"""
+
+
+@pytest.mark.parametrize("case", FAILING)
+def test_the_settings_error_is_reported_whichever_check_runs_first(host, case):
+    settings, error = FAILING[case]
+    result = host(settings, "makemigrations", "--check", "--dry-run", script=EVERY_ORDER)
+    assert "@@" in result.stdout, result.stderr
+    total, outcomes = json.loads(result.stdout.split("@@", 1)[1])
+    assert "django.core.checks.model_checks.check_all_models" in outcomes
+    assert len(outcomes) == total > 15
+    assert outcomes == dict.fromkeys(outcomes, error)
+
+
+def test_models_read_too_early_are_still_reported_as_not_loaded(host):
+    """Healthy settings: Django's own error, and no settings are built from a
+    settings module that is still executing."""
+    early = (
+        "from django.apps import apps as _apps\nfrom django.conf import settings as _s\n"
+        "from django.core.exceptions import AppRegistryNotReady as _NotReady\n"
+        "try:\n    _apps.get_models()\nexcept _NotReady as _exc:\n"
+        '    print("@@ settings:", _exc, _s.configured)\n')
+    script = (
+        "import stapel_core.django\nfrom django.apps import apps\n"
+        "from django.core.exceptions import AppRegistryNotReady\n"
+        "try:\n    apps.get_models()\nexcept AppRegistryNotReady as exc:\n"
+        '    print("@@ script:", exc)\n'
+        'import django\ndjango.setup()\nprint("@@ ready:", len(apps.get_models()) > 0)\n')
+    result = host(STAR + early + body(), script=script)
+    assert sorted(line for line in result.stdout.splitlines() if line.startswith("@@")) == [
+        "@@ ready: True",
+        "@@ script: Models aren't loaded yet.",
+        "@@ settings: Models aren't loaded yet. False",
+    ], result.stderr
+
+
 def test_the_guarded_host_passes_with_its_key(host):
     result = host(
         STAR + SWAGGER + GUARD
