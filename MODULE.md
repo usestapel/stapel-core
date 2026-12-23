@@ -3456,9 +3456,10 @@ without the core app too:
 
 A settings module that fails while Django keeps no settings object is no
 finding: the command stops with the module's own error, whichever check runs
-first. For that, a settings module that imports `stapel_core.django` makes the
-global app registry raise the settings error, if that module failed, before
-"Models aren't loaded yet."; this includes `shell`.
+first, provided the settings module is the first to import `stapel_core.django`
+(not the package `__init__` above it, nor `manage.py`). For that, such a
+settings module makes the global app registry raise the settings error, if that
+module failed, before "Models aren't loaded yet."; this includes `shell`.
 
 #### Embedded-library static — `get_staticfiles_dirs()` / `stapel_core.staticfiles`
 

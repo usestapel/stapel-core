@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.107.4] — 2026-12-23
+
 ### Upgrade
 
 - **While the revocation store is unreachable, requests that carry only a
@@ -41,8 +43,9 @@
 ### Fixed
 
 - A settings module that fails to import is reported with its own error
-  whichever system check runs first. `makemigrations` could print
-  "Models aren't loaded yet." instead. `manage.py shell` now stops with that
+  whichever system check runs first, when that module is the first to import
+  `stapel_core.django`. `makemigrations` could print "Models aren't loaded yet."
+  instead. `manage.py shell` now stops with that
   error too, instead of opening without settings.
 - `rekey_shadow_user` does not give the surviving account the username of an
   erased row.
