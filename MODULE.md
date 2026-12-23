@@ -1775,12 +1775,16 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
   `SHIPPED_SECRET_KEYS`. `STAPEL_PRODGUARD` does not switch it off. Logged
   only: a listed HS256 signing key (the service starts, and unless `DEBUG` is on
   issuing or verifying a token fails until `JWT_SECRET_KEY` is set to a value
-  of its own; the start will be refused in a later release), JWTs signed with `SECRET_KEY`, a `django-insecure-` or short `SECRET_KEY`, an empty
-  or listed entry in `SECRET_KEY_FALLBACKS`. In RS256 mode the JWT key is not
+  of its own; the start will be refused in a later release), JWTs signed with
+  `SECRET_KEY`, a `django-insecure-` or short `SECRET_KEY`, an empty or listed entry in `SECRET_KEY_FALLBACKS`. In RS256 mode the JWT key is not
   looked at. In the prototype stage this step lets an empty or listed
   `SECRET_KEY` through, but the boot gate in `COMMON_MIDDLEWARE` still refuses
   to serve WSGI on one that is empty, a known placeholder or shorter than 50
   characters (E001, below); that is unchanged.
+  `GENERATED_TEST_SUITE_SECRET_KEY` as the HS256 key is the exception: it still
+  signs tokens, because pytest turns `DEBUG` off in generated projects' suites.
+  Anyone can forge those tokens, so it is logged whenever `DEBUG` is off, in
+  the prototype stage too, and a later release refuses it.
 - **prodguard, automatic.** The two functions above are also a system check
   (`stapel_prodguard`, E001/E002), registered from `CommonDjangoConfig.ready()`
   and on the boot-gate roster. They were opt-in for years — imported only by

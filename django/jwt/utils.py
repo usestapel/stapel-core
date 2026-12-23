@@ -102,7 +102,10 @@ def _refuse_public_key(secret) -> None:
     from django.conf import settings
     from django.core.exceptions import ImproperlyConfigured
 
-    from stapel_core.django.prodguard import is_shipped_secret_key
+    from stapel_core.django.prodguard import (
+        is_generated_test_suite_key,
+        is_shipped_secret_key,
+    )
 
     if getattr(settings, "DEBUG", False):
         return
@@ -112,7 +115,8 @@ def _refuse_public_key(secret) -> None:
             "Set JWT_SECRET_KEY (or SECRET_KEY) to a strong value, or "
             "provide JWT_PRIVATE_KEY/JWT_PUBLIC_KEY for RS256."
         )
-    if is_shipped_secret_key(str(secret)):
+    refused_later = is_generated_test_suite_key(str(secret))
+    if is_shipped_secret_key(str(secret)) and not refused_later:
         raise ImproperlyConfigured(
             "The key that signs JWTs is a value shipped with the framework. Set "
             "JWT_SECRET_KEY (environment, provider, or in settings)."
@@ -128,7 +132,9 @@ def hmac_signing_key():
 
     if getattr(settings, "JWT_ALGORITHM", "HS256") == "RS256":
         return None
-    return getattr(settings, "JWT_SECRET_KEY", settings.SECRET_KEY)
+    if hasattr(settings, "JWT_SECRET_KEY"):
+        return settings.JWT_SECRET_KEY
+    return settings.SECRET_KEY
 
 
 def jwt_cookie_names() -> tuple[str, str]:

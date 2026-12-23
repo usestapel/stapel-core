@@ -142,7 +142,29 @@ def test_other_keys_start_and_weak_ones_are_logged(key, lines, caplog):
     assert key not in caplog.text
 
 
-@pytest.mark.parametrize("key", [k.format(slug="app") for k in SHIPPED_SECRET_KEYS])
+@pytest.mark.parametrize("secret, posture", [
+    (REAL_KEY, None), (REAL_KEY, PROTOTYPE), ("", PROTOTYPE),
+], ids=["undeclared", "prototype", "prototype, no SECRET_KEY"])
+def test_the_jwt_key_of_generated_test_suites_is_logged_once(secret, posture, caplog):
+    key = "shop-test-only-not-a-deployment-secret-0123456789"
+    names = {"SECRET_KEY": secret, "JWT_SECRET_KEY": key, "STAPEL_POSTURE": posture}
+    with caplog.at_level(logging.WARNING, logger=prodguard.__name__):
+        with override_settings(**names, DEBUG=True):
+            verify_signing_keys()
+        assert not caplog.records
+        with override_settings(**names, DEBUG=False):
+            verify_signing_keys()
+    (record,) = caplog.records
+    assert "signed with a publicly known key" in record.getMessage()
+    assert 'os.environ.setdefault("JWT_SECRET_KEY", os.urandom(48).hex())' in record.getMessage()
+    assert "A later release refuses this key" in record.getMessage()
+    assert key not in caplog.text
+
+
+@pytest.mark.parametrize("key", [
+    k.format(slug="app") for k in SHIPPED_SECRET_KEYS
+    if k != prodguard.GENERATED_TEST_SUITE_SECRET_KEY
+])
 def test_a_shipped_jwt_key_starts_and_is_logged_once(key, caplog):
     with override_settings(SECRET_KEY=REAL_KEY, JWT_SECRET_KEY=key, DEBUG=False):
         with caplog.at_level(logging.WARNING, logger=prodguard.__name__):
@@ -195,18 +217,21 @@ def test_the_documented_check_knows_every_shipped_key():
 
 
 @pytest.mark.parametrize("values, found", [
-    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": OTHER_KEY}, (False, False)),
-    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": "django-insecure-shop-dev-only"}, (False, True)),
-    ({"SECRET_KEY": " change_me_to_a_long_random_string", "JWT_SECRET_KEY": REAL_KEY}, (True, False)),
-    ({"SECRET_KEY": "", "JWT_SECRET_KEY": ""}, (True, True)),
-    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": "", "JWT_ALGORITHM": "RS256"}, (False, False)),
-], ids=["own", "shipped jwt", "shipped secret", "empty", "rs256"])
+    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": OTHER_KEY}, (False, False, False)),
+    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": "django-insecure-shop-dev-only"}, (False, True, False)),
+    ({"SECRET_KEY": REAL_KEY,
+      "JWT_SECRET_KEY": "shop-test-only-not-a-deployment-secret-0123456789"}, (False, False, True)),
+    ({"SECRET_KEY": " change_me_to_a_long_random_string", "JWT_SECRET_KEY": REAL_KEY}, (True, False, False)),
+    ({"SECRET_KEY": "", "JWT_SECRET_KEY": ""}, (True, True, False)),
+    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": "", "JWT_ALGORITHM": "RS256"}, (False, False, False)),
+], ids=["own", "shipped jwt", "test jwt", "shipped secret", "empty", "rs256"])
 def test_the_documented_check_prints_only_booleans(values, found, capsys):
     with override_settings(**values, DEBUG=False):
         exec(documented_check(), {})
     assert capsys.readouterr().out == (
         f"SECRET_KEY empty or shipped: {found[0]}\n"
-        f"JWT key empty or shipped: {found[1]}\n"
+        f"JWT key stops tokens: {found[1]}\n"
+        f"JWT key is the public test value, only logged: {found[2]}\n"
         "DEBUG: False\n")
 
 

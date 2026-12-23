@@ -14,12 +14,25 @@
 - a selected secrets provider lacks a signing key (Upgrade, item 1).
 
 **The service starts, but issuing or verifying a token fails** when `DEBUG` is
-off and the key that signs HS256 JWTs is empty or a shipped value. The only way
-past it is a `JWT_SECRET_KEY` of your own.
+off and the key that signs HS256 JWTs is empty, starts with `django-insecure-`
+(both as before), or is `change_me_to_a_long_random_string` or
+`change_me_to_another_long_random_string` (new). The only way past it is a
+`JWT_SECRET_KEY` of your own.
+
+**Not stopped, only logged:** this release warns about, but does not stop, a
+deployment that signs tokens with the public value generated projects ship for
+their tests, `<project>-test-only-not-a-deployment-secret-0123456789`; anyone
+can forge its tokens. A later release refuses this key. Set `JWT_SECRET_KEY` to
+a value of its own; in test settings, above the import of the base settings and
+in place of any other default for it:
+`os.environ.setdefault("JWT_SECRET_KEY", os.urandom(48).hex())`.
 
 **Check the keys before upgrading**, on the release you run now: save this as
 `check.py` and run `python manage.py shell < check.py` in a fresh process of
-each service, with its production environment. It prints no key.
+each service, with its production environment. It prints no key. With `DEBUG`
+off, `True` in the first line stops the start (unless the prototype stage is
+declared), `True` in the second stops tokens, and `True` in the third is only
+logged.
 
 ```python
 import re
@@ -39,16 +52,21 @@ P = [
     "change_me_to_another_long_random_string",
     "",
 ]
-def bad(name):
+def key(name):
     try:
-        value = str(getattr(s, name) or "").strip()
+        return str(getattr(s, name) or "").strip()
     except ImproperlyConfigured:
-        value = ""
+        return ""
+def shipped(value):
     return any(re.fullmatch(p, value) for p in P)
 hs256 = getattr(s, "JWT_ALGORITHM", "HS256") != "RS256"
-jwt = "JWT_SECRET_KEY" if hasattr(s, "JWT_SECRET_KEY") else "SECRET_KEY"
-print("SECRET_KEY empty or shipped:", bad("SECRET_KEY"))
-print("JWT key empty or shipped:", hs256 and bad(jwt))
+jwt = key("JWT_SECRET_KEY" if hasattr(s, "JWT_SECRET_KEY") else "SECRET_KEY")
+insecure = jwt.startswith("django-insecure-")
+test = not insecure and bool(
+    re.fullmatch(".+-test-only-not-a-deployment-secret-0123456789", jwt))
+print("SECRET_KEY empty or shipped:", shipped(key("SECRET_KEY")))
+print("JWT key stops tokens:", hs256 and (insecure or shipped(jwt)) and not test)
+print("JWT key is the public test value, only logged:", hs256 and test)
 print("DEBUG:", bool(s.DEBUG))
 ```
 
@@ -91,11 +109,14 @@ print("DEBUG:", bool(s.DEBUG))
    to load can pass a throwaway random `SECRET_KEY`.
    Logged and not refused:
    - the key that signs HS256 JWTs (`JWT_SECRET_KEY`, else `SECRET_KEY`) is a
-     shipped value. From this release the JWT configuration refuses every
-     shipped key on first use: the service starts, and issuing or verifying a
+     shipped value. From this release the JWT configuration refuses the two
+     `change_me_…` values on first use, as it already did the
+     `django-insecure-` ones: the service starts, and issuing or verifying a
      token fails until `JWT_SECRET_KEY` is set to a value of its own. This
      includes the prototype stage with `DEBUG` off, where the log line is not
-     written. The start will be refused in a later release. If a settings
+     written. The start will be refused in a later release. The public value
+     generated projects ship for their tests still signs tokens and is logged
+     whenever `DEBUG` is off, in the prototype stage too. If a settings
      module assigns `SECRET_KEY` below the star-import of the core settings,
      assign `JWT_SECRET_KEY` as well, or set both in the environment or the
      provider: the core settings derive the second from the first when they are
@@ -149,9 +170,9 @@ print("DEBUG:", bool(s.DEBUG))
 - The secrets provider selectors (`STAPEL_SECRETS_PROVIDER`,
   `STAPEL_SECRETS["PROVIDER"]`) were not honoured in projects that star-import
   the core settings; they are now.
-- The JWT configuration refuses every key shipped by stapel-core or
-  stapel-tools, not only the `django-insecure-` ones. `DEBUG` is exempt, as
-  before.
+- The JWT configuration refuses the `change_me_…` keys shipped by stapel-tools,
+  not only the `django-insecure-` ones, and a blank key like an empty one.
+  `DEBUG` is exempt, as before.
 
 ## [0.107.0] — 2026-12-17
 

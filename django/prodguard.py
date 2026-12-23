@@ -132,6 +132,8 @@ def guard_db_password(password: str | None) -> None:
         )
 
 
+GENERATED_TEST_SUITE_SECRET_KEY = "{slug}-test-only-not-a-deployment-secret-0123456789"
+
 #: Every signing-key value this framework ships or has shipped, for
 #: ``SECRET_KEY`` and ``JWT_SECRET_KEY`` alike: the default
 #: of ``stapel_core.django.settings`` and what stapel-tools writes into a
@@ -146,14 +148,18 @@ SHIPPED_SECRET_KEYS = (
     "django-insecure-dev-{slug}-jwt-committed-local-only",
     "django-insecure-boot-smoke-only",
     "django-insecure-codegen-only",
-    "{slug}-test-only-not-a-deployment-secret-0123456789",
+    GENERATED_TEST_SUITE_SECRET_KEY,
     "change_me_to_a_long_random_string",
     "change_me_to_another_long_random_string",
 )
 
-_SHIPPED_SECRET_KEY = re.compile(
-    "|".join(re.escape(key).replace(r"\{slug\}", ".+") for key in SHIPPED_SECRET_KEYS)
-)
+
+def _pattern(*keys: str) -> re.Pattern:
+    return re.compile("|".join(re.escape(key).replace(r"\{slug\}", ".+") for key in keys))
+
+
+_SHIPPED_SECRET_KEY = _pattern(*SHIPPED_SECRET_KEYS)
+_GENERATED_TEST_SUITE_SECRET_KEY = _pattern(GENERATED_TEST_SUITE_SECRET_KEY)
 
 
 def is_shipped_secret_key(value: str) -> bool:
@@ -163,6 +169,12 @@ def is_shipped_secret_key(value: str) -> bool:
     ``startproject`` generates a unique one per project.
     """
     return _SHIPPED_SECRET_KEY.fullmatch(value.strip()) is not None
+
+
+def is_generated_test_suite_key(value: str) -> bool:
+    """Is *value* the key generated projects sign tokens with in their tests,
+    where pytest turns ``DEBUG`` off?"""
+    return _GENERATED_TEST_SUITE_SECRET_KEY.fullmatch(value.strip()) is not None
 
 
 def _require_provided_jwt_key() -> None:
@@ -185,7 +197,8 @@ def verify_signing_keys() -> None:
     """Refuse to start on a signing key that is empty or shipped.
 
     A selected secrets provider must have ``JWT_SECRET_KEY`` when JWTs are
-    signed with HMAC, at any stage.
+    signed with HMAC, at any stage. The JWT key of generated test suites is
+    logged whenever ``DEBUG`` is off, in the prototype stage too.
 
     ``SECRET_KEY`` must be set and must not be one of
     :data:`SHIPPED_SECRET_KEYS`. Logged only: a weak ``SECRET_KEY``, a shipped
@@ -202,7 +215,23 @@ def verify_signing_keys() -> None:
     from stapel_core.django.jwt.utils import hmac_signing_key
 
     _require_provided_jwt_key()
-    if settings.DEBUG or presets.stage() == "prototype":
+    if settings.DEBUG:
+        return
+    try:
+        jwt_key = hmac_signing_key()
+    except ImproperlyConfigured:  # it falls back to an empty SECRET_KEY
+        jwt_key = None
+    generated_test_key = jwt_key is not None and is_generated_test_suite_key(str(jwt_key))
+    if generated_test_key:
+        logger.warning(
+            "Tokens of this service are signed with a publicly known key, the "
+            "one generated projects ship for their tests: anyone can forge "
+            "them. Set JWT_SECRET_KEY to a value of its own (in test settings, "
+            "above the import of the base settings: "
+            'os.environ.setdefault("JWT_SECRET_KEY", os.urandom(48).hex())). '
+            "A later release refuses this key."
+        )
+    if presets.stage() == "prototype":
         return
     try:
         secret = str(getattr(settings, "SECRET_KEY", "") or "")
@@ -235,8 +264,7 @@ def verify_signing_keys() -> None:
             "Remove it."
         )
 
-    jwt_key = hmac_signing_key()
-    if jwt_key is None:
+    if jwt_key is None or generated_test_key:
         return
     if is_shipped_secret_key(str(jwt_key)):
         logger.warning(
@@ -532,6 +560,7 @@ __all__ = [
     "guard_secret",
     "guard_db_password",
     "guard_cookie_security",
+    "is_generated_test_suite_key",
     "is_shipped_secret_key",
     "prodguard_mode",
     "register_checks",

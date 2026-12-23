@@ -72,7 +72,7 @@ class TestLoadJWTConfigFromSettings:
     @pytest.mark.parametrize("key", [
         "change_me_to_a_long_random_string",
         "change_me_to_another_long_random_string",
-        "shop-test-only-not-a-deployment-secret-0123456789",
+        " change_me_to_a_long_random_string\n",
         "django-insecure-shop-dev-only",
     ])
     def test_hs256_shipped_secret(self, key):
@@ -100,9 +100,10 @@ class TestLoadJWTConfigFromSettings:
 
     @pytest.mark.parametrize("key", [
         "test-secret-key-not-for-production", "codegen-not-a-real-secret",
+        "shop-test-only-not-a-deployment-secret-0123456789",
     ])
-    def test_hs256_keys_of_library_test_suites_load(self, key):
-        """Those suites sign JWTs without DEBUG and without a posture."""
+    def test_hs256_keys_of_test_suites_load(self, key):
+        """Libraries' and generated projects' suites sign JWTs without DEBUG and without a posture."""
         with override_settings(SECRET_KEY=key, JWT_SECRET_KEY=key, DEBUG=False):
             handler = JWTHandler(jwt_utils.load_jwt_config_from_settings())
             token = handler.generate_access_token({"user_id": "u-1"})
