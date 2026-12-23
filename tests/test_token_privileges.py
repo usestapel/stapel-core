@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import connection, transaction
 from django.db.models.signals import post_save
 from django.test import Client, override_settings
@@ -358,6 +359,10 @@ class TestTheRecord:
         assert seen["is_staff"] is fail_open
 
 
+class RelatedMissing(ObjectDoesNotExist, AttributeError):
+    """The shape of Django's ``RelatedObjectDoesNotExist``."""
+
+
 class TestAPrivilegeWithoutAColumn:
     """A host user model may compute a privilege; the record holds its value."""
 
@@ -424,6 +429,37 @@ class TestAPrivilegeWithoutAColumn:
         issuer(user, T0 + 6, bio="")
         lowered = privileges.current_claims(old)
         assert (lowered["is_staff"], lowered["staff_roles"]) == (False, [])
+
+    @pytest.mark.parametrize("error", [AttributeError, RelatedMissing, ValueError])
+    @pytest.mark.parametrize("name", ["is_staff", "is_superuser", "staff_roles"])
+    def test_one_that_cannot_be_read_is_not_held(self, issuer, host, caplog, name, error):
+        def read(user):
+            if user.bio == "unreadable":
+                raise error("no value")
+            return STAFF[name]
+
+        Host = host(**{name: read})
+        columns = {k: v for k, v in STAFF.items() if k != name}
+        user = Host.objects.get(pk=account(**columns).pk)
+        old = claims(user, T0)
+        assert {k: old[k] for k in STAFF} == STAFF
+
+        issuer(user, T0 + 5, bio="unreadable")
+        expected = {**STAFF, name: NOBODY[name]}
+        assert revocation_cache().get(privileges._key(user.pk)) == {**expected, "at": T0 + 5}
+        assert {k: privileges.current_claims(old)[k] for k in STAFF} == expected
+        assert f"Cannot read {name}" in caplog.text
+
+    def test_only_one_the_model_does_not_define_is_left_out(self):
+        class Bare:
+            pk = 1
+            is_staff = True
+
+            @property
+            def is_superuser(self):
+                raise AttributeError("no value")
+
+        assert privileges._held_by(Bare()) == {"is_staff": True, "is_superuser": False}
 
     def test_a_record_does_not_limit_what_it_does_not_name(self):
         sent = dict(STAFF)

@@ -25,6 +25,7 @@ request before that); open, it is believed as sent.
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from typing import Any, Dict, Mapping, Optional
@@ -59,6 +60,7 @@ PRIVILEGE_FIELDS = tuple(
 PRIVILEGES_PREFIX = "user_privileges:"
 
 _NOTHING = {"is_staff": False, "is_superuser": False, "staff_roles": []}
+_ABSENT = object()
 
 
 def tokens_may_raise() -> bool:
@@ -110,15 +112,28 @@ def capped_by_row(claims: Mapping[str, Any], user=None) -> Dict[str, Any]:
 
 
 def _held_by(user) -> Dict[str, Any]:
-    """The privileges of *user*, read as ``serialize_user_to_jwt_data`` reads
-    them: a host model may expose one as a property instead of a column. One
-    the model does not have at all is left out."""
-    held: Dict[str, Any] = {
-        flag: bool(getattr(user, flag))
-        for flag in ("is_staff", "is_superuser") if hasattr(user, flag)
-    }
-    if hasattr(user, "staff_roles"):
-        held["staff_roles"] = [str(role) for role in user.staff_roles or []]
+    """The privileges of *user*, read from the instance: a host model may
+    expose one as a property instead of a column. One that cannot be read is
+    recorded as not held. Only one that the model's class does not define, and
+    the instance does not have either, is left out."""
+    held: Dict[str, Any] = {}
+    for name in PRIVILEGE_FIELDS:
+        try:
+            value = getattr(user, name)
+            if name == "staff_roles":
+                value = [str(role) for role in value or []]
+            else:
+                value = bool(value)
+        except Exception as exc:
+            # The static lookup runs no descriptor: a property whose getter
+            # raises AttributeError is still defined by the class.
+            defined = inspect.getattr_static(type(user), name, _ABSENT) is not _ABSENT
+            if isinstance(exc, AttributeError) and not defined:
+                continue
+            logger.error(
+                "Cannot read %s of %s, recorded as not held: %s", name, user.pk, exc)
+            value = [] if name == "staff_roles" else False
+        held[name] = value
     return held
 
 

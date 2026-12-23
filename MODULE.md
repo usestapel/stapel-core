@@ -2670,8 +2670,10 @@ service that installs no projection. Only a token that asserts a privilege
 costs the one extra store read. `User.objects.filter(...).update(is_staff=False)`
 sends no signal: call
 `stapel_core.django.jwt.privileges.publish_privileges(uid)` after it, once it
-is committed. Without a record (an issuer older than 0.107.5, a flushed or
-unshared store) a token is believed as before. An unreachable store follows
+is committed. A `save(update_fields=[...])` that names only the column behind a
+computed privilege does not publish the record either: call
+`publish_privileges(uid)` as after `update()`. Without a record (an issuer
+older than 0.107.5, a flushed or unshared store) a token is believed as before. An unreachable store follows
 `STAPEL_BLACKLIST_FAIL_OPEN`.
 
 `STAPEL_JWT_TOKEN_MAY_RAISE_PRIVILEGES = False` makes events the only source

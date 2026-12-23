@@ -31,7 +31,7 @@
 - **Cost of that.** In a request: one more cache read, only for a token that
   asserts a privilege. At the issuer: one query and one cache write after each
   `save()` of an existing user that names no `update_fields` or names a
-  privilege.
+  privilege; a privilege computed by a property adds whatever its getter costs.
 - **Deletion, deactivation and privilege records are kept longer by default**:
   the longer of `JWT_REFRESH_TOKEN_LIFETIME` and `SESSION_COOKIE_AGE` of the
   service that writes them, so 14 days instead of 7 with the defaults. An
