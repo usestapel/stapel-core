@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.107.2] — 2026-12-23
+
 ### Upgrade
 
 - **Access, on a host without the core app in `INSTALLED_APPS`.** The
@@ -20,7 +22,9 @@
 - **New warning.** `stapel_core.settings.W001` appears when the settings module
   uses core's settings helpers and the core app is not installed. Add
   `stapel_core.django.apps.CommonDjangoConfig` to `INSTALLED_APPS`. It becomes
-  an Error in the next minor release.
+  an Error in the next minor release. A gate run as
+  `check --fail-level WARNING` exits 1 on `stapel_core.settings.W001`, as for
+  any warning.
   `EarlySettingsReadWarning` can also appear for a settings package whose
   `__init__.py` imports a layer that has a Django setting above its star-import
   of core's settings: leave that `__init__.py` empty.
