@@ -22,8 +22,8 @@ secrets in prod is UNACCEPTABLE"):
   *before* Django is configured, so provider selection cannot depend on
   ``django.conf.settings`` being ready. When settings are unavailable
   ``get_secret`` reads the provider from the dedicated bootstrap env var
-  ``STAPEL_SECRETS_PROVIDER`` (falling back to the env provider). Once Django
-  is configured, ``STAPEL_SECRETS["PROVIDER"]`` wins. The generic key name
+  ``STAPEL_SECRETS_PROVIDER`` (falling back to the env provider).
+  ``STAPEL_SECRETS["PROVIDER"]`` wins wherever it is set. The generic key name
   ``PROVIDER`` stays ``no_env`` (a stray ``PROVIDER`` env var must never flip
   which code reads your secrets); the explicit ``STAPEL_SECRETS_PROVIDER`` is
   the intentional bootstrap knob.
@@ -55,6 +55,8 @@ import os
 import threading
 import time
 from typing import Protocol, runtime_checkable
+
+from stapel_core.settings_loading import loading_layers
 
 #: Sentinel distinguishing "no default supplied" from ``default=None``.
 _UNSET = object()
@@ -141,7 +143,9 @@ def _reset_state(*, setting=None, **kwargs) -> None:
     """Drop the memoized provider and the value cache.
 
     Connected to Django's ``setting_changed`` (a config change starts fresh)
-    and callable directly from tests / stapel-vault on rotation.
+    and callable directly from tests / stapel-vault on rotation. The core app
+    calls it at startup, so a provider chosen while the settings were loading
+    gives way to a ``STAPEL_SECRETS["PROVIDER"]`` set later.
     """
     if setting is not None and setting != "STAPEL_SECRETS":
         # A STAPEL_SECRETS override, or a flat setting matching one of our
@@ -169,26 +173,26 @@ except Exception:  # pragma: no cover - Django not importable at import time
 
 
 def _provider_spec() -> object:
-    """Provider spec (dotted path / class / instance), tolerant of an
-    unconfigured Django.
+    """Provider spec (dotted path / class / instance), at any stage.
 
-    Prefers ``STAPEL_SECRETS["PROVIDER"]`` when settings are readable; during
-    settings bootstrap (Django not configured yet) falls back to the
-    ``STAPEL_SECRETS_PROVIDER`` env var (a dotted path) and finally the env
-    provider.
+    ``STAPEL_SECRETS["PROVIDER"]`` when the project sets it (while settings
+    load: when it is set so far), else the ``STAPEL_SECRETS_PROVIDER`` env var
+    (a dotted path), else the env provider.
     """
-    try:
-        from .conf import secrets_settings
+    from .conf import secrets_settings
 
-        return secrets_settings.PROVIDER
-    except Exception:
-        # Django settings not configured yet — prod settings modules resolve
-        # SECRET_KEY here, before django.setup(). Use the explicit bootstrap
-        # env var (or the env provider).
-        return os.environ.get(BOOTSTRAP_PROVIDER_ENV) or _DEFAULT_PROVIDER
+    try:
+        declared = secrets_settings._settings_source("PROVIDER")
+    except Exception:  # Django settings not configured
+        declared = None
+    if declared is not None and declared[1]:
+        return declared[1]
+    return os.environ.get(BOOTSTRAP_PROVIDER_ENV) or _DEFAULT_PROVIDER
 
 
 def _cache_ttl() -> float:
+    if loading_layers() is not None:
+        return float(_DEFAULT_CACHE_TTL)
     try:
         from .conf import secrets_settings
 
@@ -262,6 +266,22 @@ def get_secret(name: str, default: object = _UNSET) -> str | None:
     return None
 
 
+def get_signing_secret(name: str, development_default: str) -> str:
+    """Secret *name* for a settings module that ships a development default.
+
+    The default stands in only for the environment provider. A project that
+    selected another provider and has no value there gets
+    :class:`SecretUnavailable`, not a default.
+    """
+    provider = _resolve_provider()
+    if type(provider) is EnvSecretProvider:  # a subclass is a provider of its own
+        return get_secret(name, development_default)  # type: ignore[return-value]
+    value = get_secret(name)
+    if value is None:
+        raise SecretUnavailable(name, type(provider).__name__)
+    return value
+
+
 def invalidate_secret(name: str | None = None) -> None:
     """Drop cached secret(s) so the next :func:`get_secret` re-reads them.
 
@@ -283,5 +303,6 @@ __all__ = [
     "SecretProvider",
     "SecretUnavailable",
     "get_secret",
+    "get_signing_secret",
     "invalidate_secret",
 ]

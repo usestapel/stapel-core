@@ -86,23 +86,54 @@ def load_jwt_config_from_settings():
 
         config_params["secret_key"] = ""  # Not used for RS256
     else:
-        # For HS256, use secret_key
-        secret = getattr(settings, "JWT_SECRET_KEY", settings.SECRET_KEY)
-        # A well-known default secret means anyone can mint superuser tokens.
-        # Refuse to start outside DEBUG rather than run forgeable.
-        if not getattr(settings, "DEBUG", False) and (
-            not secret or secret.startswith("django-insecure-")
-        ):
-            from django.core.exceptions import ImproperlyConfigured
-
-            raise ImproperlyConfigured(
-                "JWT is configured for HS256 with a missing or default secret. "
-                "Set JWT_SECRET_KEY (or SECRET_KEY) to a strong value, or "
-                "provide JWT_PRIVATE_KEY/JWT_PUBLIC_KEY for RS256."
-            )
+        secret = hmac_signing_key()
+        if isinstance(secret, str) and not secret.strip():
+            secret = ""  # a blank key is no key
+        _refuse_public_key(secret)
         config_params["secret_key"] = secret
 
     return JWTConfig(**config_params)
+
+
+def _refuse_public_key(secret) -> None:
+    """Refuse a missing or well-known HMAC key: with it anyone can mint
+    superuser tokens. Only ``DEBUG`` is exempt; the prototype stage, which
+    ``prodguard.verify_signing_keys`` lets start, is not."""
+    from django.conf import settings
+    from django.core.exceptions import ImproperlyConfigured
+
+    from stapel_core.django.prodguard import (
+        is_generated_test_suite_key,
+        is_shipped_secret_key,
+    )
+
+    if getattr(settings, "DEBUG", False):
+        return
+    if not secret or secret.startswith("django-insecure-"):
+        raise ImproperlyConfigured(
+            "JWT is configured for HS256 with a missing or default secret. "
+            "Set JWT_SECRET_KEY (or SECRET_KEY) to a strong value, or "
+            "provide JWT_PRIVATE_KEY/JWT_PUBLIC_KEY for RS256."
+        )
+    refused_later = is_generated_test_suite_key(str(secret))
+    if is_shipped_secret_key(str(secret)) and not refused_later:
+        raise ImproperlyConfigured(
+            "The key that signs JWTs is a value shipped with the framework. Set "
+            "JWT_SECRET_KEY (environment, provider, or in settings)."
+        )
+
+
+def hmac_signing_key():
+    """The shared key JWTs are signed with, or ``None`` in RS256 mode.
+
+    ``JWT_SECRET_KEY``, else ``SECRET_KEY``. Raises on an empty
+    ``SECRET_KEY`` even when ``JWT_SECRET_KEY`` is set.
+    """
+    from django.conf import settings
+
+    if getattr(settings, "JWT_ALGORITHM", "HS256") == "RS256":
+        return None
+    return getattr(settings, "JWT_SECRET_KEY", settings.SECRET_KEY)
 
 
 def jwt_cookie_names() -> tuple[str, str]:

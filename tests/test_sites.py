@@ -417,6 +417,7 @@ def _boot(tmp_path, body, env=None):
     (tmp_path / "projurls.py").write_text("urlpatterns = []\n", encoding="utf-8")
     child_env = dict(os.environ)
     child_env["DJANGO_SETTINGS_MODULE"] = "projsettings"
+    child_env["SECRET_KEY"] = "boot-test-only-" + "k" * 48
     # tmp_path only: the repo root holds a ``django/`` package directory that
     # would shadow Django itself in the child interpreter.
     child_env["PYTHONPATH"] = str(tmp_path)

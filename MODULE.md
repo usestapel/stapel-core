@@ -280,6 +280,37 @@ closed the key, so it never tells an operator that a policy toggle names a
 class. A key reached through a namespace's own alias route (media's
 `STAPEL_MEDIA_BACKEND`) is correctly not reported: that variable IS read.
 
+**Calling library helpers from the settings module**
+(`stapel_core.settings_loading`). A helper meant to be called from a settings
+module takes explicit arguments and reads no settings. While settings modules
+execute, no read is reliable: a later line or a later layer may still change
+the value. `AppSettings` answers such a read from the settings layers executing
+at that moment (`base.py` under `stand.py`), then the environment, then the
+default. It never caches the answer, warns once per call site
+(`EarlySettingsReadWarning`, with the file and line), and records the read. When
+the core app becomes ready every record is compared with the final settings,
+and a difference raises `ImproperlyConfigured`, naming the namespace, the key
+and the call, never the values: the caller acted on a value the deployment does
+not have. The comparison uses the values as the host wrote them, so import
+strings and normalised keys do not count as differences. A dict or list edited
+in place after the read is still the object the caller got, so it is logged
+and does not stop the start. To fix a difference, pass the value explicitly,
+or make the call at the end of the module `DJANGO_SETTINGS_MODULE` names. The
+same step refuses to start when `django.conf.settings` lacks names its module
+defines (the module was imported directly and something used
+`django.conf.settings` before it finished, or the names were assigned on it
+after Django had loaded it); a settings object that is not Django's own is not
+asked. After that step reads are cached as usual, without looking at the stack.
+Without the core app in `INSTALLED_APPS` the end of `django.setup()` counts
+instead, and nothing is compared.
+A settings package whose `__init__.py` imports a layer is warned about, not
+refused, and not even warned about when that layer star-imports the core
+settings: leave that file empty.
+`STAPEL_CORE["EARLY_SETTINGS_READ"] = "warn"` logs both instead. Settings
+layers are recognised by the top-level package they share with the settings
+module. Code that needs one setting at that stage uses `host_setting(name,
+default)` instead of `django.conf.settings`.
+
 ### comm transports — `STAPEL_COMM` dict (`comm/config.py`)
 
 | Key | Default | What it customizes |
@@ -1717,7 +1748,13 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
 - **Bootstrap.** Prod settings resolve `SECRET_KEY` before `django.setup()`;
   the provider is then taken from the explicit `STAPEL_SECRETS_PROVIDER` env
   var (the generic `PROVIDER` key stays `no_env`). `django/settings.py`
-  resolves `SECRET_KEY`/`JWT_SECRET_KEY` through this seam.
+  resolves `SECRET_KEY`/`JWT_SECRET_KEY` through `get_signing_secret`: its
+  development default stands in only for the environment provider, any other
+  provider must hold the key or the start fails with `SecretUnavailable`
+  (for `JWT_SECRET_KEY` at startup, and only when the final `JWT_ALGORITHM` is
+  not `RS256`). At startup the bootstrap
+  provider and its cached values are dropped; from then on
+  `STAPEL_SECRETS["PROVIDER"]` applies when set, else the env var.
 - **Cache/rotation.** Values are memoized for `CACHE_TTL`; `invalidate_secret()`
   forces an eager re-read (stapel-vault's rotation hook). Misses are never
   cached.
@@ -1731,6 +1768,23 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
   HSTS says so with `STAPEL_TLS_TERMINATED_UPSTREAM = True`; one that
   overwrites `X-Forwarded-Proto` says so with
   `STAPEL_TRUST_PROXY_SSL_HEADER = True`.
+- **prodguard, at startup.** `verify_signing_keys()` runs from
+  `CommonDjangoConfig.ready()`, so WSGI/ASGI servers run it too. Outside
+  `DEBUG` and the prototype stage of `STAPEL_POSTURE` it raises
+  `ImproperlyConfigured` for a `SECRET_KEY` that is empty or listed in
+  `SHIPPED_SECRET_KEYS`. `STAPEL_PRODGUARD` does not switch it off. Logged
+  only: a listed HS256 signing key (the service starts, and unless `DEBUG` is on
+  issuing or verifying a token fails until `JWT_SECRET_KEY` is set to a value
+  of its own; the start will be refused in a later release), JWTs signed with
+  `SECRET_KEY`, a `django-insecure-` or short `SECRET_KEY`, an empty or listed entry in `SECRET_KEY_FALLBACKS`. In RS256 mode the JWT key is not
+  looked at. In the prototype stage this step lets an empty or listed
+  `SECRET_KEY` through, but the boot gate in `COMMON_MIDDLEWARE` still refuses
+  to serve WSGI on one that is empty, a known placeholder or shorter than 50
+  characters (E001, below); that is unchanged.
+  `GENERATED_TEST_SUITE_SECRET_KEY` as the HS256 key is the exception: it still
+  signs tokens, because pytest turns `DEBUG` off in generated projects' suites.
+  Anyone can forge those tokens, so it is logged whenever `DEBUG` is off, in
+  the prototype stage too, and a later release refuses it.
 - **prodguard, automatic.** The two functions above are also a system check
   (`stapel_prodguard`, E001/E002), registered from `CommonDjangoConfig.ready()`
   and on the boot-gate roster. They were opt-in for years — imported only by

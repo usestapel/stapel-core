@@ -194,6 +194,7 @@ def _settings_values(tmp_path, env):
     (tmp_path / "projurls.py").write_text("urlpatterns = []\n", encoding="utf-8")
     child_env = {k: v for k, v in os.environ.items() if k not in NAMES}
     child_env["DJANGO_SETTINGS_MODULE"] = "projsettings"
+    child_env["SECRET_KEY"] = "boot-test-only-" + "k" * 48
     child_env["PYTHONPATH"] = str(tmp_path)
     child_env.update(env)
     script = textwrap.dedent(f"""

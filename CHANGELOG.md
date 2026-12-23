@@ -1,5 +1,186 @@
 # Changelog
 
+## [Unreleased]
+
+### This patch can stop a start, or requests that carry a token
+
+**The start is refused** when
+
+- `SECRET_KEY` is empty or one of the values stapel-core or stapel-tools ships,
+  outside `DEBUG` and the prototype stage of `STAPEL_POSTURE`. The only way
+  past it is a key of your own;
+- a library setting read while the settings were loading differs from its final
+  value. `STAPEL_CORE = {"EARLY_SETTINGS_READ": "warn"}` logs it and starts;
+- `django.conf.settings` lacks names its settings module defines (Upgrade,
+  item 2). The same `"warn"` logs it and starts;
+- a selected secrets provider lacks a signing key (Upgrade, item 1).
+
+**The service starts, but issuing or verifying a token fails** when `DEBUG` is
+off and the key that signs HS256 JWTs is empty, starts with `django-insecure-`
+(both as before), or is `change_me_to_a_long_random_string` or
+`change_me_to_another_long_random_string` (new). The only way past it is a
+`JWT_SECRET_KEY` of your own.
+
+**Not stopped, only logged:** this release warns about, but does not stop, a
+deployment that signs tokens with the public value generated projects ship for
+their tests, `<project>-test-only-not-a-deployment-secret-0123456789`; anyone
+can forge its tokens. A later release refuses this key. Set `JWT_SECRET_KEY` to
+a value of its own. In test settings, replace the default for it with
+`os.environ.setdefault("JWT_SECRET_KEY", os.urandom(48).hex())`. The line must
+stand before the base settings are imported, which read the variable at import;
+after it, it does nothing. Use it in test settings only: elsewhere each process
+of a service (web, worker, consumer) would get a different key.
+
+**Check the keys before upgrading**, on the release you run now: save this as
+`check.py` and run `python manage.py shell < check.py` in a fresh process of
+each service, with its production environment. It prints no key. With `DEBUG`
+off, `True` in the first line stops the start (unless the prototype stage is
+declared), `True` in the second stops tokens, and `True` in the third is only
+logged. The check reads the keys in force before the upgrade: a service with a
+secrets provider selected may get other keys after it (Upgrade, item 1).
+
+```python
+import re
+from django.conf import settings as s
+from django.core.exceptions import ImproperlyConfigured
+P = [
+    "django-insecure-auth-service-change-this-in-production",
+    "django-insecure-change-this-in-production",
+    "django-insecure-.+-change-this",
+    "django-insecure-.+-dev-only",
+    "django-insecure-dev-.+-committed-local-only-never-deploy",
+    "django-insecure-dev-.+-jwt-committed-local-only",
+    "django-insecure-boot-smoke-only",
+    "django-insecure-codegen-only",
+    ".+-test-only-not-a-deployment-secret-0123456789",
+    "change_me_to_a_long_random_string",
+    "change_me_to_another_long_random_string",
+    "",
+]
+def key(name):
+    try:
+        return str(getattr(s, name) or "").strip()
+    except ImproperlyConfigured:
+        return ""
+def shipped(value):
+    return any(re.fullmatch(p, value) for p in P)
+hs256 = getattr(s, "JWT_ALGORITHM", "HS256") != "RS256"
+jwt = key("JWT_SECRET_KEY" if hasattr(s, "JWT_SECRET_KEY") else "SECRET_KEY")
+insecure = jwt.startswith("django-insecure-")
+test = not insecure and bool(
+    re.fullmatch(".+-test-only-not-a-deployment-secret-0123456789", jwt))
+print("SECRET_KEY empty or shipped:", shipped(key("SECRET_KEY")))
+print("JWT key stops tokens:", hs256 and (insecure or shipped(jwt)) and not test)
+print("JWT key is the public test value, only logged:", hs256 and test)
+print("DEBUG:", bool(s.DEBUG))
+```
+
+### Upgrade
+
+1. **Plan a key rotation if you select a secrets provider.** A deployment that
+   sets `STAPEL_SECRETS_PROVIDER`, or sets `STAPEL_SECRETS["PROVIDER"]` above
+   the star-import of the core settings, takes `SECRET_KEY` and
+   `JWT_SECRET_KEY`, plus every secret its own settings modules read with
+   `get_secret` or `get_config`, from that provider after the upgrade. This is
+   intended. If the values differ from the ones in use, sessions, signed links
+   and cookies, password-reset tokens, JWTs signed with the shared key and
+   everything else signed with the old key stop validating.
+   **The provider must hold both keys**, `JWT_SECRET_KEY` only when the final
+   `JWT_ALGORITHM` is not `RS256`: a missing one stops the start with `SecretUnavailable`,
+   naming the key. No default and no environment value stands in for it.
+   A `STAPEL_SECRETS` dict below the star-import does not affect these two keys;
+   it applies to secrets read after it, at runtime included. The environment
+   variable applies at runtime too, unless the dict sets `PROVIDER`.
+2. **Startup is refused when a settings-time read was not final.** This affects
+   web, `manage.py`, celery worker and beat, and the outbox and consumer
+   commands, if the settings modules call a library helper that reads a key
+   whose final value differs from the one read: the key is set below the call,
+   or a later settings layer changes it. Pass the value explicitly, or call the
+   helper at the end of the module `DJANGO_SETTINGS_MODULE` names. It is also
+   refused when `django.conf.settings` ended up without names the settings
+   module defines, because the module was imported directly (import
+   `django.conf.settings` instead) or the names were assigned on it after Django
+   had loaded it (assign them in the module).
+   `STAPEL_CORE = {"EARLY_SETTINGS_READ": "warn"}` logs both and starts. Keys
+   the project does not set are not affected, and a dict or list edited in place
+   after the read is only logged. A value written differently in a later layer
+   counts as different: a tuple for a list, a `Path` for a string, `"5"` for
+   `5`, a class for its import string, a lambda defined again.
+3. **Startup is refused on an empty or shipped `SECRET_KEY`.** Outside `DEBUG`
+   and the prototype stage of `STAPEL_POSTURE`, `SECRET_KEY` must be set and
+   must not be a value stapel-core or stapel-tools ships. Set a randomly
+   generated key; there is no other switch. The refusal includes `manage.py`
+   commands run while building an image; a build step that only needs settings
+   to load can pass a throwaway random `SECRET_KEY`.
+   Logged and not refused:
+   - the key that signs HS256 JWTs (`JWT_SECRET_KEY`, else `SECRET_KEY`) is a
+     shipped value. From this release the JWT configuration refuses the two
+     `change_me_…` values on first use, as it already did the
+     `django-insecure-` ones: the service starts, and issuing or verifying a
+     token fails until `JWT_SECRET_KEY` is set to a value of its own. This
+     includes the prototype stage with `DEBUG` off, where the log line is not
+     written. The start will be refused in a later release. The public value
+     generated projects ship for their tests still signs tokens and is logged
+     whenever `DEBUG` is off, in the prototype stage too; the replacement for
+     test settings, and only for them, goes before the import of the base
+     settings (see above). If a settings
+     module assigns `SECRET_KEY` below the star-import of the core settings,
+     assign `JWT_SECRET_KEY` as well, or set both in the environment or the
+     provider: the core settings derive the second from the first when they are
+     imported;
+   - JWTs are signed with `SECRET_KEY` itself;
+   - `SECRET_KEY` starts with `django-insecure-` or is shorter than 50
+     characters;
+   - `SECRET_KEY_FALLBACKS` has an empty or shipped entry.
+
+### Known limits
+
+- A settings package whose `__init__.py` imports `base`, with the settings
+  module a separate file in it, is warned about when a library setting is read
+  meanwhile, and not refused. When `base` star-imports the core settings there
+  is no warning either. Leave that `__init__.py` empty.
+- A settings layer in another top-level package than the settings module is not
+  read early: a key it sets reads as the environment value or the default until
+  the settings are final.
+- The star-import of the core settings imports Django REST framework, which
+  reads `django.conf.settings` while they load; code that reads
+  `django.conf.settings` directly in a settings module sees only the names
+  defined so far.
+- Settings computed by properties of a class (django-configurations) are not
+  seen by an early read.
+- `get_config` and `resolve_settings_value` called while the settings load
+  answer from the settings layers executing, but are not recorded, so a later
+  change is not reported.
+
+### Added
+
+- `stapel_core.django.prodguard.verify_signing_keys`, run at startup, and
+  `SHIPPED_SECRET_KEYS`, the list it refuses.
+- `stapel_core.secrets.get_signing_secret(name, development_default)`: the
+  default stands in only for the environment provider.
+
+### Fixed
+
+- **A library setting read while the host settings were loading no longer
+  sticks.** A helper called from a settings module (a beat-schedule factory,
+  say) read `AppSettings` while Django could only see the settings module as
+  far as it had executed. In a layered layout (`stand.py` importing `base.py`)
+  that module is still empty, so the read got the library default even when
+  `base.py` had set the key above the call, and the default was cached for the
+  life of the process. Such a read is now answered from the settings layers
+  being executed and is never cached. It also no longer makes Django build
+  `django.conf.settings` from a half-executed module.
+- **Early reads are reported and checked.** `EarlySettingsReadWarning` names
+  every call site that reads library settings this early. At startup each read
+  is compared with the final value; a difference raises `ImproperlyConfigured`,
+  naming the namespace, the key and the call, never the values.
+- The secrets provider selectors (`STAPEL_SECRETS_PROVIDER`,
+  `STAPEL_SECRETS["PROVIDER"]`) were not honoured in projects that star-import
+  the core settings; they are now.
+- The JWT configuration refuses the `change_me_…` keys shipped by stapel-tools,
+  not only the `django-insecure-` ones, and a blank key like an empty one.
+  `DEBUG` is exempt, as before.
+
 ## [0.107.0] — 2026-12-17
 
 minor (0.107.0): additive — a new table (`stapel_eventstore.0002_eventidclaim`),

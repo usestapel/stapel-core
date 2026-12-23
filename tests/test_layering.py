@@ -43,6 +43,7 @@ LAYERS: dict[str, int] = {
     # L0 base
     "conf": L0,
     "conf_checks": L0,
+    "settings_loading": L0,
     "config": L0,
     "secrets": L0,
     "security": L0,

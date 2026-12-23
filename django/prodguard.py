@@ -44,7 +44,12 @@ missing secret before the guard even runs; the guard still covers the
 """
 from __future__ import annotations
 
+import logging
+import re
+
 from stapel_core.django.check_guard import declare_security_critical
+
+logger = logging.getLogger(__name__)
 
 MIN_SECRET_LENGTH = 50
 
@@ -124,6 +129,155 @@ def guard_db_password(password: str | None) -> None:
             "real, randomly generated password in the environment before "
             "starting in production (stapel-create-project writes one into "
             ".env automatically — see security-programme.md SEC-6)."
+        )
+
+
+GENERATED_TEST_SUITE_SECRET_KEY = "{slug}-test-only-not-a-deployment-secret-0123456789"
+
+#: Every signing-key value this framework ships or has shipped, for
+#: ``SECRET_KEY`` and ``JWT_SECRET_KEY`` alike: the default
+#: of ``stapel_core.django.settings`` and what stapel-tools writes into a
+#: project (``{slug}`` is the project's slug). A value added to a template or
+#: used as a default is added here and to the check in CHANGELOG.md.
+SHIPPED_SECRET_KEYS = (
+    "django-insecure-auth-service-change-this-in-production",
+    "django-insecure-change-this-in-production",
+    "django-insecure-{slug}-change-this",
+    "django-insecure-{slug}-dev-only",
+    "django-insecure-dev-{slug}-committed-local-only-never-deploy",
+    "django-insecure-dev-{slug}-jwt-committed-local-only",
+    "django-insecure-boot-smoke-only",
+    "django-insecure-codegen-only",
+    GENERATED_TEST_SUITE_SECRET_KEY,
+    "change_me_to_a_long_random_string",
+    "change_me_to_another_long_random_string",
+)
+
+
+def _pattern(*keys: str) -> re.Pattern:
+    return re.compile("|".join(re.escape(key).replace(r"\{slug\}", ".+") for key in keys))
+
+
+_SHIPPED_SECRET_KEY = _pattern(*SHIPPED_SECRET_KEYS)
+_GENERATED_TEST_SUITE_SECRET_KEY = _pattern(GENERATED_TEST_SUITE_SECRET_KEY)
+
+
+def is_shipped_secret_key(value: str) -> bool:
+    """Is *value* one of :data:`SHIPPED_SECRET_KEYS`, and therefore public?
+
+    A key that only starts with ``django-insecure-`` is not: Django's
+    ``startproject`` generates a unique one per project.
+    """
+    return _SHIPPED_SECRET_KEY.fullmatch(value.strip()) is not None
+
+
+def is_generated_test_suite_key(value: str) -> bool:
+    """Is *value* the key generated projects sign tokens with in their tests,
+    where pytest turns ``DEBUG`` off?"""
+    return _GENERATED_TEST_SUITE_SECRET_KEY.fullmatch(value.strip()) is not None
+
+
+def _require_provided_jwt_key() -> None:
+    """The core settings leave ``JWT_SECRET_KEY`` empty when the selected
+    provider has none; that is fine only if JWTs are signed with RSA keys."""
+    from django.conf import settings
+
+    from stapel_core import secrets
+
+    if getattr(settings, "JWT_SECRET_KEY", None) != "":
+        return
+    if getattr(settings, "JWT_ALGORITHM", "HS256") == "RS256":
+        return
+    provider = type(secrets._resolve_provider())
+    if provider is not secrets.EnvSecretProvider:
+        raise secrets.SecretUnavailable("JWT_SECRET_KEY", provider.__name__)
+
+
+def verify_signing_keys() -> None:
+    """Refuse to start on a signing key that is empty or shipped.
+
+    A selected secrets provider must have ``JWT_SECRET_KEY`` when JWTs are
+    signed with HMAC, at any stage. The JWT key of generated test suites is
+    logged whenever ``DEBUG`` is off, in the prototype stage too.
+
+    ``SECRET_KEY`` must be set and must not be one of
+    :data:`SHIPPED_SECRET_KEYS`. Logged only: a weak ``SECRET_KEY``, a shipped
+    or shared key signing JWTs, a public ``SECRET_KEY_FALLBACKS`` entry.
+    Called from
+    ``CommonDjangoConfig.ready()``: WSGI/ASGI servers do not run system
+    checks. Only ``DEBUG`` and the declared prototype stage
+    (``STAPEL_POSTURE``) are exempt; ``STAPEL_PRODGUARD`` is not consulted.
+    """
+    from django.conf import settings
+    from django.core.exceptions import ImproperlyConfigured
+
+    from stapel_core.django import presets
+    from stapel_core.django.jwt.utils import hmac_signing_key
+
+    _require_provided_jwt_key()
+    if settings.DEBUG:
+        return
+    try:
+        jwt_key = hmac_signing_key()
+    except ImproperlyConfigured:  # SECRET_KEY is empty
+        jwt_key = getattr(settings, "JWT_SECRET_KEY", None)
+    generated_test_key = jwt_key is not None and is_generated_test_suite_key(str(jwt_key))
+    if generated_test_key:
+        logger.warning(
+            "Tokens of this service are signed with a publicly known key, the "
+            "one generated projects ship for their tests: anyone can forge "
+            "them. Set JWT_SECRET_KEY to a value of its own (in test settings, "
+            "before the base import: "
+            'os.environ.setdefault("JWT_SECRET_KEY", os.urandom(48).hex())). '
+            "A later release refuses this key."
+        )
+    if presets.stage() == "prototype":
+        return
+    try:
+        secret = str(getattr(settings, "SECRET_KEY", "") or "")
+    except ImproperlyConfigured:  # Django raises on reading an empty key
+        secret = ""
+    build_step = (
+        "A build step that only needs settings to load can pass a throwaway "
+        "random SECRET_KEY."
+    )
+    if not secret.strip():
+        raise ImproperlyConfigured(
+            f"SECRET_KEY is empty. Set a randomly generated secret key. {build_step}"
+        )
+    if is_shipped_secret_key(secret):
+        raise ImproperlyConfigured(
+            "SECRET_KEY is the placeholder shipped with the framework. Set a "
+            f"real, randomly generated secret key. {build_step}"
+        )
+    if secret.startswith("django-insecure-") or len(secret) < MIN_SECRET_LENGTH:
+        logger.warning(
+            "SECRET_KEY is a development key or shorter than %d characters. "
+            "Set a randomly generated secret key for this deployment.",
+            MIN_SECRET_LENGTH,
+        )
+    fallbacks = [str(key or "") for key in getattr(settings, "SECRET_KEY_FALLBACKS", ())]
+    if any(not key.strip() or is_shipped_secret_key(key) for key in fallbacks):
+        logger.warning(
+            "SECRET_KEY_FALLBACKS has an entry that is empty or a placeholder "
+            "shipped with the framework; signatures made with it are accepted. "
+            "Remove it."
+        )
+
+    if jwt_key is None or generated_test_key:
+        return
+    if is_shipped_secret_key(str(jwt_key)):
+        logger.warning(
+            "The key that signs JWTs is a value shipped with the framework: "
+            "issuing or verifying a token fails until JWT_SECRET_KEY is set to a "
+            "value of its own (environment, provider, or in settings). When it "
+            "is not set, it is derived from the SECRET_KEY the core settings saw "
+            "when they were imported. A later release will refuse to start."
+        )
+    elif str(jwt_key) == secret:
+        logger.warning(
+            "JWTs are signed with SECRET_KEY. Set JWT_SECRET_KEY to a key of "
+            "its own, so that the two can be rotated separately."
         )
 
 
@@ -400,11 +554,15 @@ __all__ = [
     "E002_WEAK_DB_PASSWORD",
     "MIN_SECRET_LENGTH",
     "OFF",
+    "SHIPPED_SECRET_KEYS",
     "W001_PRODGUARD_OFF",
     "check_production_secrets",
     "guard_secret",
     "guard_db_password",
     "guard_cookie_security",
+    "is_generated_test_suite_key",
+    "is_shipped_secret_key",
     "prodguard_mode",
     "register_checks",
+    "verify_signing_keys",
 ]

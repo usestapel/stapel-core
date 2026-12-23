@@ -11,6 +11,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db import IntegrityError
 from django.test import RequestFactory, override_settings
 
+from stapel_core.core.jwt_handler import JWTHandler
 from stapel_core.django.jwt import utils as jwt_utils
 
 factory = RequestFactory()
@@ -67,6 +68,55 @@ class TestLoadJWTConfigFromSettings:
     def test_hs256_insecure_secret_allowed_in_debug(self):
         cfg = jwt_utils.load_jwt_config_from_settings()
         assert cfg.secret_key == "django-insecure-default"
+
+    @pytest.mark.parametrize("key", [
+        "change_me_to_a_long_random_string",
+        "change_me_to_another_long_random_string",
+        " change_me_to_a_long_random_string\n",
+        "django-insecure-shop-dev-only",
+    ])
+    def test_hs256_shipped_secret(self, key):
+        prototype = {"PRESET": "private_space", "OPTIONS": {"stage": "prototype"}}
+        for posture in (None, prototype):
+            with override_settings(
+                JWT_SECRET_KEY=key, DEBUG=False, STAPEL_POSTURE=posture
+            ):
+                with pytest.raises(ImproperlyConfigured, match="Set JWT_SECRET_KEY ") as refusal:
+                    jwt_utils.load_jwt_config_from_settings()
+            assert key not in str(refusal.value)
+        with override_settings(JWT_SECRET_KEY=key, DEBUG=True):
+            handler = JWTHandler(jwt_utils.load_jwt_config_from_settings())
+            token = handler.generate_access_token({"user_id": "u-1"})
+            assert handler.decode_token(token)["user_id"] == "u-1"
+
+    @pytest.mark.parametrize("key", ["", " \n"], ids=["empty", "blank"])
+    def test_hs256_empty_secret(self, key):
+        with override_settings(JWT_SECRET_KEY=key, DEBUG=False):
+            with pytest.raises(ImproperlyConfigured, match="JWT is configured for HS256"):
+                jwt_utils.load_jwt_config_from_settings()
+        with override_settings(JWT_SECRET_KEY="", DEBUG=True):
+            with pytest.raises(ValueError, match="requires secret_key"):
+                jwt_utils.load_jwt_config_from_settings()
+
+    @pytest.mark.parametrize("debug", [False, True])
+    @pytest.mark.parametrize("key", [
+        "Zk3v9QpL" * 8, "shop-test-only-not-a-deployment-secret-0123456789",
+    ], ids=["own", "generated test suite"])
+    def test_hs256_needs_a_secret_key_beside_the_jwt_key(self, key, debug):
+        with override_settings(SECRET_KEY="", JWT_SECRET_KEY=key, DEBUG=debug):
+            with pytest.raises(ImproperlyConfigured, match="SECRET_KEY setting must not be empty"):
+                jwt_utils.load_jwt_config_from_settings()
+
+    @pytest.mark.parametrize("key", [
+        "test-secret-key-not-for-production", "codegen-not-a-real-secret",
+        "shop-test-only-not-a-deployment-secret-0123456789",
+    ])
+    def test_hs256_keys_of_test_suites_load(self, key):
+        """Libraries' and generated projects' suites sign JWTs without DEBUG and without a posture."""
+        with override_settings(SECRET_KEY=key, JWT_SECRET_KEY=key, DEBUG=False):
+            handler = JWTHandler(jwt_utils.load_jwt_config_from_settings())
+            token = handler.generate_access_token({"user_id": "u-1"})
+            assert handler.decode_token(token)["user_id"] == "u-1"
 
     @override_settings(JWT_ISSUER="https://auth.example.com")
     def test_jwks_url_derived_from_http_issuer(self):

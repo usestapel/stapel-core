@@ -77,13 +77,13 @@ class MediaAppSettings(AppSettings):
     def _raw(self, key):
         import os
 
-        from django.conf import settings
+        from stapel_core.settings_loading import host_setting
 
-        overrides = getattr(settings, self.namespace, None) or {}
+        overrides = host_setting(self.namespace, None) or {}
         if key not in overrides:
             alias = self.FLAT_ALIASES.get(key)
             if alias is not None:
-                value = getattr(settings, alias, _UNSET)
+                value = host_setting(alias, _UNSET)
                 if value is not _UNSET:
                     return value
                 env = os.environ.get(alias)
