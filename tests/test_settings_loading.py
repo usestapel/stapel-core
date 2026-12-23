@@ -377,12 +377,21 @@ def test_a_selected_provider_without_the_key_stops_the_start(
     assert "e" * 60 not in facts["error"]
 
 
-def test_a_provider_need_not_hold_an_unused_jwt_key(project, tmp_path):
+@pytest.mark.parametrize("env, below, starts", [
+    ({"JWT_ALGORITHM": "RS256"}, "", True),
+    ({}, 'JWT_ALGORITHM = "RS256"\n', True),
+    ({}, 'JWT_SECRET_KEY = "j" * 60\n', True),
+    ({"JWT_ALGORITHM": "RS256"}, 'JWT_ALGORITHM = "HS256"\n', False),
+], ids=["RS256 in env", "RS256 below", "key below", "HS256 below"])
+def test_the_final_algorithm_says_whether_the_jwt_key_is_needed(
+    project, tmp_path, env, below, starts
+):
     (tmp_path / "provider.py").write_text(PARTIAL_PROVIDER)
     facts = project(
-        script=SIGNING_RUN, base=SECRETS_BASE, stand=STAR,
-        env={**SELECTORS["env var"][0], "HELD": "SECRET_KEY", "JWT_ALGORITHM": "RS256"})
-    assert facts["error"] == ""
+        script=SIGNING_RUN, base=SECRETS_BASE, stand=STAR + below,
+        env={**SELECTORS["env var"][0], "HELD": "SECRET_KEY", **env})
+    assert (facts["error"] == "") is starts
+    assert starts or "'JWT_SECRET_KEY' is unavailable" in facts["error"]
 
 
 def test_a_provider_that_may_miss_gets_no_default_either(monkeypatch):
@@ -393,6 +402,16 @@ def test_a_provider_that_may_miss_gets_no_default_either(monkeypatch):
             return None
 
     monkeypatch.setattr(secrets, "_provider_instance", Lenient())
+    with pytest.raises(secrets.SecretUnavailable):
+        secrets.get_signing_secret("ABSENT_KEY", "development default")
+
+
+def test_a_subclass_of_the_env_provider_gets_no_default_either(monkeypatch):
+    class Prefixed(secrets.EnvSecretProvider):
+        def get(self, name):
+            return None
+
+    monkeypatch.setattr(secrets, "_provider_instance", Prefixed())
     with pytest.raises(secrets.SecretUnavailable):
         secrets.get_signing_secret("ABSENT_KEY", "development default")
 

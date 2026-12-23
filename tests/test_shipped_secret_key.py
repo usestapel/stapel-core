@@ -10,6 +10,7 @@ import pytest
 from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 
+from stapel_core import secrets
 from stapel_core.django import prodguard
 from stapel_core.django.prodguard import (
     SHIPPED_SECRET_KEYS,
@@ -45,9 +46,11 @@ def test_a_shipped_key_refuses_to_start(key, posture):
     "django-insecure-dev-shop-committed-local-only-never-deploy",
     "django-insecure-dev-shop-jwt-committed-local-only",
     "django-insecure-boot-smoke-only",
+    "django-insecure-codegen-only",
     "shop-test-only-not-a-deployment-secret-0123456789",
     "change_me_to_a_long_random_string",
     "change_me_to_another_long_random_string",
+    " change_me_to_a_long_random_string\n",
 ])
 def test_every_key_ever_shipped_is_recognised(key):
     assert is_shipped_secret_key(key)
@@ -73,9 +76,39 @@ def test_the_keys_of_library_test_suites_start(key):
         verify_signing_keys()
 
 
-def test_an_empty_key_refuses_to_start():
-    with override_settings(SECRET_KEY="", DEBUG=False):
-        with pytest.raises(ImproperlyConfigured, match="SECRET_KEY is empty"):
+@pytest.mark.parametrize("key", ["", " \n"], ids=["empty", "blank"])
+def test_an_empty_key_refuses_to_start(key):
+    with override_settings(SECRET_KEY=key, DEBUG=False):
+        with pytest.raises(ImproperlyConfigured, match="SECRET_KEY is empty.*throwaway"):
+            verify_signing_keys()
+
+
+@pytest.mark.parametrize("fallbacks, lines", [
+    ([REAL_KEY], 0), ([REAL_KEY, SHIPPED_SECRET_KEYS[0]], 1), (["", " "], 1),
+], ids=["real", "shipped", "empty"])
+def test_a_public_fallback_key_is_logged_once(fallbacks, lines, caplog):
+    with override_settings(
+        SECRET_KEY=REAL_KEY, JWT_SECRET_KEY=OTHER_KEY,
+        SECRET_KEY_FALLBACKS=fallbacks, DEBUG=False,
+    ):
+        with caplog.at_level(logging.WARNING, logger=prodguard.__name__):
+            verify_signing_keys()
+    assert len(caplog.records) == lines
+    assert SHIPPED_SECRET_KEYS[0] not in caplog.text
+
+
+@pytest.mark.parametrize("debug", [True, False])
+def test_an_empty_jwt_key_of_a_selected_provider_refuses(debug, monkeypatch):
+    class Provider:
+        def get(self, name):
+            return None
+
+    monkeypatch.setattr(secrets, "_resolve_provider", Provider)
+    base = {"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": "", "DEBUG": debug}
+    with override_settings(**base, JWT_ALGORITHM="RS256"):
+        verify_signing_keys()
+    with override_settings(**base, JWT_ALGORITHM="HS256"):
+        with pytest.raises(secrets.SecretUnavailable, match="JWT_SECRET_KEY"):
             verify_signing_keys()
 
 
@@ -109,11 +142,14 @@ def test_other_keys_start_and_weak_ones_are_logged(key, lines, caplog):
 
 
 @pytest.mark.parametrize("key", [k.format(slug="app") for k in SHIPPED_SECRET_KEYS])
-def test_a_shipped_jwt_key_refuses_to_start(key):
+def test_a_shipped_jwt_key_starts_and_is_logged_once(key, caplog):
     with override_settings(SECRET_KEY=REAL_KEY, JWT_SECRET_KEY=key, DEBUG=False):
-        with pytest.raises(ImproperlyConfigured, match="JWT_SECRET_KEY is the placeholder") as refusal:
+        with caplog.at_level(logging.WARNING, logger=prodguard.__name__):
             verify_signing_keys()
-    assert key not in str(refusal.value)
+    (record,) = caplog.records
+    assert "key that signs JWTs is a value shipped" in record.getMessage()
+    assert "a later release will refuse to start" in record.getMessage()
+    assert key not in caplog.text
 
 
 @pytest.mark.parametrize("exempt", [
@@ -149,7 +185,7 @@ def test_the_defaults_of_the_core_settings_are_listed():
     defaults = [
         (node.targets[0].id, node.value.args[1])
         for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Assign)
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
         and getattr(node.targets[0], "id", "") in ("SECRET_KEY", "JWT_SECRET_KEY")
     ]
     assert {name for name, _default in defaults} == {"SECRET_KEY", "JWT_SECRET_KEY"}

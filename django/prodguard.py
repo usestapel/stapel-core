@@ -145,6 +145,7 @@ SHIPPED_SECRET_KEYS = (
     "django-insecure-dev-{slug}-committed-local-only-never-deploy",
     "django-insecure-dev-{slug}-jwt-committed-local-only",
     "django-insecure-boot-smoke-only",
+    "django-insecure-codegen-only",
     "{slug}-test-only-not-a-deployment-secret-0123456789",
     "change_me_to_a_long_random_string",
     "change_me_to_another_long_random_string",
@@ -161,25 +162,35 @@ def is_shipped_secret_key(value: str) -> bool:
     A key that only starts with ``django-insecure-`` is not: Django's
     ``startproject`` generates a unique one per project.
     """
-    return _SHIPPED_SECRET_KEY.fullmatch(value) is not None
+    return _SHIPPED_SECRET_KEY.fullmatch(value.strip()) is not None
 
 
-def _refuse_shipped(name: str, value: str) -> None:
-    from django.core.exceptions import ImproperlyConfigured
+def _require_provided_jwt_key() -> None:
+    """The core settings leave ``JWT_SECRET_KEY`` empty when the selected
+    provider has none; that is fine only if JWTs are signed with RSA keys."""
+    from django.conf import settings
 
-    if is_shipped_secret_key(value):
-        raise ImproperlyConfigured(
-            f"{name} is the placeholder shipped with the framework. "
-            "Set a real, randomly generated secret key."
-        )
+    from stapel_core import secrets
+
+    if getattr(settings, "JWT_SECRET_KEY", None) != "":
+        return
+    if getattr(settings, "JWT_ALGORITHM", "HS256") == "RS256":
+        return
+    provider = type(secrets._resolve_provider())
+    if provider is not secrets.EnvSecretProvider:
+        raise secrets.SecretUnavailable("JWT_SECRET_KEY", provider.__name__)
 
 
 def verify_signing_keys() -> None:
     """Refuse to start on a signing key that is empty or shipped.
 
+    A selected secrets provider must have ``JWT_SECRET_KEY`` when JWTs are
+    signed with HMAC, at any stage.
+
     ``SECRET_KEY`` must be set and must not be one of
-    :data:`SHIPPED_SECRET_KEYS`; neither may the key that signs JWTs when they
-    are signed with HMAC. Weak or shared keys are logged. Called from
+    :data:`SHIPPED_SECRET_KEYS`. Logged only: a weak ``SECRET_KEY``, a shipped
+    or shared key signing JWTs, a public ``SECRET_KEY_FALLBACKS`` entry.
+    Called from
     ``CommonDjangoConfig.ready()``: WSGI/ASGI servers do not run system
     checks. Only ``DEBUG`` and the declared prototype stage
     (``STAPEL_POSTURE``) are exempt; ``STAPEL_PRODGUARD`` is not consulted.
@@ -190,29 +201,52 @@ def verify_signing_keys() -> None:
     from stapel_core.django import presets
     from stapel_core.django.jwt.utils import hmac_signing_key
 
+    _require_provided_jwt_key()
     if settings.DEBUG or presets.stage() == "prototype":
         return
     try:
         secret = str(getattr(settings, "SECRET_KEY", "") or "")
     except ImproperlyConfigured:  # Django raises on reading an empty key
         secret = ""
-    if not secret:
+    build_step = (
+        "A build step that only needs settings to load can pass a throwaway "
+        "random SECRET_KEY."
+    )
+    if not secret.strip():
         raise ImproperlyConfigured(
-            "SECRET_KEY is empty. Set a randomly generated secret key."
+            f"SECRET_KEY is empty. Set a randomly generated secret key. {build_step}"
         )
-    _refuse_shipped("SECRET_KEY", secret)
+    if is_shipped_secret_key(secret):
+        raise ImproperlyConfigured(
+            "SECRET_KEY is the placeholder shipped with the framework. Set a "
+            f"real, randomly generated secret key. {build_step}"
+        )
     if secret.startswith("django-insecure-") or len(secret) < MIN_SECRET_LENGTH:
         logger.warning(
             "SECRET_KEY is a development key or shorter than %d characters. "
             "Set a randomly generated secret key for this deployment.",
             MIN_SECRET_LENGTH,
         )
+    fallbacks = [str(key or "") for key in getattr(settings, "SECRET_KEY_FALLBACKS", ())]
+    if any(not key.strip() or is_shipped_secret_key(key) for key in fallbacks):
+        logger.warning(
+            "SECRET_KEY_FALLBACKS has an entry that is empty or a placeholder "
+            "shipped with the framework; signatures made with it are accepted. "
+            "Remove it."
+        )
 
     jwt_key = hmac_signing_key()
     if jwt_key is None:
         return
-    _refuse_shipped("JWT_SECRET_KEY", str(jwt_key))
-    if str(jwt_key) == secret:
+    if is_shipped_secret_key(str(jwt_key)):
+        logger.warning(
+            "The key that signs JWTs is a value shipped with the framework. When "
+            "JWT_SECRET_KEY is not set, it is derived from the SECRET_KEY the "
+            "core settings saw when they were imported. Set JWT_SECRET_KEY "
+            "(environment, provider, or in settings); a later release will "
+            "refuse to start."
+        )
+    elif str(jwt_key) == secret:
         logger.warning(
             "JWTs are signed with SECRET_KEY. Set JWT_SECRET_KEY to a key of "
             "its own, so that the two can be rotated separately."

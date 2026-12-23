@@ -12,8 +12,8 @@
    intended. If the values differ from the ones in use, sessions, signed links
    and cookies, password-reset tokens, JWTs signed with the shared key and
    everything else signed with the old key stop validating.
-   **The provider must hold both keys**, `JWT_SECRET_KEY` only when JWTs are not
-   signed with RSA keys: a missing one stops the start with `SecretUnavailable`,
+   **The provider must hold both keys**, `JWT_SECRET_KEY` only when the final
+   `JWT_ALGORITHM` is not `RS256`: a missing one stops the start with `SecretUnavailable`,
    naming the key. No default and no environment value stands in for it.
    A `STAPEL_SECRETS` dict below the star-import does not affect these two keys;
    it applies to secrets read after it, at runtime included. The environment
@@ -33,31 +33,37 @@
    after the read is only logged. A value written differently in a later layer
    counts as different: a tuple for a list, a `Path` for a string, `"5"` for
    `5`, a class for its import string, a lambda defined again.
-3. **Startup is refused on an empty or shipped signing key.** Outside `DEBUG`
+3. **Startup is refused on an empty or shipped `SECRET_KEY`.** Outside `DEBUG`
    and the prototype stage of `STAPEL_POSTURE`, `SECRET_KEY` must be set and
-   must not be a value stapel-core or stapel-tools ships. The same holds for the
-   key that signs HS256 JWTs (`JWT_SECRET_KEY`, else `SECRET_KEY`) being a
-   shipped value. Set a randomly generated key; there is no other switch.
-   A settings module that assigns `SECRET_KEY` below the star-import of the core
-   settings must assign `JWT_SECRET_KEY` as well, or set both in the environment
-   or the provider: the core settings derive the second from the first when they
-   are imported. The refusal includes `manage.py` commands run while building an
-   image. Logged and not refused: a `SECRET_KEY` that starts with
-   `django-insecure-` or is shorter than 50 characters, and JWTs signed with
-   `SECRET_KEY` itself.
+   must not be a value stapel-core or stapel-tools ships. Set a randomly
+   generated key; there is no other switch. The refusal includes `manage.py`
+   commands run while building an image; a build step that only needs settings
+   to load can pass a throwaway random `SECRET_KEY`.
+   Logged and not refused:
+   - the key that signs HS256 JWTs (`JWT_SECRET_KEY`, else `SECRET_KEY`) is a
+     shipped value. This will be refused in a later release. If a settings
+     module assigns `SECRET_KEY` below the star-import of the core settings,
+     assign `JWT_SECRET_KEY` as well, or set both in the environment or the
+     provider: the core settings derive the second from the first when they are
+     imported;
+   - JWTs are signed with `SECRET_KEY` itself;
+   - `SECRET_KEY` starts with `django-insecure-` or is shorter than 50
+     characters;
+   - `SECRET_KEY_FALLBACKS` has an empty or shipped entry.
 
 ### Known limits
 
 - A settings package whose `__init__.py` imports `base`, with the settings
   module a separate file in it, is warned about when a library setting is read
-  meanwhile, and not refused. Leave that `__init__.py` empty.
+  meanwhile, and not refused. When `base` star-imports the core settings there
+  is no warning either. Leave that `__init__.py` empty.
 - A settings layer in another top-level package than the settings module is not
   read early: a key it sets reads as the environment value or the default until
   the settings are final.
 - The star-import of the core settings imports Django REST framework, which
-  reads `django.conf.settings` while they load. The core app gives DRF the final
-  values at startup; other code that reads `django.conf.settings` directly in a
-  settings module sees only the names defined so far.
+  reads `django.conf.settings` while they load; code that reads
+  `django.conf.settings` directly in a settings module sees only the names
+  defined so far.
 - Settings computed by properties of a class (django-configurations) are not
   seen by an early read.
 - `get_config` and `resolve_settings_value` called while the settings load

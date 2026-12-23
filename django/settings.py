@@ -553,7 +553,7 @@ AUTH_USER_MODEL = 'users.User'
 # django.setup() (see stapel_core.secrets).
 # The literal below is for development: it stands in only for the environment
 # provider; any other provider must have the key.
-from stapel_core.secrets import get_secret, get_signing_secret  # noqa: E402
+from stapel_core.secrets import SecretUnavailable, get_signing_secret  # noqa: E402
 SECRET_KEY = get_signing_secret('SECRET_KEY', 'django-insecure-auth-service-change-this-in-production')
 
 # =============================================================================
@@ -636,11 +636,13 @@ _has_rsa_keys = bool(_jwt_private_key_b64 or _jwt_public_key_b64)
 JWT_ALGORITHM = os.getenv('JWT_ALGORITHM', 'RS256' if _has_rsa_keys else 'HS256')
 # Same secret-provider seam as SECRET_KEY (default env provider = os.getenv);
 # defaults to SECRET_KEY when the environment supplies none. Another provider
-# must have it, unless JWTs are signed with RSA keys and it is unused.
-if JWT_ALGORITHM == 'RS256':
-    JWT_SECRET_KEY = get_secret('JWT_SECRET_KEY', SECRET_KEY)
-else:
+# must have it, unless JWTs are signed with RSA keys: only the final
+# JWT_ALGORITHM tells, so the core app refuses an empty key at startup
+# (prodguard.verify_signing_keys).
+try:
     JWT_SECRET_KEY = get_signing_secret('JWT_SECRET_KEY', SECRET_KEY)
+except SecretUnavailable:
+    JWT_SECRET_KEY = ''
 
 # RSA keys for RS256 (base64 encoded PEM format)
 JWT_PRIVATE_KEY = base64.b64decode(_jwt_private_key_b64).decode('utf-8') if _jwt_private_key_b64 else ''

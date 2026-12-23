@@ -274,7 +274,7 @@ def get_signing_secret(name: str, development_default: str) -> str:
     :class:`SecretUnavailable`, not a default.
     """
     provider = _resolve_provider()
-    if isinstance(provider, EnvSecretProvider):
+    if type(provider) is EnvSecretProvider:  # a subclass is a provider of its own
         return get_secret(name, development_default)  # type: ignore[return-value]
     value = get_secret(name)
     if value is None:

@@ -304,7 +304,8 @@ asked. After that step reads are cached as usual, without looking at the stack.
 Without the core app in `INSTALLED_APPS` the end of `django.setup()` counts
 instead, and nothing is compared.
 A settings package whose `__init__.py` imports a layer is warned about, not
-refused: leave that file empty.
+refused, and not even warned about when that layer star-imports the core
+settings: leave that file empty.
 `STAPEL_CORE["EARLY_SETTINGS_READ"] = "warn"` logs both instead. Settings
 layers are recognised by the top-level package they share with the settings
 module. Code that needs one setting at that stage uses `host_setting(name,
@@ -1750,7 +1751,8 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
   resolves `SECRET_KEY`/`JWT_SECRET_KEY` through `get_signing_secret`: its
   development default stands in only for the environment provider, any other
   provider must hold the key or the start fails with `SecretUnavailable`
-  (`JWT_SECRET_KEY` is not required in RS256 mode). At startup the bootstrap
+  (for `JWT_SECRET_KEY` at startup, and only when the final `JWT_ALGORITHM` is
+  not `RS256`). At startup the bootstrap
   provider and its cached values are dropped; from then on
   `STAPEL_SECRETS["PROVIDER"]` applies when set, else the env var.
 - **Cache/rotation.** Values are memoized for `CACHE_TTL`; `invalidate_secret()`
@@ -1769,10 +1771,12 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
 - **prodguard, at startup.** `verify_signing_keys()` runs from
   `CommonDjangoConfig.ready()`, so WSGI/ASGI servers run it too. Outside
   `DEBUG` and the prototype stage of `STAPEL_POSTURE` it raises
-  `ImproperlyConfigured` for an empty `SECRET_KEY`, and for a `SECRET_KEY` or
-  HS256 signing key listed in `SHIPPED_SECRET_KEYS`. `STAPEL_PRODGUARD` does not
-  switch it off. A `django-insecure-` or short `SECRET_KEY`, and JWTs signed
-  with `SECRET_KEY`, are logged. In RS256 mode only `SECRET_KEY` is looked at.
+  `ImproperlyConfigured` for a `SECRET_KEY` that is empty or listed in
+  `SHIPPED_SECRET_KEYS`. `STAPEL_PRODGUARD` does not switch it off. Logged
+  only: a listed HS256 signing key (to be refused in a later release), JWTs
+  signed with `SECRET_KEY`, a `django-insecure-` or short `SECRET_KEY`, an empty
+  or listed entry in `SECRET_KEY_FALLBACKS`. In RS256 mode the JWT key is not
+  looked at.
 - **prodguard, automatic.** The two functions above are also a system check
   (`stapel_prodguard`, E001/E002), registered from `CommonDjangoConfig.ready()`
   and on the boot-gate roster. They were opt-in for years — imported only by
