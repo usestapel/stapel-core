@@ -2,6 +2,84 @@
 
 ## [Unreleased]
 
+### Upgrade
+
+- **`is_anonymous` and `auth_type` are no longer overwritten by every token.**
+  Where `JWT_CREATE_USERS_FROM_TOKEN` is not `True` (the issuer, a monolith),
+  a token does not write them at all. In a service that holds copies, a token
+  can record that a guest has signed up, and cannot make a guest of a
+  registered account.
+- **An event handler that applies `user.created` / `user.updated` through
+  `get_or_create_user_from_jwt()` should pass `source="event"`.** Without it
+  the token rule applies: the event still records a sign-up and still settles
+  a copy whose status is not known, but cannot turn a registered copy back
+  into a guest. stapel-auth up to 0.57.2 does not pass it and works with this
+  release under that rule. An older core does not accept the argument, so a
+  release that passes it needs this one as its minimum.
+- **A copy created without a guest flag now has an empty `auth_type`**, not
+  `"email"`, until the first token or event that states it. Code that reads
+  `auth_type` in a service with copies has to accept the empty value; the admin
+  form asks for one when such a copy is saved by hand. There is no migration.
+- The default username of a copy whose event has none is `user_` and 16 hex
+  digits of its id, instead of 12. Existing names do not change.
+- **Cost.** No additional query. A request whose token disagrees with a
+  registered row no longer writes: 1 query instead of 4. A copy created
+  without the flag is written once when the flag first arrives.
+
+### Added
+
+- `stapel_core.django.users.guest_status(user)`: `True` for a guest, `False`
+  for a registered account, `None` when this service has not been told. It
+  reads the instance only.
+- `get_or_create_user_from_jwt(..., source="token" | "event")`.
+
+### Fixed
+
+- A token issued before a guest signed up no longer returns the account to
+  guest status, at the issuer or in a copy, and no `user.updated` follows from
+  such a request.
+- A copy created from an event without the guest flag is no longer recorded as
+  a registered account on that ground. `is_anonymous: null` counts as absent,
+  and `auth_type: "anonymous"` without the flag creates a guest.
+
+### What a host has to do
+
+In this order:
+
+1. Upgrade stapel-core at the issuer first, then in the services that hold
+   copies. Until the issuer runs this release, a repaired row can be changed
+   back by a token issued before the sign-up. The version of stapel-auth does
+   not matter for this step.
+2. At the issuer, count the accounts that are marked as guests and have
+   evidence of a sign-up:
+
+   ```python
+   from django.db.models import Q
+
+   User.objects.filter(is_active=True, is_anonymous=True).filter(
+       Q(is_email_verified=True) | Q(is_phone_verified=True)
+       | Q(oauth_id__gt="") | Q(password__regex=r"^[^!]")
+   ).count()
+   ```
+
+   Look at a sample before changing anything: an address or a number that is
+   present but not verified is not evidence.
+3. Repair each of them with `save()`, not `update()`: set
+   `is_anonymous = False` and the `auth_type` that matches the evidence.
+   `save()` publishes `user.updated`, and that corrects the copies.
+4. Then announce the accounts whose copies may differ for another reason (a
+   `save()` per account at the issuer). A copy whose status is unknown takes
+   the answer in either direction. A copy that wrongly reads "registered" and
+   is not recognised as unknown becomes a guest only through a handler that
+   passes `source="event"`, so do this step after the stapel-auth release that
+   does.
+5. In every limit on money, quota or access, replace the test of
+   `user.is_anonymous` with `guest_status(user) is not False`, background jobs
+   and event handlers included.
+6. In every handler that calls `ensure_shadow_user()`, pass the event's payload
+   with `is_anonymous` in it. If the event does not carry the flag, add it at
+   the publisher.
+
 ## [0.107.4] — 2026-12-23
 
 ### Upgrade

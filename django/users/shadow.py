@@ -76,6 +76,8 @@ from typing import Any, Mapping, Optional
 
 from django.db import IntegrityError, transaction
 
+from .guest import AUTH_TYPE_GUEST, AUTH_TYPE_UNKNOWN, stated_guest
+
 logger = logging.getLogger(__name__)
 
 #: Claims an event may never speak for. See the module docstring.
@@ -150,16 +152,19 @@ def _create_users_from_token() -> bool:
     return _flag()
 
 
-def _deterministic_username(uid: str, *, anonymous: bool) -> str:
+def _deterministic_username(uid: str, *, guest: bool) -> str:
     """The default username for a payload that carries none.
 
     Derived from the id, not from ``uuid4()``, so that two retries of the
     same event propose the same name and the call is replayable. The ``anon_``
-    prefix is the one ``User.create_anonymous`` uses. When this name is taken
-    by another row, the reserved :func:`shadow_reserved_username` is used.
+    prefix is the one ``User.create_anonymous`` uses. ``user_`` takes 16 hex
+    digits, not the 12 of versions before 0.107.5: by those 12
+    :func:`~.guest.guest_status` recognises a copy one of them created. When
+    the name is taken by another row, the reserved
+    :func:`shadow_reserved_username` is used.
     """
-    suffix = uuid.UUID(uid).hex[:12] if _is_uuid(uid) else str(uid)[:12]
-    return f"{'anon' if anonymous else 'user'}_{suffix}"
+    digits = uuid.UUID(uid).hex if _is_uuid(uid) else str(uid)
+    return f"anon_{digits[:12]}" if guest else f"user_{digits[:16]}"
 
 
 def shadow_reserved_username(uid) -> str:
@@ -426,7 +431,9 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
     """INSERT the shadow row for *uid*, or return the row already under it.
 
     *identity* may carry ``email``, ``username``, ``phone``, ``auth_type`` and
-    ``is_anonymous``; every other key is ignored. The row is inserted with
+    ``is_anonymous``; every other key is ignored. When it says nothing about
+    the account being a guest, ``auth_type`` is stored empty and
+    :func:`~stapel_core.django.users.guest.guest_status` is ``None``. The row is inserted with
     ``is_staff``, ``is_superuser`` and ``staff_roles`` cleared, no groups, no
     permissions and an unusable password, whatever *identity* says.
 
@@ -470,8 +477,13 @@ def create_shadow_row(uid: str, identity: Mapping[str, Any]):
         value = identity.get(field)
         if value:
             fields[field] = value
-    if "is_anonymous" in identity:
-        fields["is_anonymous"] = bool(identity["is_anonymous"])
+    guest = stated_guest(identity)
+    if guest is not None:
+        fields["is_anonymous"] = guest
+        if guest:
+            fields.setdefault("auth_type", AUTH_TYPE_GUEST)
+    elif hasattr(User, "auth_type"):
+        fields["auth_type"] = AUTH_TYPE_UNKNOWN
     if fields.get("email") and hasattr(manager, "normalize_email"):
         fields["email"] = manager.normalize_email(fields["email"])
     if fields.get("username"):
@@ -557,8 +569,13 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
     all — is ignored on purpose. An anonymous account's ``email`` is forced
     to ``NULL`` rather than an empty string, because the column is unique and
     two guests would collide on ``""``; its username defaults to
-    ``anon_<id hex12>`` (``user_<id hex12>`` otherwise), and to the reserved
+    ``anon_<id hex12>`` (``user_<id hex16>`` otherwise), and to the reserved
     ``shadow_<id hex>`` when that default is held by another row.
+
+    Pass ``is_anonymous`` whenever the event carries it. Without it the copy's
+    :func:`~stapel_core.django.users.guest.guest_status` is ``None``, and a
+    limit treats it as a guest until the account's first token or projection
+    event.
 
     Returns the ``User``, or ``None`` when there is genuinely nobody:
 
@@ -652,15 +669,15 @@ def ensure_shadow_user(user_id, payload: Optional[Mapping[str, Any]] = None):
         if value:
             identity[field] = value
 
-    anonymous = bool(data.get("is_anonymous"))
-    if "is_anonymous" in data:
-        identity["is_anonymous"] = anonymous
-    if anonymous:
+    guest = stated_guest(data)
+    if guest is not None:
+        identity["is_anonymous"] = guest
+    if guest:
         # A guest has no email anchor. The column is unique, so "" would make
         # the second guest collide with the first.
         identity.pop("email", None)
-        identity.setdefault("auth_type", "anonymous")
-    identity.setdefault("username", _deterministic_username(uid, anonymous=anonymous))
+        identity.setdefault("auth_type", AUTH_TYPE_GUEST)
+    identity.setdefault("username", _deterministic_username(uid, guest=bool(guest)))
 
     if shadow_refusal_cached("event", uid, identity):
         _count_identity_conflict(shadow_identity_conflict_mode(), "refused_cached")

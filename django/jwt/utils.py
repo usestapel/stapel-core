@@ -376,11 +376,15 @@ def serialize_user_to_jwt_data(user) -> Dict[str, Any]:
         "is_active": user.is_active,
     }
 
-    # Add optional fields if they exist on the user model
-    if hasattr(user, "is_anonymous"):
-        data["is_anonymous"] = user.is_anonymous
-    if hasattr(user, "auth_type"):
-        data["auth_type"] = user.auth_type
+    # Add optional fields if they exist on the user model. A copy that was
+    # never told whether the account is a guest does not claim that it is not.
+    from stapel_core.django.users.guest import AUTH_TYPE_UNKNOWN
+
+    if getattr(user, "auth_type", None) != AUTH_TYPE_UNKNOWN or getattr(user, "is_anonymous", False):
+        if hasattr(user, "is_anonymous"):
+            data["is_anonymous"] = user.is_anonymous
+        if hasattr(user, "auth_type"):
+            data["auth_type"] = user.auth_type
     if hasattr(user, "phone") and user.phone:
         data["phone"] = user.phone
 
@@ -439,14 +443,78 @@ def _lock_token_insert(User, pk, using: str) -> None:
         raise _ShadowRowPresent(f"shadow row for {pk} is already present")
 
 
+#: Who speaks through :func:`get_or_create_user_from_jwt`. A token says what was
+#: true when it was issued; an event is the issuer's statement.
+IDENTITY_SOURCE_TOKEN = "token"
+IDENTITY_SOURCE_EVENT = "event"
+
+
 def _apply_jwt_fields(user, user_data: Dict[str, Any], phone=None):
-    """Apply optional JWT fields (is_anonymous, auth_type, phone) to user."""
-    if hasattr(user, "is_anonymous") and "is_anonymous" in user_data:
-        user.is_anonymous = user_data["is_anonymous"]
-    if hasattr(user, "auth_type") and "auth_type" in user_data:
-        user.auth_type = user_data["auth_type"]
+    """Apply optional JWT fields (is_anonymous, auth_type, phone) to a NEW
+    row. Claims that do not say whether the account is a guest leave
+    ``auth_type`` empty, not the model default."""
+    from stapel_core.django.users.guest import AUTH_TYPE_UNKNOWN, stated_guest
+
+    if stated_guest(user_data) is None:
+        if hasattr(user, "auth_type"):
+            user.auth_type = AUTH_TYPE_UNKNOWN
+    else:
+        for name, value in _guest_fields(user, user_data).items():
+            if getattr(user, name) != value:
+                setattr(user, name, value)
     if phone and hasattr(user, "phone"):
         user.phone = phone
+
+
+def _guest_fields(user, user_data: Dict[str, Any]) -> Dict[str, Any]:
+    """``is_anonymous`` and ``auth_type`` as *user_data* states them, for a
+    row that is to follow it. Empty when it states neither."""
+    from stapel_core.django.users.guest import (
+        AUTH_TYPE_GUEST,
+        AUTH_TYPE_UNKNOWN,
+        stated_guest,
+    )
+
+    guest = stated_guest(user_data)
+    if guest is None:
+        return {}
+    fields = {}
+    if hasattr(user, "is_anonymous"):
+        fields["is_anonymous"] = guest
+    if hasattr(user, "auth_type"):
+        if user_data.get("auth_type"):
+            fields["auth_type"] = user_data["auth_type"]
+        elif guest:
+            fields["auth_type"] = AUTH_TYPE_GUEST
+        elif user.auth_type == AUTH_TYPE_UNKNOWN:
+            # Known now, though not how the account signs in: the default.
+            fields["auth_type"] = user._meta.get_field("auth_type").get_default()
+    return fields
+
+
+def _sync_guest_fields(user, user_data: Dict[str, Any], source: str) -> list[str]:
+    """Bring ``is_anonymous`` and ``auth_type`` of an existing row in line with
+    *user_data*, as far as *source* may. Returns the changed columns.
+
+    An event is applied as sent. A token is applied only to a copy (consumer
+    mode), and there it never makes a guest of a registered account: a guest's
+    token outlives the sign-up. A copy whose status is not known yet takes
+    whatever comes first.
+    """
+    from stapel_core.django.users.guest import AUTH_TYPE_GUEST, guest_status
+
+    fields = _guest_fields(user, user_data)
+    if source == IDENTITY_SOURCE_TOKEN and fields:
+        if not _create_users_from_token():
+            return []
+        if guest_status(user) is False and (
+            fields.get("is_anonymous") or fields.get("auth_type") == AUTH_TYPE_GUEST
+        ):
+            return []
+    changed = [name for name, value in fields.items() if getattr(user, name) != value]
+    for name in changed:
+        setattr(user, name, fields[name])
+    return changed
 
 
 def _ensure_user_in_staff_group(user) -> bool:
@@ -495,7 +563,12 @@ def shadow_rekey(uid):
         yield
 
 
-def get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None):
+def get_or_create_user_from_jwt(
+    user_data: Dict[str, Any],
+    reasons: list = None,
+    *,
+    source: str = IDENTITY_SOURCE_TOKEN,
+):
     """
     Get or create the Django user a validated token speaks for.
 
@@ -540,10 +613,18 @@ def get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None)
     see :func:`resolve_jwt_user`. Every existing caller passes nothing and is
     unaffected, which is the point: the four authentication paths that share
     this seam did not move.
+
+    *source* says who speaks. ``"token"`` (the default): claims of a bearer
+    token, which cannot turn a registered account into a guest, and at the
+    issuer do not touch ``is_anonymous`` or ``auth_type`` at all. ``"event"``:
+    a payload the issuer published; a projection handler passes it, and both
+    fields are applied in either direction.
     """
+    if source not in (IDENTITY_SOURCE_TOKEN, IDENTITY_SOURCE_EVENT):
+        raise ValueError(f"unknown identity source {source!r}")
     if reasons is None:
         reasons = []
-    return _resolve_jwt_user(user_data, reasons)
+    return _resolve_jwt_user(user_data, reasons, source)
 
 
 def resolve_jwt_user(user_data: Dict[str, Any]):
@@ -573,7 +654,9 @@ def resolve_jwt_user(user_data: Dict[str, Any]):
     return None, (reasons[0] if reasons else "user could not be resolved")
 
 
-def _resolve_jwt_user(user_data: Dict[str, Any], reasons: list):
+def _resolve_jwt_user(
+    user_data: Dict[str, Any], reasons: list, source: str = IDENTITY_SOURCE_TOKEN
+):
     """The body of the two functions above. *reasons* collects the refusal."""
     from .guard import account_refusal, row_refusal
 
@@ -590,7 +673,7 @@ def _resolve_jwt_user(user_data: Dict[str, Any], reasons: list):
         reasons.append(refusal)
         return None
 
-    user = _get_or_create_user_from_jwt(user_data, reasons)
+    user = _get_or_create_user_from_jwt(user_data, reasons, source)
 
     refusal = row_refusal(user) if user is not None else None
     if refusal:
@@ -614,7 +697,9 @@ def _resolve_jwt_user(user_data: Dict[str, Any], reasons: list):
     return user
 
 
-def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
+def _sync_user_from_jwt(
+    user, user_data: Dict[str, Any], source: str = IDENTITY_SOURCE_TOKEN
+):
     """Replay the validated claims onto a user row that already exists.
 
     One writer for the sync, reached two ways: the ordinary second request,
@@ -686,15 +771,7 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
         user.email = jwt_email
         changed.append("email")
 
-    # Sync is_anonymous, auth_type, phone from JWT
-    if hasattr(user, "is_anonymous") and "is_anonymous" in user_data:
-        if user.is_anonymous != user_data["is_anonymous"]:
-            user.is_anonymous = user_data["is_anonymous"]
-            changed.append("is_anonymous")
-    if hasattr(user, "auth_type") and "auth_type" in user_data:
-        if user.auth_type != user_data["auth_type"]:
-            user.auth_type = user_data["auth_type"]
-            changed.append("auth_type")
+    changed += _sync_guest_fields(user, user_data, source)
     jwt_phone = user_data.get("phone") or None
     if jwt_phone and hasattr(user, "phone"):
         # Compared in the form the model stores, so an unchanged number
@@ -840,7 +917,10 @@ def _sync_keeping_local_identity(user, user_data: Dict[str, Any], changed=()) ->
         )
 
 
-def _refuse_unless_present(User, pk, user_data, held, *, mode, reserved_holder=None):
+def _refuse_unless_present(
+    User, pk, user_data, held, *, mode, reserved_holder=None,
+    source=IDENTITY_SOURCE_TOKEN,
+):
     """Refuse the token, unless its row exists by now.
 
     The row is re-read first: a concurrent writer (an event handler, a
@@ -854,7 +934,7 @@ def _refuse_unless_present(User, pk, user_data, held, *, mode, reserved_holder=N
 
     raced = User.objects.filter(pk=pk).first()
     if raced is not None:
-        return _sync_user_from_jwt(raced, user_data)
+        return _sync_user_from_jwt(raced, user_data, source)
     fields = list(held) + (["fallback username"] if reserved_holder is not None else [])
     other_ids = sorted(set(held.values()))
     logger.error(
@@ -913,7 +993,8 @@ def _insert_token_row(User, pk, user_data, *, email, username, phone):
 
 
 def _keep_both_on_identity_collision(
-    User, pk, user_data, collision, *, email, username, phone
+    User, pk, user_data, collision, *, email, username, phone,
+    source=IDENTITY_SOURCE_TOKEN,
 ):
     """``keep_both``: the other row is never deleted or modified.
 
@@ -934,14 +1015,16 @@ def _keep_both_on_identity_collision(
     identity = {"username": username, "email": email, "phone": phone}
     held = _holders(User, pk, identity, User.objects)
     if "username" not in held:
-        return _refuse_unless_present(User, pk, user_data, held, mode="keep_both")
+        return _refuse_unless_present(
+            User, pk, user_data, held, mode="keep_both", source=source
+        )
 
     fallback = shadow_reserved_username(pk)
     reserved_holder = _reserved_holder(User.objects, pk, fallback)
     if reserved_holder is not None:
         return _refuse_unless_present(
             User, pk, user_data, held, mode="keep_both",
-            reserved_holder=reserved_holder,
+            reserved_holder=reserved_holder, source=source,
         )
 
     try:
@@ -950,7 +1033,9 @@ def _keep_both_on_identity_collision(
         )
     except IntegrityError:
         held = _holders(User, pk, identity, User.objects)
-        return _refuse_unless_present(User, pk, user_data, held, mode="keep_both")
+        return _refuse_unless_present(
+            User, pk, user_data, held, mode="keep_both", source=source
+        )
 
     logger.warning(
         "shadow_identity_conflict user_id=%s mode=keep_both "
@@ -975,7 +1060,11 @@ def _keep_both_on_identity_collision(
 _IDENTITY_CONFLICT_HANDLERS = {"keep_both": _keep_both_on_identity_collision}
 
 
-def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None):
+def _get_or_create_user_from_jwt(
+    user_data: Dict[str, Any],
+    reasons: list = None,
+    source: str = IDENTITY_SOURCE_TOKEN,
+):
     """Core get-or-create logic for :func:`get_or_create_user_from_jwt`.
 
     The public wrapper stamps the transient ``staff_roles`` claim
@@ -997,7 +1086,7 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
         # Try to get existing user by PK
         user = User.objects.get(pk=pk)
 
-        return _sync_user_from_jwt(user, user_data)
+        return _sync_user_from_jwt(user, user_data, source)
 
     except User.DoesNotExist:
         # Check if we should create users from JWT
@@ -1151,7 +1240,7 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
                         "applying this token's claims to it",
                         pk,
                     )
-                    return _sync_user_from_jwt(raced, user_data)
+                    return _sync_user_from_jwt(raced, user_data, source)
 
                 # The collision was on an alternate unique key: another local
                 # id holds this token's username, email or phone. Every mode
@@ -1161,6 +1250,7 @@ def _get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None
                     return handler(
                         User, pk, user_data, collision,
                         email=email, username=username, phone=phone,
+                        source=source,
                     )
 
                 existing_user = None

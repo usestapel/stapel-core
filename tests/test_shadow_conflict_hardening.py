@@ -254,7 +254,7 @@ def test_token_and_event_on_one_id_with_a_held_username_postgres(outer_atomic):
                     not errors
                     and all(o is not None and str(o.pk) == str(uid) for o in out)
                     and row is not None
-                    and row.username in (_reserved(uid), f"user_{uid.hex[:12]}")
+                    and row.username in (_reserved(uid), f"user_{uid.hex[:16]}")
                     and kept.username == held and kept.is_staff
                     and row.is_superuser is False
                     and row.is_staff is shape.startswith("tok")
@@ -517,11 +517,11 @@ class TestAPhoneHeldByAnotherAccountOnTheTokenSeam:
 @pytest.mark.django_db
 @pytest.mark.usefixtures("consumer")
 class TestTheFallbackNameCannotBeSquatted:
-    """F6: ``user_<hex12>`` passes the username validator; the collision
+    """F6: ``user_<hex16>`` passes the username validator; the collision
     fallback is ``shadow_<full hex>``, which does not."""
 
     def _squat(self, uid):
-        return _holder(username=f"user_{uuid.UUID(uid).hex[:12]}",
+        return _holder(username=f"user_{uuid.UUID(uid).hex[:16]}",
                        email="squatter@example.com")
 
     def test_the_event_path_without_a_username(self):
@@ -553,10 +553,10 @@ class TestTheFallbackNameCannotBeSquatted:
             _claims(uid, "anon_shared", email="", is_anonymous=True))
         assert user.username == _reserved(uid)
 
-    def test_a_default_name_without_a_collision_is_unchanged(self):
+    def test_a_default_name_without_a_collision(self):
         uid = str(uuid.uuid4())
         user = ensure_shadow_user(uid, {})
-        assert user.username == f"user_{uuid.UUID(uid).hex[:12]}"
+        assert user.username == f"user_{uuid.UUID(uid).hex[:16]}"
 
 
 class TestTheValidatorReservesTheNamespace:

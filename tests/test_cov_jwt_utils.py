@@ -262,13 +262,16 @@ class TestGetOrCreateUserFromJWT:
 
     def test_existing_user_upgraded_from_jwt(self):
         User = get_user_model()
-        user = User.objects.create_user(username="ex1", email="old@example.com")
+        user = User.objects.create_user(
+            username="ex1", email="old@example.com",
+            is_anonymous=True, auth_type="anonymous",
+        )
         data = self._data(
             user_id=str(user.pk),
             email="new@example.com",
             is_staff=True,
             is_superuser=True,
-            is_anonymous=True,
+            is_anonymous=False,
             auth_type="phone",
             phone="+15551234567",
         )
@@ -277,7 +280,7 @@ class TestGetOrCreateUserFromJWT:
         result.refresh_from_db()
         assert result.is_staff is True
         assert result.is_superuser is True
-        assert result.is_anonymous is True
+        assert result.is_anonymous is False
         assert result.auth_type == "phone"
         assert result.phone == "+15551234567"
 

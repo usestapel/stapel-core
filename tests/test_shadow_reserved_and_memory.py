@@ -99,7 +99,7 @@ class TestAnotherIdsReservedName:
         # The squatters' tokens: one carries the victim's reserved name, the
         # other the victim's deterministic default name.
         get_or_create_user_from_jwt(_claims(uuid.uuid4(), _reserved(victim)))
-        get_or_create_user_from_jwt(_claims(uuid.uuid4(), f"user_{victim.hex[:12]}"))
+        get_or_create_user_from_jwt(_claims(uuid.uuid4(), f"user_{victim.hex[:16]}"))
 
         user = ensure_shadow_user(victim, {"email": "v@example.com"})
 
@@ -131,7 +131,7 @@ class TestAnotherIdsReservedName:
     def test_a_default_name_held_by_another_id_falls_to_the_reserved_name(self):
         """Already so before this change; pinned."""
         victim = uuid.uuid4()
-        _holder(f"user_{victim.hex[:12]}")
+        _holder(f"user_{victim.hex[:16]}")
         assert ensure_shadow_user(victim, {}).username == _reserved(victim)
         guest = uuid.uuid4()
         _holder(f"anon_{guest.hex[:12]}")

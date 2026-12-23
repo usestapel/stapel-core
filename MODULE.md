@@ -2646,6 +2646,63 @@ refused. A username held by another id gets the reserved name under
 reports that as `None`. The tombstone and deactivation gates run first, and in
 authoritative mode it returns `None`.
 
+**Who writes `is_anonymous` and `auth_type`** (`django/jwt/utils.py`,
+`_sync_guest_fields`, 0.107.5). A token repeats what was true when it was
+issued, and a guest's token outlives the guest's sign-up. An event is the
+issuer's own statement. The writer is the same for both, so the caller says
+which it is: `get_or_create_user_from_jwt(payload, source="event")` in a
+projection handler; the default is `"token"`.
+
+| Stored row | Stated | token, consumer mode | token, issuer mode | `source="event"` |
+|---|---|---|---|---|
+| guest | registered | written | not written | written |
+| registered | guest | not written | not written | written |
+| not known yet | either | written | not written | written |
+| any | neither field | not written | not written | not written |
+| inactive or erased | any | not written | not written | not written |
+
+Consumer mode is `JWT_CREATE_USERS_FROM_TOKEN = True`, issuer mode is anything
+else: the setting that already decides the staff columns. `is_anonymous`
+decides what is stated; without it `auth_type` does (`"anonymous"` is a
+guest); a null is an absent field. The other claims of the same token are
+applied as before. When nothing changes there is no `save()`.
+
+**Is this account a guest?** `stapel_core.django.users.guest_status(user)`
+answers `True`, `False`, or `None` when this service has not been told. The
+`is_anonymous` column cannot say the third: it is a boolean with the default
+`False`, so a copy created by an event that carries only an id reads
+"registered" there. **A limit (money, quota, access) asks
+`guest_status(user) is not False`, not the column: `None` is limited like a
+guest.** This does not limit a registered person in a request: the middleware,
+the DRF authentication and the channels middleware apply the token before any
+later middleware, permission, throttle, view or consumer runs. `None` is met by:
+
+- a background job or an event handler, before the account's first token or
+  `user.created` / `user.updated` event here;
+- a middleware installed before `JWTAuthMiddleware`, or a path that middleware
+  skips, when it loads the user itself;
+- a delegated token (`django/jwt/delegation.py`), which reads the row and
+  never writes it;
+- a token without `is_anonymous` and `auth_type` (none that core's serializer
+  makes from a known account).
+
+So pass the flag at creation: every caller of `ensure_shadow_user` hands over
+`is_anonymous` whenever its event carries it, and an event that makes other
+services create a copy should carry it.
+
+| Copy created | `is_anonymous` | `auth_type` | `guest_status` |
+|---|---|---|---|
+| with the flag, on any path | as stated | as stated; `"anonymous"` or the default when absent | `True` / `False` |
+| with `auth_type` alone | derived from it | as stated | `True` / `False` |
+| with neither, on any path | `False` | `""` | `None` |
+| before 0.107.5, by id alone | `False` | `"email"` | `None`, recognised by its shape |
+
+The empty `auth_type` is the marker; there is no migration. The first
+statement fills it. The last row of the table is recognised by the default
+username of its own id (`user_<hex12>`), `auth_type` `"email"`, no email and no
+phone. An older copy created with an email or a username but without the flag
+is not recognisable and reads `False`.
+
 **Operator notes (consumer mode).** (1) An account whose username another
 local row holds gets a second row named `shadow_<32 hex of its id>`; the
 other row is never touched. (2) An email or phone another row holds under a
@@ -2697,8 +2754,8 @@ failed UPDATE breaks that transaction, as it always did); the next request is a 
 hit whose sync keeps the row's phone (see "A sync that collides").
 
 **The reserved name.** `shadow_` followed by the 32 hex digits of the id. The
-deterministic default for a payload without a username stays `user_<hex12>`
-(`anon_<hex12>` for a guest); the reserved name is used only when that name,
+deterministic default for a payload without a username is `user_<hex16>`
+(`user_<hex12>` before 0.107.5; `anon_<hex12>` for a guest); the reserved name is used only when that name,
 or the payload's username, belongs to another row. `StapelUsernameValidator`
 refuses `shadow_<32 hex>` in any letter case, and a value whose NFKC form
 (what the user row stores) has that shape, so an issuer that validates
@@ -2709,7 +2766,7 @@ seam and the event path then treat a reserved-shape username that is not
 the caller's OWN reserved name as held (`reason=reserved_for_another_id`,
 `other_id=` the owning id) and create the row under the caller's own
 reserved name. No id can hold another id's reserved name locally, so its
-owner is never refused for it. `user_<hex12>`/`anon_<hex12>` are ordinary
+owner is never refused for it. `user_<hex16>`/`anon_<hex12>` are ordinary
 registrable names and are not treated this way; when a username-less
 event's default name belongs to another row, the reserved name is used.
 
