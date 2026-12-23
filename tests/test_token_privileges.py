@@ -14,7 +14,7 @@ from django.contrib.auth import get_user_model
 from django.db import connection, transaction
 from django.db.models.signals import post_save
 from django.test import Client, override_settings
-from django.test.utils import CaptureQueriesContext
+from django.test.utils import CaptureQueriesContext, isolate_apps
 
 from stapel_core.access.sources import claim_roles
 from stapel_core.core.revocation_store import revocation_cache
@@ -26,6 +26,7 @@ from stapel_core.django.jwt.privileges import (
 )
 from stapel_core.django.jwt.provider import jwt_provider
 from stapel_core.django.jwt.utils import get_or_create_user_from_jwt
+from stapel_core.django.users.models import AbstractStapelUser
 from tests.test_guest_flag_sync import serving
 from tests.test_inactive_identity import store_down
 
@@ -355,6 +356,81 @@ class TestTheRecord:
             assert (got is not None) is fail_open
             seen = privileges.current_claims(token)
         assert seen["is_staff"] is fail_open
+
+
+class TestAPrivilegeWithoutAColumn:
+    """A host user model may compute a privilege; the record holds its value."""
+
+    @pytest.fixture
+    def host(self):
+        """Build a user model over the same table and use it at the issuer."""
+        with isolate_apps("stapel_core.django.users"):
+            def build(**computed):
+                class Host(AbstractStapelUser):
+                    locals().update({k: property(v) for k, v in computed.items()})
+
+                    class Meta:
+                        app_label = "users"
+                        db_table = User._meta.db_table
+                        managed = False
+
+                post_save.connect(privileges._on_user_saved, sender=Host)
+                patcher = patch("django.contrib.auth.get_user_model", return_value=Host)
+                undo.extend([
+                    patcher.stop,
+                    lambda: post_save.disconnect(privileges._on_user_saved, sender=Host)])
+                patcher.start()
+                return Host
+
+            undo = []
+            yield build
+            for step in undo:
+                step()
+
+    @staticmethod
+    def names(user):
+        return [name for name in user.bio.split(",") if name]
+
+    def test_roles(self, issuer, host):
+        Host = host(staff_roles=self.names)
+        assert "staff_roles" not in {f.name for f in Host._meta.concrete_fields}
+        user = Host.objects.get(pk=account(is_staff=True, bio="editor,support").pk)
+        old = claims(user, T0)
+        assert old["staff_roles"] == ["editor", "support"]
+
+        issuer(user, T0 + 5, first_name="New")
+        assert revocation_cache().get(privileges._key(user.pk)) == {
+            "is_staff": True, "is_superuser": False,
+            "staff_roles": ["editor", "support"], "at": T0 + 5}
+        assert privileges.current_claims(old) == old
+        with override_settings(JWT_CREATE_USERS_FROM_TOKEN=False):
+            assert claim_roles(get_or_create_user_from_jwt(old)) == ["editor", "support"]
+
+        issuer(user, T0 + 6, bio="support")
+        assert privileges.current_claims(old)["staff_roles"] == ["support"]
+
+    def test_is_staff_next_to_an_is_superuser_column(self, issuer, host):
+        Host = host(is_staff=lambda user: "staff" in self.names(user))
+        columns = {f.name for f in Host._meta.concrete_fields}
+        assert "is_staff" not in columns and "is_superuser" in columns
+        user = Host.objects.get(pk=account(bio="staff", staff_roles=["editor"]).pk)
+        old = claims(user, T0)
+
+        issuer(user, T0 + 5, first_name="New")
+        assert privileges.current_claims(old) == old
+        assert (old["is_staff"], old["is_superuser"], old["staff_roles"]) == (
+            True, False, ["editor"])
+
+        issuer(user, T0 + 6, bio="")
+        lowered = privileges.current_claims(old)
+        assert (lowered["is_staff"], lowered["staff_roles"]) == (False, [])
+
+    def test_a_record_does_not_limit_what_it_does_not_name(self):
+        sent = dict(STAFF)
+        assert privileges.capped(sent, {}) == sent
+        assert privileges.capped(sent, {"is_staff": True, "is_superuser": False}) == {
+            **STAFF, "is_superuser": False}
+        assert privileges.capped(sent, {"is_staff": False, "is_superuser": False}) == NOBODY
 
 
 class TestEventsOnly:

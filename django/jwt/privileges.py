@@ -85,15 +85,19 @@ def asserts_privileges(claims: Mapping[str, Any]) -> bool:
 
 
 def capped(claims: Mapping[str, Any], held: Mapping[str, Any]) -> Dict[str, Any]:
-    """*claims* without the privileges that *held* does not have."""
+    """*claims* without the privileges that *held* does not have. A privilege
+    that *held* does not name is unknown there and stays as claimed."""
     result = dict(claims)
     for flag in ("is_staff", "is_superuser"):
-        result[flag] = bool(claims.get(flag)) and bool(held.get(flag))
+        result[flag] = bool(claims.get(flag)) and bool(held.get(flag, True))
     if "staff_roles" in claims:
         # Roles belong to staff: the issuer's serializer sends none otherwise.
         staff = result["is_staff"] or result["is_superuser"]
-        kept = {str(role) for role in held.get("staff_roles") or []} if staff else ()
-        result["staff_roles"] = [r for r in claims["staff_roles"] or [] if str(r) in kept]
+        roles = (claims["staff_roles"] or []) if staff else []
+        if "staff_roles" in held:
+            kept = {str(role) for role in held["staff_roles"] or []}
+            roles = [role for role in roles if str(role) in kept]
+        result["staff_roles"] = list(roles)
     return result
 
 
@@ -103,6 +107,19 @@ def capped_by_row(claims: Mapping[str, Any], user=None) -> Dict[str, Any]:
         name: getattr(user, name, None) for name in PRIVILEGE_FIELDS
     }
     return capped(claims, held)
+
+
+def _held_by(user) -> Dict[str, Any]:
+    """The privileges of *user*, read as ``serialize_user_to_jwt_data`` reads
+    them: a host model may expose one as a property instead of a column. One
+    the model does not have at all is left out."""
+    held: Dict[str, Any] = {
+        flag: bool(getattr(user, flag))
+        for flag in ("is_staff", "is_superuser") if hasattr(user, flag)
+    }
+    if hasattr(user, "staff_roles"):
+        held["staff_roles"] = [str(role) for role in user.staff_roles or []]
+    return held
 
 
 def current_claims(claims: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -150,15 +167,11 @@ def publish_privileges(uid) -> bool:
     from .deactivation import deactivation_ttl
 
     User = get_user_model()
-    columns = [f.name for f in User._meta.concrete_fields if f.name in PRIVILEGE_FIELDS]
     try:
-        held = (
-            User._base_manager.using(router.db_for_write(User))
-            .filter(pk=uid).values(*columns).first()
-        ) if columns else None
-        if held is None:
+        user = User._base_manager.using(router.db_for_write(User)).filter(pk=uid).first()
+        if user is None:
             return False
-        record = {**_NOTHING, **held, "at": int(time.time())}
+        record = {**_held_by(user), "at": int(time.time())}
         revocation_cache().set(_key(uid), record, deactivation_ttl())
     except Exception as exc:
         logger.error("Cannot publish the privileges of %s: %s", uid, exc)
