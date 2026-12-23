@@ -192,10 +192,11 @@ def test_a_healthy_host_that_uses_settings_early_has_no_e002(host):
     "from stapel_core.django.settings import get_common_templates\n",
     SWAGGER,
 ], ids=["star", "one name", "swagger helper"])
-def test_core_settings_without_the_core_app_is_an_error(host, helper):
-    result = host(helper + 'SECRET_KEY = "k" * 60\n' + body())
-    assert result.returncode != 0
-    assert "stapel_core.settings.E001" in result.stderr
+@pytest.mark.parametrize("command", ["check", "migrate"])
+def test_core_settings_without_the_core_app_is_a_warning(host, helper, command):
+    result = host(helper + 'SECRET_KEY = "k" * 60\n' + body(), command)
+    assert result.returncode == 0, result.stderr
+    assert "stapel_core.settings.W001" in result.stderr
     assert "stapel_core.django.apps.CommonDjangoConfig" in result.stderr
 
 
