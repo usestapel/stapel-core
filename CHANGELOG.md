@@ -97,7 +97,8 @@
   `STAPEL_SECRETS["PROVIDER"]`) were not honoured in projects that star-import
   the core settings; they are now.
 - The JWT configuration refuses every key shipped by stapel-core or
-  stapel-tools, not only the `django-insecure-` ones.
+  stapel-tools, not only the `django-insecure-` ones. `DEBUG` is exempt as
+  before; the prototype stage of `STAPEL_POSTURE` now is too.
 
 ## [0.107.0] — 2026-12-17
 

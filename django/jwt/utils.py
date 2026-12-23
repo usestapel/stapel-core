@@ -87,27 +87,16 @@ def load_jwt_config_from_settings():
         config_params["secret_key"] = ""  # Not used for RS256
     else:
         secret = hmac_signing_key()
-        # A well-known default secret means anyone can mint superuser tokens.
-        # Refuse to start outside DEBUG rather than run forgeable.
-        if not getattr(settings, "DEBUG", False) and (
-            not secret or secret.startswith("django-insecure-")
-        ):
-            from django.core.exceptions import ImproperlyConfigured
-
-            raise ImproperlyConfigured(
-                "JWT is configured for HS256 with a missing or default secret. "
-                "Set JWT_SECRET_KEY (or SECRET_KEY) to a strong value, or "
-                "provide JWT_PRIVATE_KEY/JWT_PUBLIC_KEY for RS256."
-            )
-        _refuse_shipped_key(str(secret))
+        _refuse_public_key(secret)
         config_params["secret_key"] = secret
 
     return JWTConfig(**config_params)
 
 
-def _refuse_shipped_key(secret: str) -> None:
-    """Refuse a listed key without the ``django-insecure-`` prefix too, with
-    the exemptions of ``prodguard.verify_signing_keys``."""
+def _refuse_public_key(secret) -> None:
+    """Refuse a missing or well-known HMAC key: with it anyone can mint
+    superuser tokens. ``DEBUG`` and the prototype stage are exempt, as in
+    ``prodguard.verify_signing_keys``."""
     from django.conf import settings
     from django.core.exceptions import ImproperlyConfigured
 
@@ -116,7 +105,13 @@ def _refuse_shipped_key(secret: str) -> None:
 
     if getattr(settings, "DEBUG", False) or presets.stage() == "prototype":
         return
-    if is_shipped_secret_key(secret):
+    if not secret or secret.startswith("django-insecure-"):
+        raise ImproperlyConfigured(
+            "JWT is configured for HS256 with a missing or default secret. "
+            "Set JWT_SECRET_KEY (or SECRET_KEY) to a strong value, or "
+            "provide JWT_PRIVATE_KEY/JWT_PUBLIC_KEY for RS256."
+        )
+    if is_shipped_secret_key(str(secret)):
         raise ImproperlyConfigured(
             "The key that signs JWTs is a value shipped with the framework. Set "
             "JWT_SECRET_KEY (environment, provider, or in settings)."
