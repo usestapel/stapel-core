@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.107.5] - 2026-12-24
 
 ### Upgrade
 
