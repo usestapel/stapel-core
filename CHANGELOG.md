@@ -1,5 +1,49 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **A library setting read while the host settings were loading no longer
+  sticks.** A helper called from a settings module (a beat-schedule factory,
+  say) read `AppSettings` while Django could only see the settings module as
+  far as it had executed. In a layered layout (`stand.py` importing `base.py`)
+  that module is still empty, so the read got the library default even when
+  `base.py` had set the key above the call, and the default was cached for the
+  life of the process. Such a read is now answered from the settings layers
+  being executed and is never cached. It also no longer makes Django build
+  `django.conf.settings` from a half-executed module.
+- **Startup fails when a caller acted on such a value and the final one
+  differs.** `ImproperlyConfigured`, naming the namespace, the key and the
+  call, never the values. `EarlySettingsReadWarning` names every call site that
+  reads settings this early.
+- **Startup fails when `django.conf.settings` lacks names its settings module
+  defines**, which happens when the module is imported directly and something
+  uses `django.conf.settings` before it finishes.
+- **`STAPEL_SECRETS_PROVIDER` and `STAPEL_SECRETS["PROVIDER"]` take effect in
+  projects that import `stapel_core.django.settings`.** The import resolves
+  `SECRET_KEY` while settings are loading, which ignored the bootstrap variable
+  and kept the environment provider for the life of the process, whatever
+  `STAPEL_SECRETS` said.
+
+### Upgrade
+
+1. A deployment stops starting (web, `manage.py`, celery worker and beat, the
+   outbox and consumer commands) if its settings modules call a library helper
+   that reads a key, and the key's final value differs from the one read: the
+   key is set below the call, or a later settings layer changes it. Pass the
+   value to the helper, or move the call to the end of the module
+   `DJANGO_SETTINGS_MODULE` names. Helpers reading keys the project does not
+   set are not affected.
+2. A process that imports the settings module directly and whose
+   `django.conf.settings` ended up incomplete also stops starting. Import
+   `django.conf.settings` instead.
+3. `STAPEL_CORE = {"EARLY_SETTINGS_READ": "warn"}` logs both and starts.
+4. Check `STAPEL_SECRETS_PROVIDER` and `STAPEL_SECRETS["PROVIDER"]` before
+   upgrading: a value that was silently ignored is now used, so `SECRET_KEY`
+   may come from a different source, and a changed key invalidates sessions
+   and signed data.
+
 ## [0.107.0] — 2026-12-17
 
 minor (0.107.0): additive — a new table (`stapel_eventstore.0002_eventidclaim`),

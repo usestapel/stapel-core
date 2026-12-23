@@ -19,7 +19,9 @@ Resolution order per key: ``settings.<NAMESPACE>`` dict → flat Django
 setting of the same name (legacy) → environment variable → default.
 Values listed in *import_strings* are resolved with import_string — the
 dotted-path escape hatch that makes behavior swappable without forking.
-Caches are invalidated on Django's setting_changed (tests).
+Caches are invalidated on Django's setting_changed (tests). A read made while
+the host's settings modules are still executing is never cached
+(``stapel_core.settings_loading``).
 
 **A name in *import_strings* is never read from the environment.** Such a
 name does not carry data, it names the CLASS the process imports and runs;
@@ -44,7 +46,8 @@ import re
 import weakref
 from typing import Any, Iterable
 
-_EMPTY = object()
+from .settings_loading import MISSING as _EMPTY
+from .settings_loading import SettingsCache, host_setting
 
 logger = logging.getLogger(__name__)
 
@@ -422,7 +425,7 @@ class AppSettings:
                 f"{namespace}: fail_closed names {sorted(not_bool)}, which "
                 "have no bool default"
             )
-        self._cache: dict[str, Any] = {}
+        self._cache: dict[str, Any] = SettingsCache(weakref.ref(self))
         # {key: (source, where, value)} for bool keys whose value in force is
         # not a boolean answer; filled where the value is coerced, cleared
         # with the cache.
@@ -755,12 +758,10 @@ class AppSettings:
     def _settings_source(self, key: str) -> tuple[str, Any] | None:
         """``(where, value)`` when the settings module sets *key*: the
         ``STAPEL_<MOD>`` dict first, then a flat Django setting."""
-        from django.conf import settings
-
-        overrides = getattr(settings, self.namespace, None) or {}
+        overrides = host_setting(self.namespace, None) or {}
         if key in overrides:
             return f"{self.namespace}[{key!r}]", overrides[key]
-        flat = getattr(settings, key, _EMPTY)
+        flat = host_setting(key)
         if flat is not _EMPTY:
             return key, flat
         return None

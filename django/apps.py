@@ -25,6 +25,19 @@ class CommonDjangoConfig(AppConfig):
         """
         from django.conf import settings
 
+        # Refuse to start when library settings were read, and acted on, before
+        # the host settings had their final values. Raised here and not as a
+        # system check: gunicorn and other WSGI/ASGI servers never run checks.
+        from stapel_core.conf import registered_settings
+        from stapel_core.settings_loading import verify_early_reads
+
+        verify_early_reads()
+        for app_settings in registered_settings():
+            app_settings.reload()
+        from stapel_core import secrets as _secrets
+
+        _secrets._reset_state()
+
         # System checks (registered on import; W-level, never block deploys).
         from stapel_core.netintel import checks as _netintel_checks  # noqa: F401
         # Security-namespace checks (stapel_core.security.checks): W-level

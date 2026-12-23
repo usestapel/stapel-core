@@ -280,6 +280,28 @@ closed the key, so it never tells an operator that a policy toggle names a
 class. A key reached through a namespace's own alias route (media's
 `STAPEL_MEDIA_BACKEND`) is correctly not reported: that variable IS read.
 
+**Calling library helpers from the settings module**
+(`stapel_core.settings_loading`). A helper meant to be called from a settings
+module takes explicit arguments and reads no settings. While settings modules
+execute, no read is reliable: a later line or a later layer may still change
+the value. `AppSettings` answers such a read from the settings layers executing
+at that moment (`base.py` under `stand.py`), then the environment, then the
+default. It never caches the answer, warns once per call site
+(`EarlySettingsReadWarning`, with the file and line), and records the read. When
+the core app becomes ready every record is compared with the final settings,
+and a difference raises `ImproperlyConfigured`, naming the namespace, the key
+and the call, never the values: the caller acted on a value the deployment does
+not have. The comparison uses the values as the host wrote them, so import
+strings and normalised keys do not count as differences. To fix it, pass the
+value explicitly, or make the call at the end of the module
+`DJANGO_SETTINGS_MODULE` names. The same step refuses to start when
+`django.conf.settings` lacks names its module defines (the module was imported
+directly and something used `django.conf.settings` before it finished).
+`STAPEL_CORE["EARLY_SETTINGS_READ"] = "warn"` logs both instead. Settings
+layers are recognised by the top-level package they share with the settings
+module. Code that needs one setting at that stage uses
+`host_setting(name, default)` instead of `django.conf.settings`.
+
 ### comm transports — `STAPEL_COMM` dict (`comm/config.py`)
 
 | Key | Default | What it customizes |
@@ -1717,7 +1739,9 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
 - **Bootstrap.** Prod settings resolve `SECRET_KEY` before `django.setup()`;
   the provider is then taken from the explicit `STAPEL_SECRETS_PROVIDER` env
   var (the generic `PROVIDER` key stays `no_env`). `django/settings.py`
-  resolves `SECRET_KEY`/`JWT_SECRET_KEY` through this seam.
+  resolves `SECRET_KEY`/`JWT_SECRET_KEY` through this seam. At startup the
+  bootstrap provider and its cached values are dropped, and
+  `STAPEL_SECRETS["PROVIDER"]` applies from then on.
 - **Cache/rotation.** Values are memoized for `CACHE_TTL`; `invalidate_secret()`
   forces an eager re-read (stapel-vault's rotation hook). Misses are never
   cached.

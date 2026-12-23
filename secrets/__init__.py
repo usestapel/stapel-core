@@ -56,6 +56,8 @@ import threading
 import time
 from typing import Protocol, runtime_checkable
 
+from stapel_core.settings_loading import host_setting, loading_layers
+
 #: Sentinel distinguishing "no default supplied" from ``default=None``.
 _UNSET = object()
 
@@ -141,7 +143,9 @@ def _reset_state(*, setting=None, **kwargs) -> None:
     """Drop the memoized provider and the value cache.
 
     Connected to Django's ``setting_changed`` (a config change starts fresh)
-    and callable directly from tests / stapel-vault on rotation.
+    and callable directly from tests / stapel-vault on rotation. The core app
+    calls it at startup, so a provider chosen while the settings were loading
+    gives way to ``STAPEL_SECRETS["PROVIDER"]``.
     """
     if setting is not None and setting != "STAPEL_SECRETS":
         # A STAPEL_SECRETS override, or a flat setting matching one of our
@@ -173,10 +177,18 @@ def _provider_spec() -> object:
     unconfigured Django.
 
     Prefers ``STAPEL_SECRETS["PROVIDER"]`` when settings are readable; during
-    settings bootstrap (Django not configured yet) falls back to the
+    settings bootstrap (Django not configured yet, or the settings modules
+    still executing and the key not set so far) falls back to the
     ``STAPEL_SECRETS_PROVIDER`` env var (a dotted path) and finally the env
     provider.
     """
+    if loading_layers() is not None:
+        declared = host_setting("STAPEL_SECRETS", None) or {}
+        return (
+            declared.get("PROVIDER")
+            or os.environ.get(BOOTSTRAP_PROVIDER_ENV)
+            or _DEFAULT_PROVIDER
+        )
     try:
         from .conf import secrets_settings
 
@@ -189,6 +201,8 @@ def _provider_spec() -> object:
 
 
 def _cache_ttl() -> float:
+    if loading_layers() is not None:
+        return float(_DEFAULT_CACHE_TTL)
     try:
         from .conf import secrets_settings
 

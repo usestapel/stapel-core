@@ -408,17 +408,20 @@ def resolve_settings_value(key: str, owner: Optional[str] = None) -> tuple[bool,
     dict first, then a flat setting of the same name. Never reads the
     environment. Unconfigured Django settings resolve to not-found.
     """
+    from stapel_core.settings_loading import MISSING, host_setting, loading_layers
+
     try:
         from django.conf import settings
-        if not settings.configured:
+        if not settings.configured and loading_layers() is None:
             return False, None
         namespace = settings_namespace(owner)
         if namespace:
-            mapping = getattr(settings, namespace, None)
+            mapping = host_setting(namespace, None)
             if isinstance(mapping, dict) and key in mapping:
                 return True, mapping[key]
-        if hasattr(settings, key):
-            return True, getattr(settings, key)
+        flat = host_setting(key)
+        if flat is not MISSING:
+            return True, flat
     except ImportError:
         pass
     return False, None
