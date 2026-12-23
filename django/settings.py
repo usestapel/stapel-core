@@ -732,3 +732,9 @@ def setup_sentry(service_name: str) -> None:
         send_default_pii=env_bool("SENTRY_SEND_DEFAULT_PII", False),
         server_name=service_name,
     )
+
+
+# stapel_core.settings.E001 needs to know that a settings module imported this.
+from stapel_core.django.settings_checks import note_settings_import  # noqa: E402
+
+note_settings_import()

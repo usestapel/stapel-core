@@ -92,7 +92,7 @@ DJANGO_L2 = frozenset({
     "django/workspaces",
 })
 # ``django/cdn`` is the client half of the cdn seam and is L1:
-# ``stapel_core.django`` re-exports ``CdnImageField`` at module level.
+# ``stapel_core.django`` re-exports ``CdnImageField``.
 
 #: The lazy (function-level) lower→higher imports that are allowed, as
 #: ``(importer module, imported module)``. Adding a pair here is a design

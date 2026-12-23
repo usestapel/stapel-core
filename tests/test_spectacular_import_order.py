@@ -1,16 +1,11 @@
 """Regression test for the drf-spectacular import-order bug.
 
 Root cause (see ``stapel_core.django.apps._unpoison_spectacular_settings``):
-importing ``stapel_core.django`` eagerly pulls in ``drf_spectacular.openapi.
-AutoSchema`` (via ``openapi/schemas.py``), which cascades into importing
-``drf_spectacular.settings`` — a module whose body constructs the
-process-wide ``spectacular_settings`` singleton by snapshotting
-``django.conf.settings.SPECTACULAR_SETTINGS`` *at import time*. Projects that
-write their settings module as::
-
-    from stapel_core.django.settings import *   # triggers the cascade above
-    ...
-    SPECTACULAR_SETTINGS = get_spectacular_settings(...)   # further down
+importing ``drf_spectacular.settings`` constructs the process-wide
+``spectacular_settings`` singleton by snapshotting
+``django.conf.settings.SPECTACULAR_SETTINGS`` *at import time*. Projects whose
+settings module imports drf-spectacular, itself or through a library, above
+its own ``SPECTACULAR_SETTINGS``
 
 end up with the singleton snapshotting an empty ``SPECTACULAR_SETTINGS``
 (the project's real assignment hasn't executed yet), permanently pinning
@@ -49,8 +44,7 @@ def broken_order_singleton():
     Rebuilds the drf-spectacular settings singleton while
     ``SPECTACULAR_SETTINGS`` is unset (empty defaults: ``TITLE=''``,
     ``VERSION='0.0.0'``), mirroring a project settings module that imports
-    ``stapel_core.django.settings`` (triggering the eager
-    ``drf_spectacular.settings`` import) *before* reaching its own
+    ``drf_spectacular.settings`` *before* reaching its own
     ``SPECTACULAR_SETTINGS = get_spectacular_settings(...)`` line.
 
     Restores the singleton to a clean, correctly-ordered state afterwards so

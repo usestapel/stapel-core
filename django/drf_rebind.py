@@ -10,10 +10,10 @@ The trap
         metadata_class = api_settings.DEFAULT_METADATA_CLASS
 
 Every one of those runs once, when the module is imported, and never again.
-A project built on this core imports DRF **from inside its settings module**
-— ``config/settings/base.py`` does ``import stapel_core.django``, which
-reaches ``rest_framework.views`` through the OpenAPI seam — and it does so
-*above* its own ``REST_FRAMEWORK = {...}`` assignment. At that moment
+The trap is a settings module that imports DRF, itself or through a library,
+*above* its own ``REST_FRAMEWORK = {...}`` assignment. (Importing
+``stapel_core.django`` or its settings helpers there does not import DRF.) At
+that moment
 ``django.conf.settings`` is a half-built ``Settings`` object (Django sets
 ``_wrapped`` only after the module finishes, so an access from inside it
 re-enters ``_setup()`` and reads the attributes defined *so far*), the key

@@ -437,7 +437,7 @@ class CommonDjangoConfig(AppConfig):
             setup_admin_visibility()
 
         # DRF binds settings onto class attributes in its class bodies, once,
-        # at import time — and a settings module that imports this package
+        # at import time — and a settings module that imports DRF
         # before it defines REST_FRAMEWORK makes every one of those binds read
         # DRF's defaults. rebind_api_settings() reloads api_settings and writes
         # the deployment's values back onto every such attribute of every DRF
@@ -486,21 +486,11 @@ def _unpoison_spectacular_settings() -> dict:
     """Patch drf-spectacular's ``spectacular_settings`` singleton if it was
     built before the project's ``SPECTACULAR_SETTINGS`` assignment.
 
-    Root cause: many projects write their Django settings module as::
+    Root cause: a settings module that imports drf-spectacular, itself or
+    through a library, above its ``SPECTACULAR_SETTINGS``. (Core's own settings
+    helpers do not import it.)
 
-        # config/settings/base.py
-        from stapel_core.django.settings import *   # noqa: F401,F403
-        ...
-        SPECTACULAR_SETTINGS = get_spectacular_settings(...)   # further down
-
-    Importing ``stapel_core.django.settings`` requires first fully executing
-    its parent package, ``stapel_core/django/__init__.py``, which imports
-    ``stapel_core.django.openapi`` -> ``stapel_core.django.openapi.schemas`` —
-    the latter does a *non-lazy* ``from drf_spectacular.openapi import
-    AutoSchema`` (needed as a base class for ``PermissionAwareAutoSchema``,
-    so it can't be deferred the way ``stapel_core.django.openapi.swagger``
-    deliberately defers its own drf-spectacular imports). That cascades into
-    importing ``drf_spectacular.settings``, whose module body constructs the
+    Importing ``drf_spectacular.settings`` constructs the
     module-level ``spectacular_settings`` *singleton* by snapshotting
     ``django.conf.settings.SPECTACULAR_SETTINGS`` right then — i.e. *before*
     the project's settings module reaches its own ``SPECTACULAR_SETTINGS =
