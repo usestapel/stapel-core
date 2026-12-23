@@ -43,7 +43,9 @@ _CHECKED_ATTR = "_stapel_account_checked"
 _INSTALLED_ATTR = "_stapel_session_guard"
 
 #: The username ``stapel_core.gdpr.identity.anonymize_identity`` writes. The
-#: full shape, not its ``deleted-`` prefix: a person may be called that.
+#: full shape, not its ``deleted-`` prefix: a person may be called that. It is
+#: the marker because the token sync never writes a username; it does write the
+#: e-mail, which therefore decides only for a row without a username.
 _ERASED_USERNAME = re.compile(r"deleted-[0-9a-f]{32}")
 
 
@@ -62,7 +64,11 @@ def row_refusal(user) -> Optional[str]:
 
     username = str(getattr(user, "username", "") or "")
     email = str(getattr(user, "email", "") or "")
-    if _ERASED_USERNAME.fullmatch(username) or email.endswith(TOMBSTONE_EMAIL_SUFFIX):
+    if username:
+        erased = _ERASED_USERNAME.fullmatch(username) is not None
+    else:
+        erased = email.endswith(TOMBSTONE_EMAIL_SUFFIX)
+    if erased:
         return REFUSED_ERASED_ROW
     return None
 
@@ -160,7 +166,10 @@ def _flush(request, uid, refusal: str):
 
     logger.warning("Django session of user %s ended: %s", uid, refusal)
     request.session.flush()
-    request.user = request._cached_user = request._acached_user = AnonymousUser()
+    request.user = request._cached_user = AnonymousUser()
+    # Dropped, not set: login() may follow in the same request, and before
+    # Django 6.1 it does not replace this cache.
+    request.__dict__.pop("_acached_user", None)
     return request.user
 
 

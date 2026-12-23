@@ -1,12 +1,21 @@
-"""Every path that turns a token or a session into a user asks one guard.
+"""The functions that turn a token or a session into a user name one guard.
 
 An AST walk over the package's own sources, in the manner of
 ``test_delegation_sweep``: the places that resolve a user are found, not
 listed, and each must be classified below. A new one fails here until someone
 puts it behind ``stapel_core.django.jwt.guard`` (or states why it names nobody).
 
-What this cannot see: resolvers outside this package, and a call made through
-``getattr`` with a computed name.
+A function is found when it calls a token reader, a resolver or the guard by
+name, or is a backend's ``get_user``. What this cannot see:
+
+* a guard call whose result is ignored: a call is counted, not its effect;
+* a user id read from the session (``request.session[SESSION_KEY]``);
+* a row looked up directly from claims somebody else passed in
+  (``User.objects.get(pk=claims["user_id"])``);
+* ``core/``, resolvers outside this package, and a call made through
+  ``getattr`` with a computed name.
+
+What a refused account meets is tested in ``test_inactive_identity``.
 """
 import ast
 from pathlib import Path
@@ -16,7 +25,10 @@ from stapel_core.testing import iter_own_sources
 REPO = Path(__file__).resolve().parent.parent
 
 #: Reading a token, or exchanging one.
-TOKEN_READERS = {"validate_token", "validate_delegated_token", "refresh_access_token"}
+TOKEN_READERS = {
+    "validate_token", "validate_delegated_token", "refresh_access_token",
+    "decode_token",
+}
 #: The functions that turn token claims into a user row.
 RESOLVERS = {
     "get_or_create_user_from_jwt", "resolve_jwt_user", "_resolve_jwt_user",
@@ -55,6 +67,13 @@ ENTRY_POINTS = {
     ("django/jwt/utils.py", "_get_or_create_user_from_jwt"): INNER,
     # Verifies a delegated token; admit() goes on to _stored_user.
     ("django/jwt/provider.py", "JWTProvider.validate_delegated_token"): NO_USER,
+    # Reads the token type to route the request; the claims go no further.
+    ("django/jwt/delegation.py", "is_delegated_token"): NO_USER,
+    # Revokes the presented token by its jti, whoever holds it.
+    ("django/jwt/provider.py", "JWTProvider.blacklist_token"): NO_USER,
+    # Reports the validity and expiry of the presented tokens. Its user and
+    # profile are request.user, which the middleware resolved.
+    ("django/jwt/views.py", "JWTStatusView.get"): NO_USER,
     # Reads the claims of the user the request already has.
     ("django/jwt/claims.py", "_verified_claims"): NO_USER,
 }

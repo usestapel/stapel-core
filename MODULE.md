@@ -2404,8 +2404,9 @@ here, because the next caller will not have it.
 | `revocation_cache()` (`core/revocation_store.py`) | the ONE key namespace all three revocation facts are written to, shared by every peer service | nothing itself — it is what makes the others reach across services (0.39.0; mechanism generalized into `core/fleet_cache.py` in 0.45.0) |
 | `fleet_cache()` (`core/fleet_cache.py`) | the mechanism under every namespace that must be shared rather than per-service — revocation and verification grants today | nothing itself — it is what stops a per-service `KEY_PREFIX` turning fleet state into a per-service illusion (0.45.0) |
 | `is_user_tombstoned()` (`django/jwt/tombstone.py`) | "this uid was deleted at the issuer" — consulted on BOTH halves of the gate: authentication (consumer mode) and re-mint (unconditionally) | a deleted account, for at least the refresh-token lifetime (0.40.0/0.41.0) |
-| `load_user_by_uid` (`django/jwt/utils.py`) | the re-mint identity on EVERY refresh path | a **tombstoned** uid (0.41.0), a deleted user, an **inactive** user (0.38.0) |
-| `get_or_create_user_from_jwt` (`django/jwt/utils.py`) | the principal every authentication path resolves — middleware, DRF class, `JWTAuthBackend`, channels | an unresolvable user, an **inactive** user (0.38.0) |
+| `account_refusal()` (`django/jwt/guard.py`) | "may this account act here", for a token, a refresh token and the Django session of a request; the two resolvers below and `JWTAuthMiddleware` ask it | in this order: a token whose own `is_active` claim is present and not true, a banned user, a **tombstoned** uid (consumer mode, and every re-mint), a uid deactivated at the issuer (consumer mode), a local row that is inactive or has the erased username `deleted-<32 hex>` |
+| `load_user_by_uid` (`django/jwt/utils.py`) | the re-mint identity on EVERY refresh path | what `account_refusal()` refuses, a deleted user |
+| `get_or_create_user_from_jwt` (`django/jwt/utils.py`) | the principal every authentication path resolves — middleware, DRF class, `JWTAuthBackend`, channels | what `account_refusal()` refuses, an unresolvable user |
 | `request_session_id()` / `request_token_claims()` (`django/jwt/claims.py`) | which issuer session a request belongs to: the `sid` claim (`SESSION_CLAIM`) of the access token `request.user` came from, re-verified through `jwt_provider.validate_token`; mint-from-refresh carries `sid` from the refresh token, never from the loader (0.99.4) | a token that fails validation, a token of another user than `request.user`, a refresh token as bearer, a malformed claim — all read as `None` (no claim), which callers treat as "token predates the claim" |
 | `jwt_cookie_names()` (`django/jwt/utils.py`) | the ONE resolution of `JWT_COOKIE_NAME`/`JWT_REFRESH_COOKIE_NAME` — HTTP extractor, `set_jwt_cookies`, config loader, both logout views, the CSRF-exemption middleware, the published OpenAPI scheme, and the Channels handshake (0.44.2) | nothing itself — it is what stops one half of the stack setting a cookie the other half never reads |
 
@@ -2539,9 +2540,10 @@ issuer publishes a **tombstone** keyed `user_deleted:<uid>` into the shared
 revocation namespace, written by a `post_delete` receiver on
 `AUTH_USER_MODEL` (connected in `CommonDjangoConfig.ready`) rather than by a
 caller who must remember — cascades, `manage.py shell`, the admin and GDPR
-erasure jobs are all covered. Consumer-mode verifiers consult it before
-trusting a claim; issuer mode skips it there and pays nothing, because on the
-authentication path the local database *is* the account.
+erasure jobs are all covered. Consumer-mode verifiers consult it before a
+local row is read, created or updated; only the token's own `is_active` claim
+and the user ban are looked at earlier. Issuer mode does not read it there,
+because on the authentication path the local database *is* the account.
 
 **Both halves of the gate, not just authentication** (0.41.0). `load_user_by_uid`
 — the re-mint loader every refresh path passes — consults the tombstone too,
@@ -2590,12 +2592,17 @@ next mint, or never.
 
 Now: a `post_save` receiver on `AUTH_USER_MODEL` (connected in
 `CommonDjangoConfig.ready`, like the tombstone) publishes `user_deactivated:<uid>`,
-consumer-mode verifiers consult it before trusting any claim, and **the
-`is_active` claim no longer moves the local column in either direction**. In
+consumer-mode verifiers consult it before a local row is read or written, and
+**the `is_active` claim no longer moves the local column in either direction**.
+The claim itself is judged first and only against the token: present and not
+true, it refuses the token in every mode, whatever the store holds; true or
+absent, it decides nothing. In
 consumer mode that column now records only what *that* service decided
 locally, which a bearer token may not overrule; fleet-wide lifecycle lives in
-the key space. Issuer mode is unchanged and pays no cache read — its database
-is the account.
+the key space. Issuer mode does not read this key or, on a request, the
+tombstone: its database is the account. It does read the user ban, for a token
+and for a Django session alike, so a request that carries only a session costs
+one cache read at the issuer and up to three in a consumer.
 
 **Reactivation lifts the record, and that is the deliberate difference from
 the deletion tombstone.** `lift_tombstone` exists only for an operator who

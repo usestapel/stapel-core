@@ -286,11 +286,47 @@ class TestAnInactiveOrErasedCopyIsNotWritten:
             get_user_model().objects.filter(pk=user.pk).update(is_active=True)
         self._unchanged(user, token)
 
-    def test_a_person_whose_name_starts_like_an_erased_one(self):
+    def test_erased_and_its_email_filled_in_again(self):
+        """The username is the marker: a later e-mail does not remove it."""
+        from stapel_core.gdpr.identity import erase_subject
+
         user = person()
-        get_user_model().objects.filter(pk=user.pk).update(username="deleted-scenes-fan")
+        token = access(user)
+        erase_subject("account", str(user.pk))
+        get_user_model().objects.filter(pk=user.pk).update(
+            email=user.email, is_active=True
+        )
+        self._unchanged(user, token)
+
+    def test_without_a_username_the_email_is_the_marker(self):
+        user = person()
+        token = access(user)
+        get_user_model().objects.filter(pk=user.pk).update(
+            username="", email="deleted-1@deleted.invalid"
+        )
+        self._unchanged(user, token)
+
+    @pytest.mark.parametrize("name", [
+        "deleted-scenes-fan", "deleted-" + "a" * 31, "deleted-" + "a" * 33,
+        "deleted-" + "g" * 32,
+    ])
+    def test_a_person_whose_name_starts_like_an_erased_one(self, name):
+        user = person()
+        get_user_model().objects.filter(pk=user.pk).update(username=name)
         user.refresh_from_db()
         assert ask("/plain", access(user)) == str(user.pk)
+        assert ask("/drf", access(user), bearer=True) == str(user.pk)
+
+    @pytest.mark.parametrize("path", ["/plain", "/drf"])
+    def test_an_email_a_token_wrote_does_not_make_the_copy_an_erased_one(self, path):
+        user = person()
+        token = access(user, email="x@deleted.invalid")
+        assert ask(path, token) == str(user.pk)
+        user.refresh_from_db()
+        assert user.email == "x@deleted.invalid"
+        assert ask(path, access(user, email="right@example.com")) == str(user.pk)
+        user.refresh_from_db()
+        assert user.email == "right@example.com"
 
     def test_a_deleted_copy_stays_deleted_while_the_record_is_kept(self):
         """A deleted row leaves only the deletion record (see the CHANGELOG)."""
@@ -351,6 +387,19 @@ class TestTheSessionEndsWithTheAccount:
         client = signed_in(user)
         other = person()
         assert ask("/plain", access(other, is_active=False), client) == str(user.pk)
+
+    @pytest.mark.parametrize("path", ["/plain", "/async", "/async-login-required", "/drf"])
+    @pytest.mark.parametrize("publish", FACTS)
+    def test_the_next_person_in_the_same_browser(self, publish, path):
+        """The ended session is replaced within the request, not on the next
+        one. Before Django 6.1 login() leaves the async user cache alone."""
+        former, user = person(), person()
+        client = signed_in(former)
+        publish(former.pk)
+        token = access(user)
+        assert ask(path, token, client) == str(user.pk)
+        assert client.session[SESSION_KEY] == str(user.pk)
+        assert ask(path, token, client) == str(user.pk)
 
     @pytest.mark.parametrize("backend", CONSUMER["AUTHENTICATION_BACKENDS"])
     @pytest.mark.parametrize("path", ["/plain", "/async"])

@@ -1,5 +1,6 @@
 """Routes for tests/test_inactive_identity.py: one view per way a request
 learns who its user is."""
+from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.urls import path
 from rest_framework.decorators import api_view
@@ -30,6 +31,7 @@ def drf(request):
 urlpatterns = [
     path("plain", plain),
     path("async", asynchronous),
+    path("async-login-required", login_required(asynchronous)),
     path("untouched", untouched),
     # A path the JWT middleware does not process.
     path("docs/plain", plain),

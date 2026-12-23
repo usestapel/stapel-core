@@ -2,6 +2,76 @@
 
 ## [Unreleased]
 
+### Upgrade
+
+- **While the revocation store is unreachable, requests that carry only a
+  Django session are refused**, at the issuer and in a monolith too, the Django
+  admin included. Before, only requests with a token were. The sessions
+  survive the outage. `STAPEL_BLACKLIST_FAIL_OPEN = True` admits both, as for
+  every read of that store.
+- **With stapel-auth older than 0.57.2**, a `user.updated` event for an
+  inactive account always goes to retry and then to the dead-letter queue
+  (before: only while the deactivation record was readable), and the copy keeps
+  its old status. Upgrade stapel-auth to 0.57.2.
+- **After a reactivation the user needs a new token.** One minted while the
+  account was inactive stays refused, at the issuer too. The service that
+  manages the JWT cookies (`JWT_REFRESH_ALLOWED`) clears both of them when it
+  refuses the access cookie, so a browser that holds such a token has to sign
+  in again.
+- **Cost.** No additional database query for an active user. In a consumer a
+  request with a token makes up to five more cache reads (measured: 6 to 10
+  with the middleware alone, 12 to 17 with the middleware and DRF cookie
+  authentication), a request with only a Django session up to three (0 to 3).
+- **How long the records are kept.** Deactivation and deletion records live for
+  `STAPEL_JWT_TOMBSTONE_TTL`, by default the refresh token lifetime (7 days);
+  Django's `SESSION_COOKIE_AGE` is 14 days by default. Set
+  `STAPEL_JWT_TOMBSTONE_TTL` at the issuer to no less than the longest
+  `SESSION_COOKIE_AGE` of the consumers. A ban record has its own lifetime, the
+  `ttl` argument of `blacklist_user()` (2 hours by default), which
+  `STAPEL_JWT_TOMBSTONE_TTL` does not extend.
+- A consumer now refuses a token that says the account is inactive, whatever
+  the cache holds, and a session in a consumer ends with the account. Where the
+  issuer deactivates accounts, upgrade the consumers first or together with it.
+- `get_or_create_user_from_jwt()` returns `None` for claims with
+  `is_active: false`; code that calls it with something other than a token has
+  to handle that.
+
+### Known limits
+
+Not closed in this release; the next core patch continues here.
+
+- A token minted while the account was active is admitted until it expires when
+  the record is gone (expired, flushed, or in a store the consumer does not
+  share) and the local copy is out of date or was deleted.
+- `ModelBackend` sessions read outside `JWTAuthMiddleware` are not checked:
+  hosts without the middleware, the session stack of Channels, a direct call of
+  `django.contrib.auth.get_user(request)`.
+- `jwt_provider.validate_token()` returns the claims of an inactive account by
+  design. Code that calls it directly has to ask
+  `account_refusal(claims=..., user=...)` itself.
+- A websocket that is already open stays open.
+
+### Account state in consumer services
+
+- A token that states the account is inactive (`is_active` present and not
+  true) is refused before a user row is read, created or updated: HTTP
+  authentication, the JWT middleware, `JWTAuthBackend`, the websocket handshake
+  and refresh. The answer no longer depends on the cache. A token without the
+  claim is judged as before.
+- A local user row that is inactive or was erased is not updated from a token.
+  An erased row is one with the username an erasure writes, `deleted-` and 32
+  hex digits; the e-mail decides only for a row without a username.
+- The Django session of a consumer ends with the account. On every request that
+  reads its user the session is checked against the same rules as a token; a
+  banned, deleted, deactivated or inactive user is signed out and the session is
+  flushed, with or without a token in the request. At the issuer only a ban does
+  this; the row there stays with the session's own backend. An unreachable revocation
+  store refuses the request and keeps the session.
+- `load_user_by_uid()` and `jwt_provider.refresh_access_token()` apply the same
+  rules, so a consumer with `JWT_REFRESH_ALLOWED` refuses a deactivated account.
+- New module `stapel_core.django.jwt.guard`: `account_refusal()` is the one
+  place these rules live.
+
 ## [0.107.3] — 2026-12-23
 
 ### Fixed
@@ -77,38 +147,6 @@
   after something in it had used `django.conf.settings` (a direct import of
   Django REST Framework, for example), so Django runs on its defaults. The
   finding carries the original error.
-
-### Account state in consumer services
-
-- A token that states the account is inactive (`is_active` present and not
-  true) is refused before a user row is read, created or updated: HTTP
-  authentication, the JWT middleware, `JWTAuthBackend`, the websocket handshake
-  and refresh. The answer no longer depends on the cache. A token without the
-  claim is judged as before.
-- A local user row that is inactive or was erased is not updated from a token.
-- The Django session of a consumer ends with the account. On every request that
-  reads its user the session is checked against the same rules as a token; a
-  banned, deleted, deactivated or inactive user is signed out and the session is
-  flushed, with or without a token in the request. At the issuer only a ban does
-  this; the row there stays with the session's own backend. An unreachable revocation
-  store refuses the request and keeps the session.
-- `load_user_by_uid()` and `jwt_provider.refresh_access_token()` apply the same
-  rules, so a consumer with `JWT_REFRESH_ALLOWED` refuses a deactivated account.
-- New module `stapel_core.django.jwt.guard`: `account_refusal()` is the one
-  place these rules live.
-
-**Upgrade.** A consumer now refuses a token that says the account is inactive,
-whatever the cache holds, and a session in a consumer ends with the account.
-Where the issuer deactivates accounts, upgrade the consumers first or together
-with it. After a reactivation the user needs a new token: one minted while the
-account was inactive stays refused, at the issuer too.
-`get_or_create_user_from_jwt()` returns `None` for claims with
-`is_active: false`; code that calls it with something other than a token has to
-handle that. Deactivation and deletion records are kept for
-`STAPEL_JWT_TOMBSTONE_TTL` (default: the refresh token lifetime); set it at the
-issuer to no less than the longest `SESSION_COOKIE_AGE` of the consumers. A
-request with a Django session costs up to three more cache reads and no
-database query.
 
 ## [0.107.1] — 2026-12-23
 

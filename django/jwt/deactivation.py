@@ -31,7 +31,7 @@ The mechanism
 -------------
 Deactivation now publishes itself into the fleet-wide revocation namespace
 (``stapel_core.core.revocation_store``, 0.39.0) under its own key space, and
-consumer-mode verifiers consult it before trusting any claim — the same shape
+consumer-mode verifiers consult it before a local row is read — the same shape
 as the deletion tombstone (0.40.0), for the same reason: the interim remedy was
 ``blacklist_user``, and "deactivate **and** remember to ban" is a procedure,
 not a mechanism. A ``post_save`` receiver on ``AUTH_USER_MODEL`` makes the

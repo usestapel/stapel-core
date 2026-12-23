@@ -515,8 +515,8 @@ def get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None)
     expired on its own.
 
     Consumer mode learns lifecycle from the fleet-wide revocation namespace,
-    NOT from the token: ``user_deactivated:<uid>`` is consulted before any
-    claim is trusted, and the ``is_active`` claim no longer moves the local
+    NOT from the token: ``user_deactivated:<uid>`` is consulted before
+    the row is read or written, and the ``is_active`` claim no longer moves the local
     row at all. It used to — replayed onto the row *before* this gate — so a
     token minted while the account was live carried ``is_active: true`` for
     the rest of its lifetime, reactivated the shadow row, and then passed the
