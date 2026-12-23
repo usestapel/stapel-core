@@ -2,20 +2,10 @@
 
 ## [Unreleased]
 
+## [0.107.3] — 2026-12-23
+
 ### Fixed
 
-- Settings are no longer built during the import of the settings module; a
-  failing settings module now fails `manage.py check`. `stapel_core.django` and
-  `stapel_core.django.openapi` load their exported names on first use, so
-  importing them, `stapel_core.django.settings` or
-  `stapel_core.django.openapi.swagger` in a settings module no longer imports
-  Django REST Framework. Before, an error raised below such an import was lost:
-  `check`, `check --deploy`, `makemigrations --check` and `test` ran with no
-  installed apps and exited 0. A gate that was green for this reason turns red
-  and prints the error of the settings module.
-- `REST_FRAMEWORK` and `SPECTACULAR_SETTINGS` are in force on a host that
-  imports core's settings and does not install the core app; DRF and
-  drf-spectacular used their own defaults there.
 - Redirect targets are validated as same-site paths. `JWTCookieLoginView`, both
   for a user who is already signed in and after the form, and
   `setup_centralized_admin_login()` follow `next` only to a page of this
@@ -26,20 +16,6 @@
 - `stapel_core.django.redirects`: `safe_redirect_path()` and
   `is_safe_redirect_target()`, the shared validator for a destination that comes
   from the request. The rules are in MODULE.md, "Redirect targets".
-- `stapel_core.settings.E001` (Error): the settings module imports
-  `stapel_core.django.settings` and the core app is not in `INSTALLED_APPS`.
-  Add `stapel_core.django.apps.CommonDjangoConfig`; until then `manage.py check`
-  and the commands that run checks stop.
-- `stapel_core.settings.E002` (Error): the settings module failed to import
-  after something in it had used `django.conf.settings` (a direct import of
-  Django REST Framework, for example), so Django runs on its defaults. The
-  finding carries the original error.
-
-### Changed
-
-- Every exported name keeps its import path. Code that did only
-  `import stapel_core.django` and then used a submodule as an attribute
-  (`stapel_core.django.jwt.utils`) has to import that submodule.
 
 ### Upgrade
 
@@ -50,6 +26,57 @@
   reads `STAPEL_SITES` only.
 - `next` has to start with `/` or be a full URL. A URL name or a relative name
   in `next` leads to the default page.
+- A `next` longer than 2048 characters, or whose path is percent-encoded twice,
+  is not UTF-8, or holds a backslash, a control character or a dot segment,
+  leads to the default page.
+
+## [0.107.2] — 2026-12-23
+
+### Upgrade
+
+- **Access, on a host without the core app in `INSTALLED_APPS`.** The
+  `REST_FRAMEWORK` and `SPECTACULAR_SETTINGS` such a host declares or takes
+  from `stapel_core.django.settings` now take effect. Before, the defaults of
+  Django REST Framework and drf-spectacular applied, so requests that passed
+  can now be refused: an anonymous GET on an `APIView` without its own
+  permissions goes from 200 to 401, and the schema view from `AllowAny` to the
+  declared permission. Check both settings before upgrading. With the core app
+  installed the declared values were already in force.
+- **Gates.** `manage.py check`, `makemigrations --check` and `test` now fail
+  when the settings module fails to import, and print its error. Where they
+  were green with no installed apps, they turn red. If something in the module
+  used `django.conf.settings` first, the error arrives as
+  `stapel_core.settings.E002`.
+- **New warning.** `stapel_core.settings.W001` appears when the settings module
+  uses core's settings helpers and the core app is not installed. Add
+  `stapel_core.django.apps.CommonDjangoConfig` to `INSTALLED_APPS`. It becomes
+  an Error in the next minor release. A gate run as
+  `check --fail-level WARNING` exits 1 on `stapel_core.settings.W001`, as for
+  any warning.
+  `EarlySettingsReadWarning` can also appear for a settings package whose
+  `__init__.py` imports a layer that has a Django setting above its star-import
+  of core's settings: leave that `__init__.py` empty.
+- **Submodules.** `import stapel_core.django` no longer loads its submodules.
+  Code that then used one as an attribute (`stapel_core.django.jwt.utils`) has
+  to import the submodule it uses. Every exported name keeps its import path.
+
+### Fixed
+
+- Settings are no longer built during the import of the settings module; a
+  failing settings module now fails `manage.py check`. `stapel_core.django` and
+  `stapel_core.django.openapi` load their exported names on first use, so
+  importing them, `stapel_core.django.settings` or
+  `stapel_core.django.openapi.swagger` in a settings module no longer imports
+  Django REST Framework.
+
+### Added
+
+- `stapel_core.settings.W001` (Warning): the settings module uses core's
+  settings helpers and the core app is not in `INSTALLED_APPS`.
+- `stapel_core.settings.E002` (Error): the settings module failed to import
+  after something in it had used `django.conf.settings` (a direct import of
+  Django REST Framework, for example), so Django runs on its defaults. The
+  finding carries the original error.
 
 ### Account state in consumer services
 

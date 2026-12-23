@@ -5,11 +5,12 @@ app: both findings are about processes in which that app is absent.
 
 Checks
 ------
-E001  ``stapel_core.settings.E001`` — the settings module imported
-      ``stapel_core.django.settings`` and the core app is not installed. The
-      settings are used, while everything ``CommonDjangoConfig.ready()`` does
-      (start-up refusals, re-applying ``REST_FRAMEWORK``, the other checks) is
-      silently missing.
+W001  ``stapel_core.settings.W001`` — the settings module used core's settings
+      helpers (``stapel_core.django.settings``, or ``openapi.swagger``, which
+      reads it) and the core app is not installed. The settings are used, while
+      everything ``CommonDjangoConfig.ready()`` does (start-up refusals,
+      re-applying ``REST_FRAMEWORK``, the other checks) is silently missing.
+      Warning, because running without the core app is a documented layout.
 E002  ``stapel_core.settings.E002`` — the settings module failed to import and
       Django runs on its defaults. It happens when something the module
       imported used ``django.conf.settings`` before the module finished:
@@ -21,6 +22,8 @@ What this does not catch
 ------------------------
 * E002 is registered by importing this package. A settings module that fails
   before it imports anything from ``stapel_core.django`` registers nothing.
+* W001 is silent when the package of the settings module imports a layer in
+  its own ``__init__.py``: the settings module does not exist yet then.
 * Commands that run no system checks (``shell``, ``diffsettings``).
 """
 from __future__ import annotations
@@ -31,7 +34,7 @@ from importlib import import_module
 
 from django.core import checks
 
-E001_CORE_APP_MISSING = "stapel_core.settings.E001"
+W001_CORE_APP_MISSING = "stapel_core.settings.W001"
 E002_SETTINGS_MODULE_FAILED = "stapel_core.settings.E002"
 
 CORE_APP = "stapel_core.django"
@@ -52,18 +55,18 @@ def note_settings_import() -> None:
 
 @checks.register("stapel_settings")
 def check_core_app_installed(app_configs=None, **kwargs):
-    """E001 — core's settings are in use and core's app is not installed."""
+    """W001 — core's settings are in use and core's app is not installed."""
     from django.apps import apps
 
     if not _imported_by_settings_module or apps.is_installed(CORE_APP):
         return []
-    return [checks.Error(
-        "The settings module imports stapel_core.django.settings, but the "
+    return [checks.Warning(
+        "The settings module uses stapel-core's settings helpers, but the "
         "stapel-core app is not in INSTALLED_APPS: its start-up refusals and "
-        "system checks do not run.",
+        "the system checks it registers do not run.",
         hint=f'Add "{CORE_APP_CONFIG}" to INSTALLED_APPS, or build the list '
              "from COMMON_INSTALLED_APPS.",
-        id=E001_CORE_APP_MISSING,
+        id=W001_CORE_APP_MISSING,
     )]
 
 

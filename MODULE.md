@@ -304,8 +304,8 @@ asked. After that step reads are cached as usual, without looking at the stack.
 Without the core app in `INSTALLED_APPS` the end of `django.setup()` counts
 instead, and nothing is compared.
 A settings package whose `__init__.py` imports a layer is warned about, not
-refused, and not even warned about when that layer star-imports the core
-settings: leave that file empty.
+refused. When that layer star-imports the core settings, the warning appears
+only if a Django setting stands above the star-import. Leave that file empty.
 `STAPEL_CORE["EARLY_SETTINGS_READ"] = "warn"` logs both instead. Settings
 layers are recognised by the top-level package they share with the settings
 module. Code that needs one setting at that stage uses `host_setting(name,
@@ -3444,7 +3444,7 @@ without the core app too:
 
 | Check | Level | Meaning |
 |---|---|---|
-| `stapel_core.settings.E001` | Error | the settings module imports `stapel_core.django.settings` and the core app (`stapel_core.django.apps.CommonDjangoConfig`) is not in `INSTALLED_APPS`, so its start-up refusals and checks do not run |
+| `stapel_core.settings.W001` | Warning | the settings module uses core's settings helpers (`stapel_core.django.settings`, or `openapi.swagger`, which reads it) and the core app (`stapel_core.django.apps.CommonDjangoConfig`) is not in `INSTALLED_APPS`, so its start-up refusals and checks do not run |
 | `stapel_core.settings.E002` | Error | the settings module failed to import and Django is running on its defaults, because something in it used `django.conf.settings` first; carries the original error. Not registered when the module fails before importing anything from `stapel_core.django`; not seen by commands that run no checks (`shell`) |
 
 #### Embedded-library static — `get_staticfiles_dirs()` / `stapel_core.staticfiles`
