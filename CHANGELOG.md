@@ -5,27 +5,34 @@
 ### Upgrade
 
 1. **Plan a key rotation if you select a secrets provider.** A deployment that
-   sets `STAPEL_SECRETS_PROVIDER`, or sets `STAPEL_SECRETS["PROVIDER"]` before
-   it reads secrets in its settings modules, takes `SECRET_KEY` and
+   sets `STAPEL_SECRETS_PROVIDER`, or sets `STAPEL_SECRETS["PROVIDER"]` above
+   the star-import of the core settings, takes `SECRET_KEY` and
    `JWT_SECRET_KEY`, plus every secret its own settings modules read with
    `get_secret` or `get_config`, from that provider after the upgrade. This is
    intended. If the values differ from the ones in use, sessions, signed links
    and cookies, password-reset tokens, JWTs signed with the shared key and
-   everything else signed with the old key stop validating. A deployment that
-   sets only `STAPEL_SECRETS["PROVIDER"]`, below those reads, gets the provider
-   for secrets read after startup.
+   everything else signed with the old key stop validating.
+   **The provider must hold both keys**, `JWT_SECRET_KEY` only when JWTs are not
+   signed with RSA keys: a missing one stops the start with `SecretUnavailable`,
+   naming the key. No default and no environment value stands in for it.
+   A `STAPEL_SECRETS` dict below the star-import does not affect these two keys;
+   it applies to secrets read after it, at runtime included. The environment
+   variable applies at runtime too, unless the dict sets `PROVIDER`.
 2. **Startup is refused when a settings-time read was not final.** This affects
    web, `manage.py`, celery worker and beat, and the outbox and consumer
    commands, if the settings modules call a library helper that reads a key
    whose final value differs from the one read: the key is set below the call,
    or a later settings layer changes it. Pass the value explicitly, or call the
    helper at the end of the module `DJANGO_SETTINGS_MODULE` names. It is also
-   refused when the settings module was imported directly and
-   `django.conf.settings` ended up without names the module defines; import
-   `django.conf.settings` instead.
+   refused when `django.conf.settings` ended up without names the settings
+   module defines, because the module was imported directly (import
+   `django.conf.settings` instead) or the names were assigned on it after Django
+   had loaded it (assign them in the module).
    `STAPEL_CORE = {"EARLY_SETTINGS_READ": "warn"}` logs both and starts. Keys
    the project does not set are not affected, and a dict or list edited in place
-   after the read is only logged.
+   after the read is only logged. A value written differently in a later layer
+   counts as different: a tuple for a list, a `Path` for a string, `"5"` for
+   `5`, a class for its import string, a lambda defined again.
 3. **Startup is refused on an empty or shipped signing key.** Outside `DEBUG`
    and the prototype stage of `STAPEL_POSTURE`, `SECRET_KEY` must be set and
    must not be a value stapel-core or stapel-tools ships. The same holds for the
@@ -38,15 +45,23 @@
 ### Known limits
 
 - A settings package whose `__init__.py` imports `base`, with the settings
-  module a separate file in it, is not detected.
+  module a separate file in it, is warned about when a library setting is read
+  meanwhile, and not refused. Leave that `__init__.py` empty.
 - A settings layer in another top-level package than the settings module is not
   read early: a key it sets reads as the environment value or the default until
   the settings are final.
+- Settings computed by properties of a class (django-configurations) are not
+  seen by an early read.
+- `get_config` and `resolve_settings_value` called while the settings load
+  answer from the settings layers executing, but are not recorded, so a later
+  change is not reported.
 
 ### Added
 
 - `stapel_core.django.prodguard.verify_signing_keys`, run at startup, and
   `SHIPPED_SECRET_KEYS`, the list it refuses.
+- `stapel_core.secrets.get_signing_secret(name, development_default)`: the
+  default stands in only for the environment provider.
 
 ### Fixed
 

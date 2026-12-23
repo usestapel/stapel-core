@@ -51,6 +51,20 @@ class EarlyRead(NamedTuple):
 
 _reads: list[EarlyRead] = []
 _warned: set[tuple[str, str]] = set()
+_finished = False
+
+
+def _loading_over() -> bool:
+    """Are the settings final?
+
+    The core app says so when it becomes ready. In a process without that app
+    Django's registry does; in one that never calls ``django.setup()`` the
+    stack is asked at every uncached read.
+    """
+    if _finished:
+        return True
+    registry = sys.modules.get("django.apps")
+    return registry is not None and registry.apps.ready
 
 
 def _settings_module():
@@ -69,8 +83,11 @@ def loading_layers() -> list[Layer] | None:
     body that belongs to the same top-level package. Library modules imported
     from a layer are left out: their constants are not the host's settings.
     """
+    if _loading_over():
+        return None
     module = _settings_module()
     if module is None:
+        _warn_package_imports_layer()
         return None
     root = vars(module)
     package = _top_package(root)
@@ -85,6 +102,48 @@ def loading_layers() -> list[Layer] | None:
                 return layers
         frame = frame.f_back
     return None
+
+
+def _warn_package_imports_layer() -> None:
+    """Warn when the settings package's own body is importing a layer.
+
+    ``config/settings/__init__.py`` that imports ``base`` runs before
+    ``config.settings.stand`` exists. Django then imports that module while
+    ``base`` is half executed, and what it misses stays missing. A package that
+    merely imports other code first (a Celery app) is told apart by the
+    absence of Django settings in the modules executing.
+    """
+    name = os.environ.get("DJANGO_SETTINGS_MODULE") or ""
+    parent = sys.modules.get(name.rpartition(".")[0])
+    if parent is None or (name, "") in _warned:
+        return
+    from django.conf import global_settings
+
+    root = vars(parent)
+    settings_seen = False
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_name == "<module>":
+            names = frame.f_globals
+            if _top_package(names) == _top_package(root):
+                settings_seen = settings_seen or any(
+                    key.isupper() and hasattr(global_settings, key) for key in names
+                )
+            if names is root:
+                break
+        frame = frame.f_back
+    if frame is None or not settings_seen:
+        return
+    _warned.add((name, ""))
+    warnings.warn_explicit(
+        f"Settings were read while the package {parent.__name__} was importing "
+        f"its settings and before {name} was imported; {name} may stay without "
+        f"the names defined later. Leave {parent.__name__}/__init__.py empty "
+        f"and import the shared settings from {name} only.",
+        EarlySettingsReadWarning,
+        frame.f_code.co_filename,
+        frame.f_lineno,
+    )
 
 
 def host_setting(name: str, default: Any = MISSING) -> Any:
@@ -150,7 +209,10 @@ class SettingsCache(dict):
         if any(r.owner is owner and r.key == key and r.site == site for r in _reads):
             return
         reader = _reader()
-        raw = owner._raw(key)
+        try:
+            raw = owner._raw(key)
+        except AttributeError:  # a value the subclass keeps under its own key
+            return
         _reads.append(EarlyRead(owner, key, raw, _snapshot(raw), site, reader))
         if (owner.namespace, site) in _warned:
             return
@@ -192,11 +254,19 @@ def _changed(read: EarlyRead) -> bool:
 
 def _names_django_lacks() -> list[str]:
     """Settings the settings module defines and ``django.conf.settings`` never
-    copied: Django read the module before it had finished."""
-    from django.conf import settings
+    copied: Django read the module before it had finished.
 
+    Asked only of Django's own settings object: a replacement (dynaconf's, say)
+    does not track overridden names."""
+    from django.conf import Settings, settings
+
+    name = os.environ.get("DJANGO_SETTINGS_MODULE")
     module = _settings_module()
-    if module is None or settings.SETTINGS_MODULE != module.__name__:
+    if (
+        module is None
+        or type(settings._wrapped) is not Settings
+        or settings.SETTINGS_MODULE != name
+    ):
         return []
     return sorted(
         name for name in vars(module)
@@ -219,8 +289,11 @@ def verify_early_reads() -> None:
     value, or when ``django.conf.settings`` lacks names its module defines.
     Messages name keys and locations, never values.
     """
+    global _finished
+
     from django.core.exceptions import ImproperlyConfigured
 
+    _finished = True
     reads, _reads[:] = list(_reads), []
     problems = [
         f"{r.owner.namespace}[{r.key!r}] was read at {r.site} (by {r.reader}) "
@@ -234,11 +307,13 @@ def verify_early_reads() -> None:
     if lacking:
         problems.append(
             f"django.conf.settings lacks {', '.join(lacking)}, which "
-            f"{os.environ['DJANGO_SETTINGS_MODULE']} defines: the module was "
-            "imported directly and something it imports used "
-            "django.conf.settings before it finished. Import "
-            "django.conf.settings instead of the settings module, or remove "
-            "the early use."
+            f"{os.environ['DJANGO_SETTINGS_MODULE']} defines, so these "
+            "values are not in force. Either the module was imported directly "
+            "and something it imports used django.conf.settings before it "
+            "finished (import django.conf.settings instead of the settings "
+            "module, or remove the early use), or the names were assigned on "
+            "the module after Django had loaded it (assign them in the module "
+            "itself)."
         )
     if not problems:
         return

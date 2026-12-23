@@ -10,8 +10,8 @@ secrets_settings = AppSettings(
         # it at stapel_vault.VaultSecretProvider to move production secrets off
         # the environment. NOTE: production settings modules resolve SECRET_KEY
         # *before* django.setup(); use the STAPEL_SECRETS_PROVIDER env var to
-        # select the provider at that bootstrap stage (this key is read after
-        # Django is configured).
+        # select the provider at that bootstrap stage. It also applies later
+        # when this key is not set.
         "PROVIDER": "stapel_core.secrets.EnvSecretProvider",
         # Per-process value cache TTL in seconds. Also the rotation re-read
         # window: after it elapses get_secret re-reads the provider so a

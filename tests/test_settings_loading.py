@@ -12,6 +12,7 @@ import sys
 import types
 
 import pytest
+from django.conf import Settings, settings
 from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 
@@ -106,11 +107,12 @@ def host(value):
 def project(tmp_path):
     """``project(stand=..., base=...)`` runs a project and returns its facts."""
 
-    def run(*args, script=RUN, env=None, **layers):
+    def run(*args, script=RUN, env=None, package_init="", **layers):
         package = tmp_path / "config" / "settings"
         package.mkdir(parents=True)
         for directory in (tmp_path / "config", package):
             (directory / "__init__.py").write_text("")
+        (tmp_path / "config" / "__init__.py").write_text(package_init)
         for name, source in layers.items():
             (package / f"{name}.py").write_text(source)
         (tmp_path / "library.py").write_text(LIBRARY)
@@ -322,6 +324,7 @@ def test_bootstrap_secret_provider_serves_the_settings_modules(project, tmp_path
         script=SECRETS_RUN, env={"STAPEL_SECRETS_PROVIDER": "provider.Provider"},
         base=SECRETS_BASE, stand=STAR)
     assert facts["key"] == "provided"
+    assert facts["runtime"] == "provided"
     assert "EarlySettingsReadWarning" not in facts["stderr"]
 
 
@@ -331,6 +334,102 @@ def test_declared_secret_provider_applies_after_startup(project, tmp_path):
         script=SECRETS_RUN, env={"SECRET_KEY": "k" * 60}, base=SECRETS_BASE,
         stand=STAR + 'STAPEL_SECRETS = {"PROVIDER": "provider.Provider"}\n')
     assert facts["runtime"] == "provided"
+
+
+PARTIAL_PROVIDER = '''
+class Provider:
+    """Fail-closed, and holds only what HELD names."""
+    def get(self, name):
+        import os
+        return "held-" + "h" * 60 if name in os.environ["HELD"].split() else None
+'''
+SIGNING_RUN = '''
+import json, warnings
+warnings.simplefilter("ignore")
+import django
+try:
+    django.setup()
+    from django.conf import settings
+    facts = {"error": "", "keys": [settings.SECRET_KEY, settings.JWT_SECRET_KEY]}
+except Exception as exc:
+    facts = {"error": f"{type(exc).__name__}: {exc}"}
+print("@@" + json.dumps(facts))
+'''
+SELECTORS = {
+    "env var": ({"STAPEL_SECRETS_PROVIDER": "provider.Provider"}, ""),
+    "dict above the import": ({}, 'STAPEL_SECRETS = {"PROVIDER": "provider.Provider"}\n'),
+}
+
+
+@pytest.mark.parametrize("selector", SELECTORS)
+@pytest.mark.parametrize("held, missing", [
+    ("", "SECRET_KEY"), ("JWT_SECRET_KEY", "SECRET_KEY"), ("SECRET_KEY", "JWT_SECRET_KEY"),
+])
+def test_a_selected_provider_without_the_key_stops_the_start(
+    project, tmp_path, selector, held, missing
+):
+    (tmp_path / "provider.py").write_text(PARTIAL_PROVIDER)
+    env, preamble = SELECTORS[selector]
+    facts = project(
+        script=SIGNING_RUN, base=preamble + SECRETS_BASE, stand=STAR,
+        env={**env, "HELD": held, "SECRET_KEY": "e" * 60, "JWT_SECRET_KEY": "j" * 60})
+    assert facts["error"].startswith(f"SecretUnavailable: secret '{missing}' is unavailable")
+    assert "e" * 60 not in facts["error"]
+
+
+def test_a_provider_need_not_hold_an_unused_jwt_key(project, tmp_path):
+    (tmp_path / "provider.py").write_text(PARTIAL_PROVIDER)
+    facts = project(
+        script=SIGNING_RUN, base=SECRETS_BASE, stand=STAR,
+        env={**SELECTORS["env var"][0], "HELD": "SECRET_KEY", "JWT_ALGORITHM": "RS256"})
+    assert facts["error"] == ""
+
+
+def test_a_provider_that_may_miss_gets_no_default_either(monkeypatch):
+    class Lenient:
+        fail_closed = False
+
+        def get(self, name):
+            return None
+
+    monkeypatch.setattr(secrets, "_provider_instance", Lenient())
+    with pytest.raises(secrets.SecretUnavailable):
+        secrets.get_signing_secret("ABSENT_KEY", "development default")
+
+
+def test_a_settings_package_importing_its_layer_is_named(project):
+    facts = project(**{"__init__": STAR}, base=APPS + CALL, stand=STAR)
+    warned = [w for w in facts["warnings"] if "config.settings.stand may stay" in w[2]]
+    ((filename, line, _message),) = warned
+    assert filename.endswith("settings/__init__.py") and line == 1
+
+
+def test_a_package_importing_other_code_is_not_named(project):
+    facts = project(
+        package_init="from library import nested\nnested.READ\n",
+        stand=APPS + host("host"))
+    assert facts["warnings"] == [] and facts["error"] == ""
+    assert facts["final"] == ["host"] * 4
+
+
+@pytest.mark.parametrize("app, cached", [("stapel_core.django", True), ("", True)],
+                         ids=["core app", "no core app"])
+def test_a_settings_module_that_never_leaves_the_stack(project, app, cached):
+    """``DJANGO_SETTINGS_MODULE=__main__``: a script that is its own settings."""
+    script = f'''
+SECRET_KEY = "k" * 60
+INSTALLED_APPS = [a for a in ("django.contrib.contenttypes", "django.contrib.auth", "{app}") if a]
+import json, warnings
+import django
+django.setup()
+from library import nested
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    nested.READ
+print("@@" + json.dumps({{"cached": "READ" in nested._cache, "warnings": len(caught)}}))
+'''
+    facts = project(script=script, stand="", env={"DJANGO_SETTINGS_MODULE": "__main__"})
+    assert facts["cached"] is cached and facts["warnings"] == 0
 
 
 def test_config_manifest_reads_the_executing_layers(project):
@@ -363,8 +462,12 @@ def execute(monkeypatch):
     monkeypatch.setenv("DJANGO_SETTINGS_MODULE", "hand_settings")
     monkeypatch.setattr(settings_loading, "_reads", [])
     monkeypatch.setattr(settings_loading, "_warned", set())
+    monkeypatch.setattr(settings_loading, "_finished", False)
+    monkeypatch.setattr(
+        settings_loading, "_loading_over", lambda: settings_loading._finished)
 
     def run(source, **names):
+        settings_loading._finished = False
         vars(module).update(names)
         exec(compile(source, "hand_settings.py", "exec"), vars(module))
         return module
@@ -415,11 +518,39 @@ def test_in_process_edit_in_place_is_logged(execute, ours, caplog):
     assert "edited in place" in caplog.text
 
 
-def test_in_process_partial_django_settings(execute):
+def test_in_process_partial_django_settings(execute, monkeypatch):
+    frozen = Settings("hand_settings")
     execute("HAND_LATER = 1\n")
-    with override_settings(SETTINGS_MODULE="hand_settings"):
-        with pytest.raises(ImproperlyConfigured, match="lacks HAND_LATER"):
-            verify_early_reads()
+    monkeypatch.setattr(settings, "_wrapped", frozen)
+    with pytest.raises(ImproperlyConfigured, match="lacks HAND_LATER"):
+        verify_early_reads()
+
+
+def test_in_process_replaced_settings_object_is_not_asked(execute, monkeypatch):
+    """dynaconf puts its own object behind ``django.conf.settings``; its
+    ``is_overridden`` answers False for every name."""
+
+    class Replacement:
+        SETTINGS_MODULE = "hand_settings"
+        INSTALLED_APPS = []
+
+        def is_overridden(self, name):
+            return False
+
+    execute("INSTALLED_APPS = []\n")
+    monkeypatch.setattr(settings, "_wrapped", Replacement())
+    verify_early_reads()
+
+
+def test_in_process_subclass_may_cache_a_key_of_its_own(execute):
+    class Deriving(AppSettings):
+        def derived(self):
+            self._cache["DERIVED"] = "value"
+            return "value"
+
+    deriving = Deriving("STAPEL_DERIVING", defaults={})
+    module = execute("SEEN = deriving.derived()\n", deriving=deriving)
+    assert module.SEEN == "value" and not deriving._cache
 
 
 def test_in_process_seams_read_the_executing_module(execute, monkeypatch):

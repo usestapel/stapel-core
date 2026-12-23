@@ -35,6 +35,44 @@ def test_a_shipped_key_refuses_to_start(key, posture):
     assert key not in str(refusal.value)
 
 
+# Values as projects carry them: every key literal in the history of the core
+# settings and of the stapel-tools templates.
+@pytest.mark.parametrize("key", [
+    "django-insecure-auth-service-change-this-in-production",
+    "django-insecure-change-this-in-production",
+    "django-insecure-shop-change-this",
+    "django-insecure-my_shop-2-dev-only",
+    "django-insecure-dev-shop-committed-local-only-never-deploy",
+    "django-insecure-dev-shop-jwt-committed-local-only",
+    "django-insecure-boot-smoke-only",
+    "shop-test-only-not-a-deployment-secret-0123456789",
+    "change_me_to_a_long_random_string",
+    "change_me_to_another_long_random_string",
+])
+def test_every_key_ever_shipped_is_recognised(key):
+    assert is_shipped_secret_key(key)
+
+
+@pytest.mark.parametrize("key", [
+    STARTPROJECT_KEY,
+    REAL_KEY,
+    "test-secret-key-not-for-production",
+    "codegen-not-a-real-secret",
+    "x" + "change_me_to_a_long_random_string",
+])
+def test_other_keys_are_not_taken_for_shipped_ones(key):
+    assert not is_shipped_secret_key(key)
+
+
+@pytest.mark.parametrize("key", [
+    "test-secret-key-not-for-production", "codegen-not-a-real-secret",
+])
+def test_the_keys_of_library_test_suites_start(key):
+    """Those suites run without DEBUG and without a posture."""
+    with override_settings(SECRET_KEY=key, DEBUG=False):
+        verify_signing_keys()
+
+
 def test_an_empty_key_refuses_to_start():
     with override_settings(SECRET_KEY="", DEBUG=False):
         with pytest.raises(ImproperlyConfigured, match="SECRET_KEY is empty"):
@@ -108,16 +146,17 @@ def test_the_defaults_of_the_core_settings_are_listed():
     """A key default in the shipped settings is a listed literal, or another
     setting that is checked itself."""
     source = Path(prodguard.__file__).with_name("settings.py").read_text(encoding="utf-8")
-    defaults = {
-        node.targets[0].id: node.value.args[1]
-        for node in ast.parse(source).body
+    defaults = [
+        (node.targets[0].id, node.value.args[1])
+        for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.Assign)
         and getattr(node.targets[0], "id", "") in ("SECRET_KEY", "JWT_SECRET_KEY")
-    }
-    assert is_shipped_secret_key(defaults["SECRET_KEY"].value)
-    jwt_default = defaults["JWT_SECRET_KEY"]
-    assert getattr(jwt_default, "id", None) == "SECRET_KEY" or is_shipped_secret_key(
-        jwt_default.value)
+    ]
+    assert {name for name, _default in defaults} == {"SECRET_KEY", "JWT_SECRET_KEY"}
+    for name, default in defaults:
+        if name == "JWT_SECRET_KEY" and getattr(default, "id", None) == "SECRET_KEY":
+            continue
+        assert is_shipped_secret_key(default.value)
 
 
 @pytest.mark.parametrize("key, starts", [("", False), (REAL_KEY, True)], ids=["empty", "real"])

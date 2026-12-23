@@ -298,7 +298,13 @@ and does not stop the start. To fix a difference, pass the value explicitly,
 or make the call at the end of the module `DJANGO_SETTINGS_MODULE` names. The
 same step refuses to start when `django.conf.settings` lacks names its module
 defines (the module was imported directly and something used
-`django.conf.settings` before it finished).
+`django.conf.settings` before it finished, or the names were assigned on it
+after Django had loaded it); a settings object that is not Django's own is not
+asked. After that step reads are cached as usual, without looking at the stack.
+Without the core app in `INSTALLED_APPS` the end of `django.setup()` counts
+instead, and nothing is compared.
+A settings package whose `__init__.py` imports a layer is warned about, not
+refused: leave that file empty.
 `STAPEL_CORE["EARLY_SETTINGS_READ"] = "warn"` logs both instead. Settings
 layers are recognised by the top-level package they share with the settings
 module. Code that needs one setting at that stage uses `host_setting(name,
@@ -1741,9 +1747,12 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
 - **Bootstrap.** Prod settings resolve `SECRET_KEY` before `django.setup()`;
   the provider is then taken from the explicit `STAPEL_SECRETS_PROVIDER` env
   var (the generic `PROVIDER` key stays `no_env`). `django/settings.py`
-  resolves `SECRET_KEY`/`JWT_SECRET_KEY` through this seam. At startup the
-  bootstrap provider and its cached values are dropped, and
-  `STAPEL_SECRETS["PROVIDER"]` applies from then on.
+  resolves `SECRET_KEY`/`JWT_SECRET_KEY` through `get_signing_secret`: its
+  development default stands in only for the environment provider, any other
+  provider must hold the key or the start fails with `SecretUnavailable`
+  (`JWT_SECRET_KEY` is not required in RS256 mode). At startup the bootstrap
+  provider and its cached values are dropped; from then on
+  `STAPEL_SECRETS["PROVIDER"]` applies when set, else the env var.
 - **Cache/rotation.** Values are memoized for `CACHE_TTL`; `invalidate_secret()`
   forces an eager re-read (stapel-vault's rotation hook). Misses are never
   cached.

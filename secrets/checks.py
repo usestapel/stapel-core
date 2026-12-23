@@ -18,15 +18,15 @@ W002_NOT_A_PROVIDER = "stapel_core.secrets.W002"
 def check_secrets_provider(app_configs=None, **kwargs):
     from django.utils.module_loading import import_string
 
-    from .conf import secrets_settings
+    from . import _provider_spec
 
-    value = secrets_settings.PROVIDER
+    spec = value = _provider_spec()
     if isinstance(value, str):
         try:
             value = import_string(value)
         except ImportError as exc:
             return [checks.Warning(
-                f"STAPEL_SECRETS['PROVIDER'] ({secrets_settings.PROVIDER!r}) "
+                f"STAPEL_SECRETS['PROVIDER'] ({spec!r}) "
                 f"cannot be imported: {exc}. get_secret() will raise on the "
                 "first secret read.",
                 hint="Point PROVIDER at a class/instance with a "
