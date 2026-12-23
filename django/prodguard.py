@@ -136,7 +136,7 @@ def guard_db_password(password: str | None) -> None:
 #: ``SECRET_KEY`` and ``JWT_SECRET_KEY`` alike: the default
 #: of ``stapel_core.django.settings`` and what stapel-tools writes into a
 #: project (``{slug}`` is the project's slug). A value added to a template or
-#: used as a default is added here.
+#: used as a default is added here and to the check in CHANGELOG.md.
 SHIPPED_SECRET_KEYS = (
     "django-insecure-auth-service-change-this-in-production",
     "django-insecure-change-this-in-production",
@@ -240,11 +240,11 @@ def verify_signing_keys() -> None:
         return
     if is_shipped_secret_key(str(jwt_key)):
         logger.warning(
-            "The key that signs JWTs is a value shipped with the framework. When "
-            "JWT_SECRET_KEY is not set, it is derived from the SECRET_KEY the "
-            "core settings saw when they were imported. Set JWT_SECRET_KEY "
-            "(environment, provider, or in settings); a later release will "
-            "refuse to start."
+            "The key that signs JWTs is a value shipped with the framework: "
+            "issuing or verifying a token fails until JWT_SECRET_KEY is set to a "
+            "value of its own (environment, provider, or in settings). When it "
+            "is not set, it is derived from the SECRET_KEY the core settings saw "
+            "when they were imported. A later release will refuse to start."
         )
     elif str(jwt_key) == secret:
         logger.warning(

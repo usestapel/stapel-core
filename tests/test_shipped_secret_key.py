@@ -2,6 +2,7 @@
 import ast
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -148,7 +149,8 @@ def test_a_shipped_jwt_key_starts_and_is_logged_once(key, caplog):
             verify_signing_keys()
     (record,) = caplog.records
     assert "key that signs JWTs is a value shipped" in record.getMessage()
-    assert "a later release will refuse to start" in record.getMessage()
+    assert "issuing or verifying a token fails until JWT_SECRET_KEY is set" in record.getMessage()
+    assert "A later release will refuse to start" in record.getMessage()
     assert key not in caplog.text
 
 
@@ -176,6 +178,36 @@ def test_a_jwt_key_shared_with_secret_key_is_logged_once(declared, caplog):
     (record,) = caplog.records
     assert "JWTs are signed with SECRET_KEY" in record.getMessage()
     assert REAL_KEY not in caplog.text
+
+
+def documented_check():
+    changelog = Path(__file__).parents[1] / "CHANGELOG.md"
+    (check,) = re.findall(
+        r"```python\n(import re\nfrom django\.conf import settings as s\n.*?)```",
+        changelog.read_text(encoding="utf-8"), re.S)
+    return check
+
+
+def test_the_documented_check_knows_every_shipped_key():
+    patterns = re.search(r"^P = (\[.*?^\])", documented_check(), re.S | re.M)[1]
+    assert ast.literal_eval(patterns) == [
+        *(key.replace("{slug}", ".+") for key in SHIPPED_SECRET_KEYS), ""]
+
+
+@pytest.mark.parametrize("values, found", [
+    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": OTHER_KEY}, (False, False)),
+    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": "django-insecure-shop-dev-only"}, (False, True)),
+    ({"SECRET_KEY": " change_me_to_a_long_random_string", "JWT_SECRET_KEY": REAL_KEY}, (True, False)),
+    ({"SECRET_KEY": "", "JWT_SECRET_KEY": ""}, (True, True)),
+    ({"SECRET_KEY": REAL_KEY, "JWT_SECRET_KEY": "", "JWT_ALGORITHM": "RS256"}, (False, False)),
+], ids=["own", "shipped jwt", "shipped secret", "empty", "rs256"])
+def test_the_documented_check_prints_only_booleans(values, found, capsys):
+    with override_settings(**values, DEBUG=False):
+        exec(documented_check(), {})
+    assert capsys.readouterr().out == (
+        f"SECRET_KEY empty or shipped: {found[0]}\n"
+        f"JWT key empty or shipped: {found[1]}\n"
+        "DEBUG: False\n")
 
 
 def test_the_defaults_of_the_core_settings_are_listed():

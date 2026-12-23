@@ -87,6 +87,8 @@ def load_jwt_config_from_settings():
         config_params["secret_key"] = ""  # Not used for RS256
     else:
         secret = hmac_signing_key()
+        if isinstance(secret, str) and not secret.strip():
+            secret = ""  # a blank key is no key
         _refuse_public_key(secret)
         config_params["secret_key"] = secret
 

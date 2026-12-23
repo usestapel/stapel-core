@@ -89,8 +89,9 @@ class TestLoadJWTConfigFromSettings:
             token = handler.generate_access_token({"user_id": "u-1"})
             assert handler.decode_token(token)["user_id"] == "u-1"
 
-    def test_hs256_empty_secret(self):
-        with override_settings(JWT_SECRET_KEY="", DEBUG=False):
+    @pytest.mark.parametrize("key", ["", " \n"], ids=["empty", "blank"])
+    def test_hs256_empty_secret(self, key):
+        with override_settings(JWT_SECRET_KEY=key, DEBUG=False):
             with pytest.raises(ImproperlyConfigured, match="JWT is configured for HS256"):
                 jwt_utils.load_jwt_config_from_settings()
         with override_settings(JWT_SECRET_KEY="", DEBUG=True):

@@ -2,6 +2,56 @@
 
 ## [Unreleased]
 
+### This patch can stop a start, or requests that carry a token
+
+**The start is refused** when
+
+- `SECRET_KEY` is empty or one of the values stapel-core or stapel-tools ships,
+  outside `DEBUG` and the prototype stage of `STAPEL_POSTURE`. The only way
+  past it is a key of your own;
+- a library setting read while the settings were loading differs from its final
+  value. `STAPEL_CORE = {"EARLY_SETTINGS_READ": "warn"}` logs it and starts;
+- a selected secrets provider lacks a signing key (Upgrade, item 1).
+
+**The service starts, but issuing or verifying a token fails** when `DEBUG` is
+off and the key that signs HS256 JWTs is empty or a shipped value. The only way
+past it is a `JWT_SECRET_KEY` of your own.
+
+**Check the keys before upgrading**, on the release you run now: save this as
+`check.py` and run `python manage.py shell < check.py` in a fresh process of
+each service, with its production environment. It prints no key.
+
+```python
+import re
+from django.conf import settings as s
+from django.core.exceptions import ImproperlyConfigured
+P = [
+    "django-insecure-auth-service-change-this-in-production",
+    "django-insecure-change-this-in-production",
+    "django-insecure-.+-change-this",
+    "django-insecure-.+-dev-only",
+    "django-insecure-dev-.+-committed-local-only-never-deploy",
+    "django-insecure-dev-.+-jwt-committed-local-only",
+    "django-insecure-boot-smoke-only",
+    "django-insecure-codegen-only",
+    ".+-test-only-not-a-deployment-secret-0123456789",
+    "change_me_to_a_long_random_string",
+    "change_me_to_another_long_random_string",
+    "",
+]
+def bad(name):
+    try:
+        value = str(getattr(s, name) or "").strip()
+    except ImproperlyConfigured:
+        value = ""
+    return any(re.fullmatch(p, value) for p in P)
+hs256 = getattr(s, "JWT_ALGORITHM", "HS256") != "RS256"
+jwt = "JWT_SECRET_KEY" if hasattr(s, "JWT_SECRET_KEY") else "SECRET_KEY"
+print("SECRET_KEY empty or shipped:", bad("SECRET_KEY"))
+print("JWT key empty or shipped:", hs256 and bad(jwt))
+print("DEBUG:", bool(s.DEBUG))
+```
+
 ### Upgrade
 
 1. **Plan a key rotation if you select a secrets provider.** A deployment that
@@ -41,11 +91,11 @@
    to load can pass a throwaway random `SECRET_KEY`.
    Logged and not refused:
    - the key that signs HS256 JWTs (`JWT_SECRET_KEY`, else `SECRET_KEY`) is a
-     shipped value. The start will be refused in a later release; the JWT
-     configuration already refuses such a key on first use. A prototype-stage
-     deployment with `DEBUG` off starts with a shipped JWT key, without the log
-     line, but cannot issue or verify tokens until `JWT_SECRET_KEY` is set to a
-     value of its own. If a settings
+     shipped value. From this release the JWT configuration refuses every
+     shipped key on first use: the service starts, and issuing or verifying a
+     token fails until `JWT_SECRET_KEY` is set to a value of its own. This
+     includes the prototype stage with `DEBUG` off, where the log line is not
+     written. The start will be refused in a later release. If a settings
      module assigns `SECRET_KEY` below the star-import of the core settings,
      assign `JWT_SECRET_KEY` as well, or set both in the environment or the
      provider: the core settings derive the second from the first when they are
