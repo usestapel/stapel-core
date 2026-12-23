@@ -436,9 +436,9 @@ class TestConcurrentFirstSight:
         synced = []
         real_sync = jwt_utils._sync_user_from_jwt
 
-        def spy(user, user_data):
+        def spy(user, *args, **kwargs):
             synced.append(str(user.pk))
-            return real_sync(user, user_data)
+            return real_sync(user, *args, **kwargs)
 
         monkeypatch.setattr(jwt_utils, "_sync_user_from_jwt", spy)
         with override_settings(**CONSUMER):
