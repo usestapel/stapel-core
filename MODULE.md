@@ -2664,7 +2664,8 @@ projection handler; the default is `"token"`.
 Consumer mode is `JWT_CREATE_USERS_FROM_TOKEN = True`, issuer mode is anything
 else: the setting that already decides the staff columns. `is_anonymous`
 decides what is stated; without it `auth_type` does (`"anonymous"` is a
-guest); a null is an absent field. The other claims of the same token are
+guest); a null is an absent field, and `false` next to an empty `auth_type`
+states nothing (it is an unknown copy, read raw by another service). The other claims of the same token are
 applied as before. When nothing changes there is no `save()`.
 
 **Is this account a guest?** `stapel_core.django.users.guest_status(user)`

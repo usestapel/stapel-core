@@ -25,11 +25,13 @@ AUTH_TYPE_UNKNOWN = ""
 def stated_guest(claims: Mapping[str, Any]) -> Optional[bool]:
     """What *claims* (a token's or an event's) say: guest, registered, or
     ``None`` for neither. The flag decides; without it ``auth_type`` does. A
-    key with no value says nothing."""
+    key with no value says nothing, and neither does ``False`` next to an
+    empty ``auth_type``: that is the two columns of an unknown copy, passed on
+    by a service that read them raw."""
     flag = claims.get("is_anonymous")
-    if flag is not None:
-        return bool(flag)
     auth_type = claims.get("auth_type")
+    if flag or (flag is not None and auth_type != AUTH_TYPE_UNKNOWN):
+        return bool(flag)
     if auth_type:
         return auth_type == AUTH_TYPE_GUEST
     return None

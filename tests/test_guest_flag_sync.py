@@ -281,6 +281,8 @@ class TestEveryPathThatCreatesACopy:
         ({}, None),
         ({"is_anonymous": None}, None),
         ({"email": "a@example.com"}, None),
+        # The columns of an unknown copy, read raw and passed on.
+        ({"is_anonymous": False, "auth_type": ""}, None),
     ], ids=str)
     def test_the_flag_is_stored_or_its_absence_is(self, copies, path, data, status):
         uid = str(uuid.uuid4())
