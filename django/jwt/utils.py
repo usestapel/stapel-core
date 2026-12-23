@@ -95,15 +95,14 @@ def load_jwt_config_from_settings():
 
 def _refuse_public_key(secret) -> None:
     """Refuse a missing or well-known HMAC key: with it anyone can mint
-    superuser tokens. ``DEBUG`` and the prototype stage are exempt, as in
-    ``prodguard.verify_signing_keys``."""
+    superuser tokens. Only ``DEBUG`` is exempt; the prototype stage, which
+    ``prodguard.verify_signing_keys`` lets start, is not."""
     from django.conf import settings
     from django.core.exceptions import ImproperlyConfigured
 
-    from stapel_core.django import presets
     from stapel_core.django.prodguard import is_shipped_secret_key
 
-    if getattr(settings, "DEBUG", False) or presets.stage() == "prototype":
+    if getattr(settings, "DEBUG", False):
         return
     if not secret or secret.startswith("django-insecure-"):
         raise ImproperlyConfigured(

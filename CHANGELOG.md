@@ -42,7 +42,10 @@
    Logged and not refused:
    - the key that signs HS256 JWTs (`JWT_SECRET_KEY`, else `SECRET_KEY`) is a
      shipped value. The start will be refused in a later release; the JWT
-     configuration already refuses such a key on first use. If a settings
+     configuration already refuses such a key on first use. A prototype-stage
+     deployment with `DEBUG` off starts with a shipped JWT key, without the log
+     line, but cannot issue or verify tokens until `JWT_SECRET_KEY` is set to a
+     value of its own. If a settings
      module assigns `SECRET_KEY` below the star-import of the core settings,
      assign `JWT_SECRET_KEY` as well, or set both in the environment or the
      provider: the core settings derive the second from the first when they are
@@ -97,8 +100,8 @@
   `STAPEL_SECRETS["PROVIDER"]`) were not honoured in projects that star-import
   the core settings; they are now.
 - The JWT configuration refuses every key shipped by stapel-core or
-  stapel-tools, not only the `django-insecure-` ones. `DEBUG` is exempt as
-  before; the prototype stage of `STAPEL_POSTURE` now is too.
+  stapel-tools, not only the `django-insecure-` ones. `DEBUG` is exempt, as
+  before.
 
 ## [0.107.0] — 2026-12-17
 

@@ -77,15 +77,17 @@ class TestLoadJWTConfigFromSettings:
     ])
     def test_hs256_shipped_secret(self, key):
         prototype = {"PRESET": "private_space", "OPTIONS": {"stage": "prototype"}}
-        with override_settings(JWT_SECRET_KEY=key, DEBUG=False):
-            with pytest.raises(ImproperlyConfigured, match="Set JWT_SECRET_KEY ") as refusal:
-                jwt_utils.load_jwt_config_from_settings()
-        assert key not in str(refusal.value)
-        for exempt in ({"DEBUG": True}, {"DEBUG": False, "STAPEL_POSTURE": prototype}):
-            with override_settings(JWT_SECRET_KEY=key, **exempt):
-                handler = JWTHandler(jwt_utils.load_jwt_config_from_settings())
-                token = handler.generate_access_token({"user_id": "u-1"})
-                assert handler.decode_token(token)["user_id"] == "u-1"
+        for posture in (None, prototype):
+            with override_settings(
+                JWT_SECRET_KEY=key, DEBUG=False, STAPEL_POSTURE=posture
+            ):
+                with pytest.raises(ImproperlyConfigured, match="Set JWT_SECRET_KEY ") as refusal:
+                    jwt_utils.load_jwt_config_from_settings()
+            assert key not in str(refusal.value)
+        with override_settings(JWT_SECRET_KEY=key, DEBUG=True):
+            handler = JWTHandler(jwt_utils.load_jwt_config_from_settings())
+            token = handler.generate_access_token({"user_id": "u-1"})
+            assert handler.decode_token(token)["user_id"] == "u-1"
 
     def test_hs256_empty_secret(self):
         with override_settings(JWT_SECRET_KEY="", DEBUG=False):
