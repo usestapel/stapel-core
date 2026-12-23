@@ -16,9 +16,8 @@ class CustomMetadata(SimpleMetadata):
     """A metadata class no default could be mistaken for."""
 
 
-# The trap. A project writes `import stapel_core.django` (or a star-import of
-# stapel_core.django.settings) here, above its own REST_FRAMEWORK.
-import stapel_core.django  # noqa: E402,F401
+# The trap: a project imports DRF views here, above its own REST_FRAMEWORK.
+import rest_framework.generics  # noqa: E402,F401
 
 SECRET_KEY = "drf-import-order-settings-not-for-production"
 DEBUG = False

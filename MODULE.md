@@ -304,8 +304,8 @@ asked. After that step reads are cached as usual, without looking at the stack.
 Without the core app in `INSTALLED_APPS` the end of `django.setup()` counts
 instead, and nothing is compared.
 A settings package whose `__init__.py` imports a layer is warned about, not
-refused, and not even warned about when that layer star-imports the core
-settings: leave that file empty.
+refused. When that layer star-imports the core settings, the warning appears
+only if a Django setting stands above the star-import. Leave that file empty.
 `STAPEL_CORE["EARLY_SETTINGS_READ"] = "warn"` logs both instead. Settings
 layers are recognised by the top-level package they share with the settings
 module. Code that needs one setting at that stage uses `host_setting(name,
@@ -1589,10 +1589,9 @@ class APIView(View):
     metadata_class = api_settings.DEFAULT_METADATA_CLASS
 ```
 
-A project on this core imports DRF *from inside its settings module* —
-`config/settings/base.py` does `import stapel_core.django`, which reaches
-`rest_framework.views` through the OpenAPI seam — and it does so **above** its
-own `REST_FRAMEWORK = {...}`. At that moment Django is reading a half-built
+The trap is a settings module that imports DRF, itself or through a library,
+**above** its own `REST_FRAMEWORK = {...}`. Importing `stapel_core.django` or
+its settings helpers does not import DRF. At that moment Django is reading a half-built
 `Settings` object (setting `_wrapped` only after the module finishes, so an
 access from inside it re-enters `_setup()` and sees the attributes defined so
 far), the key does not exist yet, and DRF binds its own defaults. The
@@ -3430,6 +3429,23 @@ JWT/CORS/session env-driven config, `get_default_database()`,
 `get_common_templates()`, `get_staticfiles_dirs()`, `setup_sentry()`).
 Everything is a plain module-level name — a service overrides by assignment
 after the star-import; env vars drive deployment differences.
+
+**What a settings module may import.** `stapel_core.django` and
+`stapel_core.django.openapi` export their names lazily, so importing either
+package, or `settings`, `presets`, `prodguard`, `hosts`, `mounts`, `db` or
+`openapi.swagger` from them, imports no Django REST Framework and does not read
+`django.conf.settings`. Taking an exported name (`from stapel_core.django
+import AnchorPagination`, `from stapel_core.django import *`) loads the module
+that defines it: do that outside the settings module. A submodule is loaded by
+importing it, not by `import stapel_core.django`.
+
+System checks (tag `stapel_settings`, `django/settings_checks.py`), registered
+without the core app too:
+
+| Check | Level | Meaning |
+|---|---|---|
+| `stapel_core.settings.W001` | Warning | the settings module uses core's settings helpers (`stapel_core.django.settings`, or `openapi.swagger`, which reads it) and the core app (`stapel_core.django.apps.CommonDjangoConfig`) is not in `INSTALLED_APPS`, so its start-up refusals and checks do not run |
+| `stapel_core.settings.E002` | Error | the settings module failed to import and Django is running on its defaults, because something in it used `django.conf.settings` first; carries the original error. Not registered when the module fails before importing anything from `stapel_core.django`; not seen by commands that run no checks (`shell`) |
 
 #### Embedded-library static — `get_staticfiles_dirs()` / `stapel_core.staticfiles`
 
