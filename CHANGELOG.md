@@ -51,6 +51,38 @@
 - `next` has to start with `/` or be a full URL. A URL name or a relative name
   in `next` leads to the default page.
 
+### Account state in consumer services
+
+- A token that states the account is inactive (`is_active` present and not
+  true) is refused before a user row is read, created or updated: HTTP
+  authentication, the JWT middleware, `JWTAuthBackend`, the websocket handshake
+  and refresh. The answer no longer depends on the cache. A token without the
+  claim is judged as before.
+- A local user row that is inactive or was erased is not updated from a token.
+- The Django session of a consumer ends with the account. On every request that
+  reads its user the session is checked against the same rules as a token; a
+  banned, deleted, deactivated or inactive user is signed out and the session is
+  flushed, with or without a token in the request. At the issuer only a ban does
+  this; the row there stays with the session's own backend. An unreachable revocation
+  store refuses the request and keeps the session.
+- `load_user_by_uid()` and `jwt_provider.refresh_access_token()` apply the same
+  rules, so a consumer with `JWT_REFRESH_ALLOWED` refuses a deactivated account.
+- New module `stapel_core.django.jwt.guard`: `account_refusal()` is the one
+  place these rules live.
+
+**Upgrade.** A consumer now refuses a token that says the account is inactive,
+whatever the cache holds, and a session in a consumer ends with the account.
+Where the issuer deactivates accounts, upgrade the consumers first or together
+with it. After a reactivation the user needs a new token: one minted while the
+account was inactive stays refused, at the issuer too.
+`get_or_create_user_from_jwt()` returns `None` for claims with
+`is_active: false`; code that calls it with something other than a token has to
+handle that. Deactivation and deletion records are kept for
+`STAPEL_JWT_TOMBSTONE_TTL` (default: the refresh token lifetime); set it at the
+issuer to no less than the longest `SESSION_COOKIE_AGE` of the consumers. A
+request with a Django session costs up to three more cache reads and no
+database query.
+
 ## [0.107.1] — 2026-12-23
 
 ### This patch can stop a start, or requests that carry a token

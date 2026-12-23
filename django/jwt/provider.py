@@ -361,7 +361,17 @@ class JWTProvider:
         # Validate first so the ban check sees the token's real identity, and
         # so a revoked refresh token never reaches the minting step at all.
         user_data = self._manager.validate_refresh_token(refresh_token)
-        if not user_data or self._user_banned(user_data):
+        if not user_data:
+            return None
+        # The loader answers for the database; this is what the presented token
+        # and the fleet-wide records say about the account.
+        from .guard import account_refusal
+
+        refusal = account_refusal(claims=user_data, minting=True)
+        if refusal:
+            logger.warning(
+                "Refresh refused: user %s: %s", user_data.get("user_id"), refusal
+            )
             return None
         payload = None
         if _refresh_checks:

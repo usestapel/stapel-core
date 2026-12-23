@@ -287,7 +287,10 @@ def load_user_by_uid(uid: str) -> Optional[Dict[str, Any]]:
     ``JWTRefreshView``.
 
     Returning ``None`` is how a refresh is REFUSED, so this function decides
-    who may still be re-credentialled, and it refuses three cases:
+    who may still be re-credentialled. It asks
+    :func:`~stapel_core.django.jwt.guard.account_refusal`, the same guard that
+    authentication asks (a ban and, in consumer mode, a deactivation at the
+    issuer refuse here too), and these are the cases with a history:
 
     * the uid is **tombstoned** — deleted at the issuer (0.41.0). This is the
       MINT half of the deletion gate; 0.40.0 only closed the authentication
@@ -325,10 +328,11 @@ def load_user_by_uid(uid: str) -> Optional[Dict[str, Any]]:
         Dictionary with fresh user data, or None if the uid is tombstoned or
         the user is missing, deactivated, or unreadable
     """
-    from .tombstone import is_user_tombstoned
+    from .guard import account_refusal, row_refusal
 
-    if is_user_tombstoned(uid):
-        logger.warning(f"Refusing to re-mint for deleted user: {uid}")
+    refusal = account_refusal(uid, minting=True)
+    if refusal:
+        logger.warning("Refusing to re-mint for user %s: %s", uid, refusal)
         return None
 
     User = _get_user_model()
@@ -341,8 +345,9 @@ def load_user_by_uid(uid: str) -> Optional[Dict[str, Any]]:
         logger.error(f"Error loading user by uid: {e}")
         return None
 
-    if not getattr(user, "is_active", True):
-        logger.warning(f"Refusing to re-mint for deactivated user: {uid}")
+    refusal = row_refusal(user)
+    if refusal:
+        logger.warning("Refusing to re-mint for user %s: %s", uid, refusal)
         return None
 
     try:
@@ -519,6 +524,11 @@ def get_or_create_user_from_jwt(user_data: Dict[str, Any], reasons: list = None)
     else (measured on a deployed fleet, 0.41.0). A gate a credential can
     satisfy by asserting its own conclusion is not a gate.
 
+    The claim counts in the other direction only: a token that states the
+    account is inactive is refused before any row is read, created or synced.
+    An absent claim says nothing. The order is that of
+    :func:`~stapel_core.django.jwt.guard.account_refusal`.
+
     Args:
         user_data: User data from a token that has ALREADY been validated
 
@@ -565,42 +575,30 @@ def resolve_jwt_user(user_data: Dict[str, Any]):
 
 def _resolve_jwt_user(user_data: Dict[str, Any], reasons: list):
     """The body of the two functions above. *reasons* collects the refusal."""
-    # Deletion tombstone, consumer mode only (0.40.0). This is the one gate
-    # that has to run BEFORE the row is consulted at all: in consumer mode a
-    # missing row is not evidence of anything — it is the normal first-contact
-    # case the mode exists to handle — so "deleted" has to be a fact carried
-    # from the issuer, not inferred here. Issuer mode skips it: the local
-    # database IS the account there, a deleted user simply is not found, and
-    # this service should not pay a cache read per request to be told that.
-    if _create_users_from_token():
-        uid = user_data.get("user_id")
-        if uid and _tombstoned(uid):
-            logger.warning(
-                "JWT authentication refused: user %s was deleted at the issuer",
-                uid,
-            )
-            reasons.append("deleted at the issuer")
-            return None
-        # Deactivation, same shape and the same reason it cannot be inferred
-        # locally: the shadow row says whatever the last token wrote, and the
-        # token in hand says the account was live when it was minted. Only
-        # the issuer knows, so the issuer publishes (0.43.0).
-        if uid and _deactivated(uid):
-            logger.warning(
-                "JWT authentication refused: user %s is deactivated at the issuer",
-                uid,
-            )
-            reasons.append("deactivated at the issuer")
-            return None
+    from .guard import account_refusal, row_refusal
+
+    # The token's own claim and the fleet-wide records, BEFORE the row is
+    # consulted at all: in consumer mode a missing row is the normal
+    # first-contact case and a present one says whatever this service last
+    # heard, so "deleted" and "deactivated" are facts carried from the issuer.
+    refusal = account_refusal(claims=user_data)
+    if refusal:
+        logger.warning(
+            "JWT authentication refused: user %s: %s",
+            user_data.get("user_id"), refusal,
+        )
+        reasons.append(refusal)
+        return None
 
     user = _get_or_create_user_from_jwt(user_data, reasons)
 
-    if user is not None and not getattr(user, "is_active", True):
+    refusal = row_refusal(user) if user is not None else None
+    if refusal:
         logger.warning(
-            "JWT authentication refused: user %s is not active",
-            user_data.get("user_id"),
+            "JWT authentication refused: user %s: %s",
+            user_data.get("user_id"), refusal,
         )
-        reasons.append("account is not active")
+        reasons.append(refusal)
         return None
 
     # Bridge to stapel_core.access (AS-1): stamp the validated claim onto the
@@ -625,7 +623,15 @@ def _sync_user_from_jwt(user, user_data: Dict[str, Any]):
     the winner's row untouched, so the claims that request carried — a
     changed email, a staff flag, new roles — were dropped on the floor and
     only landed on whatever request came next.
+
+    An inactive or erased row is returned as it is: nothing a token carries is
+    written onto it, and the caller refuses it.
     """
+    from .guard import row_refusal
+
+    if row_refusal(user):
+        return user
+
     pk = user_data.get("user_id")
 
     # Staff status sync-down (admin-suite AS-2, c.3). ``changed`` lists the

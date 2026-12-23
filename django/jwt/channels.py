@@ -367,9 +367,11 @@ def _authenticate_token(token: str):
     ``get_or_create_user_from_jwt`` (which also stamps the transient
     staff-roles claim used by ``stapel_core.access``).
 
-    Returns ``(user, claims)`` on success, ``(None, None)`` otherwise. Runs in
+    Returns ``(user, claims)`` on success, ``(None, claims)`` for a verified
+    token that states its account is inactive, ``(None, None)`` otherwise. Runs in
     a thread via ``database_sync_to_async`` (it touches the cache and the ORM).
     """
+    from .guard import claims_refusal
     from .provider import jwt_provider
     from .authentication import is_user_blacklisted
     from .utils import get_or_create_user_from_jwt
@@ -387,7 +389,7 @@ def _authenticate_token(token: str):
 
     user = get_or_create_user_from_jwt(claims)
     if not user:
-        return None, None
+        return None, (claims if claims_refusal(claims) else None)
 
     return user, claims
 
@@ -416,6 +418,11 @@ def _authenticate_cookie(token: str | None, refresh_token: str | None):
         user, claims = _authenticate_token(token)
         if user is not None and claims is not None:
             return user, claims, None
+        if claims is not None:
+            # A verified token that states its account is inactive is an
+            # answer, not an expired credential: the refresh cookie beside it
+            # is not asked.
+            return None, None, None
 
     if not refresh_token:
         return None, None, None

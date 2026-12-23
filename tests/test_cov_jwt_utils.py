@@ -294,7 +294,6 @@ class TestGetOrCreateUserFromJWT:
             email="e2@example.com",
             is_staff=False,
             is_superuser=False,
-            is_active=False,
         )
         assert jwt_utils.get_or_create_user_from_jwt(data) is not None
         user.refresh_from_db()
@@ -408,15 +407,15 @@ class TestGetOrCreateUserFromJWT:
 
     @override_settings(JWT_CREATE_USERS_FROM_TOKEN=False)
     def test_active_account_is_not_disabled_by_a_token_either(self):
-        """The rule is symmetric: lifecycle never comes from a bearer token."""
+        """The token is refused; the row it names is not written (0.107.4)."""
         User = get_user_model()
         user = User.objects.create_user(username="open1", email="open1@example.com")
         data = self._data(
             user_id=str(user.pk), email="open1@example.com", is_active=False
         )
-        result = jwt_utils.get_or_create_user_from_jwt(data)
-        result.refresh_from_db()
-        assert result.is_active is True
+        assert jwt_utils.get_or_create_user_from_jwt(data) is None
+        user.refresh_from_db()
+        assert user.is_active is True
 
     def test_consumer_mode_ignores_an_absent_is_active_claim(self):
         """Absence is not information: a pre-claim token must not activate."""

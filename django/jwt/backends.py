@@ -8,6 +8,7 @@ import logging
 from django.contrib.auth.backends import BaseBackend
 from django.contrib.auth import get_user_model
 
+from .guard import session_backend_user
 from .provider import jwt_provider
 from .utils import get_or_create_user_from_jwt
 
@@ -74,7 +75,8 @@ class JWTAuthBackend(BaseBackend):
         authenticated. It therefore has to re-apply the account-lifecycle
         gate — ``ModelBackend.get_user`` does (``user_can_authenticate``), and
         an override that quietly drops it lets a deactivated account keep a
-        live session until the session cookie itself expires.
+        live session until the session cookie itself expires. The rest of the
+        guard applies as well (``guard.session_backend_user``).
 
         Args:
             user_id: User primary key
@@ -89,4 +91,4 @@ class JWTAuthBackend(BaseBackend):
         if not getattr(user, "is_active", True):
             logger.debug("Session user %r is not active; resolving to None", user_id)
             return None
-        return user
+        return session_backend_user(user)

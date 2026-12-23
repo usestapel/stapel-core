@@ -266,14 +266,14 @@ class TestTheClaimNoLongerMovesIsActive:
     def test_a_false_claim_does_not_deactivate_a_local_row_either(self, consumer_mode):
         """Not synced in EITHER direction — the column is a local decision now.
 
-        Fleet-wide lifecycle travels in the revocation namespace, which is
-        checked before any claim is trusted, so the column has no second job.
+        The token itself is refused (0.107.4): it states that the account is
+        inactive. That refusal writes nothing.
         """
         user = get_user_model().objects.create(username=f"d-{uuid.uuid4().hex[:8]}")
         claims = _claims(user)
         claims["is_active"] = False
 
-        assert get_or_create_user_from_jwt(claims) is not None
+        assert get_or_create_user_from_jwt(claims) is None
 
         user.refresh_from_db()
         assert user.is_active is True

@@ -333,7 +333,8 @@ class TestGetOrCreateUserFromJwt:
             email=data["email"],
             username=data["username"],
         )
-        assert get_or_create_user_from_jwt(claims_inactive) is not None
+        # Refused since 0.107.4, and the refusal writes nothing.
+        assert get_or_create_user_from_jwt(claims_inactive) is None
         user.refresh_from_db()
         assert user.is_active, "the claim wrote itself onto the row"
 

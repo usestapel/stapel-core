@@ -18,6 +18,7 @@ from django.utils.deprecation import MiddlewareMixin
 from django.contrib.auth import login
 from django.conf import settings
 
+from .guard import end_refused_session, guard_session_user
 from .utils import (
     get_or_create_user_from_jwt,
     extract_jwt_from_request,
@@ -99,6 +100,8 @@ class JWTAuthMiddleware(MiddlewareMixin):
         Process incoming request for JWT authentication.
 
         Flow:
+        0. Put the session user behind the account guard, on every path and
+           with or without a token (lazy: costs nothing until it is read)
         1. Skip if path doesn't need auth
         2. Extract tokens
         3. Check blacklist -> reject if blacklisted
@@ -106,6 +109,8 @@ class JWTAuthMiddleware(MiddlewareMixin):
         5. If invalid, try refresh (if allowed)
         """
         path = request.path
+
+        guard_session_user(request)
 
         # Step 1: Skip paths that don't need auth
         if self._should_skip(path):
@@ -164,7 +169,8 @@ class JWTAuthMiddleware(MiddlewareMixin):
                 request._jwt_clear_cookies = True
                 return None
 
-            self._login_user(request, user_data)
+            if self._login_user(request, user_data) is False:
+                return None
 
             # Check if we should proactively refresh (only if allowed)
             if self._refresh_allowed() and refresh_token and access_token:
@@ -191,7 +197,8 @@ class JWTAuthMiddleware(MiddlewareMixin):
                         logger.warning(f"User blacklisted in middleware (refresh): {uid}")
                         request._jwt_clear_cookies = True
                         return None
-                    self._login_user(request, user_data)
+                    if self._login_user(request, user_data) is False:
+                        return None
                     request._jwt_refreshed = True
                     request._new_access_token = new_access_token
                     # The id, never the e-mail: addresses do not go in logs.
@@ -222,12 +229,18 @@ class JWTAuthMiddleware(MiddlewareMixin):
             request._new_access_token = new_access_token
             logger.debug("Proactive token refresh")
 
-    def _login_user(self, request, user_data: dict):
-        """Get or create user and establish Django session."""
-        user = get_or_create_user_from_jwt(user_data)
+    def _login_user(self, request, user_data: dict) -> bool:
+        """Get or create user and establish Django session.
+
+        False when the token authenticates nobody; a Django session of the
+        same user ends with it.
+        """
+        reasons: list = []
+        user = get_or_create_user_from_jwt(user_data, reasons)
         if not user:
             request._jwt_clear_cookies = True
-            return
+            end_refused_session(request, user_data, reasons[0] if reasons else None)
+            return False
 
         # Session-auth admin: the JWT identity belongs to this request only.
         # login() would flush the session, i.e. sign out an admin who holds a
@@ -237,12 +250,12 @@ class JWTAuthMiddleware(MiddlewareMixin):
         if self._session_auth():
             request.user = user
             request._cached_user = user
-            return
+            return True
 
         # Skip login() if user is already authenticated via session —
         # login() calls rotate_token() which breaks CSRF for admin forms.
         if hasattr(request, 'user') and request.user.is_authenticated and request.user.pk == user.pk:
-            return
+            return True
 
         # Preserve CSRF secret across login() — login() calls rotate_token()
         # which changes the CSRF secret, breaking admin forms that were loaded
@@ -258,6 +271,7 @@ class JWTAuthMiddleware(MiddlewareMixin):
         if csrf_cookie is not None:
             request.META["CSRF_COOKIE"] = csrf_cookie
             request.META["CSRF_COOKIE_NEEDS_UPDATE"] = csrf_needs_update
+        return True
 
     def process_response(self, request, response):
         """

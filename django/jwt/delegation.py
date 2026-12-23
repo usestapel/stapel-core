@@ -343,13 +343,12 @@ def _stored_user(uid) -> Tuple[Optional[Any], Optional[str]]:
     delegated token. No row is a refusal in both modes: a delegated request
     does not create users.
     """
-    from .utils import _create_users_from_token, _deactivated, _get_user_model, _tombstoned
+    from .guard import account_refusal, row_refusal
+    from .utils import _get_user_model
 
-    if _create_users_from_token():
-        if _tombstoned(uid):
-            return None, "deleted at the issuer"
-        if _deactivated(uid):
-            return None, "deactivated at the issuer"
+    refusal = account_refusal(uid)
+    if refusal:
+        return None, refusal
     try:
         user = _get_user_model().objects.filter(pk=uid).first()
     except Exception as exc:  # a malformed id for this primary key type
@@ -359,6 +358,9 @@ def _stored_user(uid) -> Tuple[Optional[Any], Optional[str]]:
     reason = privileged_reason(user)
     if reason:
         return None, f"{reason} principal in the local user row"
+    refusal = row_refusal(user)
+    if refusal:
+        return None, refusal
     return user, None
 
 

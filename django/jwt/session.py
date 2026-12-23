@@ -86,11 +86,18 @@ class EmailAuthBackend(ModelBackend):
         drops it lets a deactivated account keep a live session for the whole
         life of the session cookie — deactivation would only take effect at
         the next login, which is precisely the login that will not happen.
+        The local row may not know yet, so the account also goes through
+        :func:`~stapel_core.django.jwt.guard.account_refusal`: what refuses a
+        token refuses the session it established.
         """
+        from .guard import session_backend_user
+
         user_model = get_user_model()
         try:
             user = user_model.objects.get(pk=user_id)
         except (user_model.DoesNotExist, ValueError, TypeError) as exc:
             logger.debug("Session user %r not resolvable: %s", user_id, exc)
             return None
-        return user if self.user_can_authenticate(user) else None
+        if not self.user_can_authenticate(user):
+            return None
+        return session_backend_user(user)
