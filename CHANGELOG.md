@@ -37,10 +37,14 @@
    and the prototype stage of `STAPEL_POSTURE`, `SECRET_KEY` must be set and
    must not be a value stapel-core or stapel-tools ships. The same holds for the
    key that signs HS256 JWTs (`JWT_SECRET_KEY`, else `SECRET_KEY`) being a
-   shipped value. Set a randomly generated key; there is no other switch. This
-   includes `manage.py` commands run while building an image. Logged and not
-   refused: a `SECRET_KEY` that starts with `django-insecure-` or is shorter
-   than 50 characters, and JWTs signed with `SECRET_KEY` itself.
+   shipped value. Set a randomly generated key; there is no other switch.
+   A settings module that assigns `SECRET_KEY` below the star-import of the core
+   settings must assign `JWT_SECRET_KEY` as well, or set both in the environment
+   or the provider: the core settings derive the second from the first when they
+   are imported. The refusal includes `manage.py` commands run while building an
+   image. Logged and not refused: a `SECRET_KEY` that starts with
+   `django-insecure-` or is shorter than 50 characters, and JWTs signed with
+   `SECRET_KEY` itself.
 
 ### Known limits
 
@@ -50,6 +54,10 @@
 - A settings layer in another top-level package than the settings module is not
   read early: a key it sets reads as the environment value or the default until
   the settings are final.
+- The star-import of the core settings imports Django REST framework, which
+  reads `django.conf.settings` while they load. The core app gives DRF the final
+  values at startup; other code that reads `django.conf.settings` directly in a
+  settings module sees only the names defined so far.
 - Settings computed by properties of a class (django-configurations) are not
   seen by an early read.
 - `get_config` and `resolve_settings_value` called while the settings load
