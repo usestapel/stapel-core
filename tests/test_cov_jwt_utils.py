@@ -68,6 +68,37 @@ class TestLoadJWTConfigFromSettings:
         cfg = jwt_utils.load_jwt_config_from_settings()
         assert cfg.secret_key == "django-insecure-default"
 
+    @pytest.mark.parametrize("key", [
+        "change_me_to_a_long_random_string",
+        "change_me_to_another_long_random_string",
+        "shop-test-only-not-a-deployment-secret-0123456789",
+    ])
+    def test_hs256_shipped_secret(self, key):
+        prototype = {"PRESET": "private_space", "OPTIONS": {"stage": "prototype"}}
+        with override_settings(JWT_SECRET_KEY=key, DEBUG=False):
+            with pytest.raises(ImproperlyConfigured, match="Set JWT_SECRET_KEY") as refusal:
+                jwt_utils.load_jwt_config_from_settings()
+        assert key not in str(refusal.value)
+        for exempt in ({"DEBUG": True}, {"DEBUG": False, "STAPEL_POSTURE": prototype}):
+            with override_settings(JWT_SECRET_KEY=key, **exempt):
+                assert jwt_utils.load_jwt_config_from_settings().secret_key == key
+
+    def test_hs256_empty_secret(self):
+        with override_settings(JWT_SECRET_KEY="", DEBUG=False):
+            with pytest.raises(ImproperlyConfigured, match="JWT is configured for HS256"):
+                jwt_utils.load_jwt_config_from_settings()
+        with override_settings(JWT_SECRET_KEY="", DEBUG=True):
+            with pytest.raises(ValueError, match="requires secret_key"):
+                jwt_utils.load_jwt_config_from_settings()
+
+    @pytest.mark.parametrize("key", [
+        "test-secret-key-not-for-production", "codegen-not-a-real-secret",
+    ])
+    def test_hs256_keys_of_library_test_suites_load(self, key):
+        """Those suites sign JWTs without DEBUG and without a posture."""
+        with override_settings(SECRET_KEY=key, JWT_SECRET_KEY=key, DEBUG=False):
+            assert jwt_utils.load_jwt_config_from_settings().secret_key == key
+
     @override_settings(JWT_ISSUER="https://auth.example.com")
     def test_jwks_url_derived_from_http_issuer(self):
         cfg = jwt_utils.load_jwt_config_from_settings()

@@ -1773,7 +1773,8 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
   `DEBUG` and the prototype stage of `STAPEL_POSTURE` it raises
   `ImproperlyConfigured` for a `SECRET_KEY` that is empty or listed in
   `SHIPPED_SECRET_KEYS`. `STAPEL_PRODGUARD` does not switch it off. Logged
-  only: a listed HS256 signing key (to be refused in a later release), JWTs
+  only: a listed HS256 signing key (the JWT configuration refuses it on first use;
+  the start will be refused in a later release), JWTs
   signed with `SECRET_KEY`, a `django-insecure-` or short `SECRET_KEY`, an empty
   or listed entry in `SECRET_KEY_FALLBACKS`. In RS256 mode the JWT key is not
   looked at.

@@ -99,9 +99,28 @@ def load_jwt_config_from_settings():
                 "Set JWT_SECRET_KEY (or SECRET_KEY) to a strong value, or "
                 "provide JWT_PRIVATE_KEY/JWT_PUBLIC_KEY for RS256."
             )
+        _refuse_shipped_key(str(secret))
         config_params["secret_key"] = secret
 
     return JWTConfig(**config_params)
+
+
+def _refuse_shipped_key(secret: str) -> None:
+    """Refuse a listed key without the ``django-insecure-`` prefix too, with
+    the exemptions of ``prodguard.verify_signing_keys``."""
+    from django.conf import settings
+    from django.core.exceptions import ImproperlyConfigured
+
+    from stapel_core.django import presets
+    from stapel_core.django.prodguard import is_shipped_secret_key
+
+    if getattr(settings, "DEBUG", False) or presets.stage() == "prototype":
+        return
+    if is_shipped_secret_key(secret):
+        raise ImproperlyConfigured(
+            "The key that signs JWTs is a value shipped with the framework. Set "
+            "JWT_SECRET_KEY (environment, provider, or in settings)."
+        )
 
 
 def hmac_signing_key():

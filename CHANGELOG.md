@@ -41,7 +41,8 @@
    to load can pass a throwaway random `SECRET_KEY`.
    Logged and not refused:
    - the key that signs HS256 JWTs (`JWT_SECRET_KEY`, else `SECRET_KEY`) is a
-     shipped value. This will be refused in a later release. If a settings
+     shipped value. The start will be refused in a later release; the JWT
+     configuration already refuses such a key on first use. If a settings
      module assigns `SECRET_KEY` below the star-import of the core settings,
      assign `JWT_SECRET_KEY` as well, or set both in the environment or the
      provider: the core settings derive the second from the first when they are
@@ -95,6 +96,8 @@
 - The secrets provider selectors (`STAPEL_SECRETS_PROVIDER`,
   `STAPEL_SECRETS["PROVIDER"]`) were not honoured in projects that star-import
   the core settings; they are now.
+- The JWT configuration refuses every key shipped by stapel-core or
+  stapel-tools, not only the `django-insecure-` ones.
 
 ## [0.107.0] — 2026-12-17
 
