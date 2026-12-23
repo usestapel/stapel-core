@@ -1,0 +1,136 @@
+"""The startup guard on signing keys (stapel_core.django.prodguard)."""
+import ast
+import logging
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from django.core.exceptions import ImproperlyConfigured
+from django.test import override_settings
+
+from stapel_core.django import prodguard
+from stapel_core.django.prodguard import (
+    SHIPPED_SECRET_KEYS,
+    is_shipped_secret_key,
+    verify_signing_keys,
+)
+
+# The shape startproject generates: Django's prefix and 50 random characters.
+STARTPROJECT_KEY = "django-insecure-" + "k3$v" * 12 + "z9"
+REAL_KEY = "Zk3v9QpL" * 8
+OTHER_KEY = "p7Wm2xRt" * 8
+PROTOTYPE = {"PRESET": "private_space", "OPTIONS": {"stage": "prototype"}}
+LIVE = {"PRESET": "private_space", "OPTIONS": {"stage": "live"}}
+
+
+@pytest.mark.parametrize("key", [k.format(slug="my-app_2") for k in SHIPPED_SECRET_KEYS])
+@pytest.mark.parametrize("posture", [None, LIVE], ids=["undeclared", "live"])
+def test_a_shipped_key_refuses_to_start(key, posture):
+    with override_settings(SECRET_KEY=key, DEBUG=False, STAPEL_POSTURE=posture):
+        with pytest.raises(ImproperlyConfigured) as refusal:
+            verify_signing_keys()
+    assert "shipped with the framework" in str(refusal.value)
+    assert key not in str(refusal.value)
+
+
+def test_an_empty_key_refuses_to_start():
+    with override_settings(SECRET_KEY="", DEBUG=False):
+        with pytest.raises(ImproperlyConfigured, match="SECRET_KEY is empty"):
+            verify_signing_keys()
+
+
+@pytest.mark.parametrize("key", ["", SHIPPED_SECRET_KEYS[0]], ids=["empty", "shipped"])
+@pytest.mark.parametrize("exempt", [
+    {"DEBUG": True}, {"DEBUG": False, "STAPEL_POSTURE": PROTOTYPE},
+], ids=["debug", "prototype"])
+def test_debug_and_the_prototype_stage_start(key, exempt, caplog):
+    with override_settings(SECRET_KEY=key, **exempt):
+        verify_signing_keys()
+    assert not caplog.records
+
+
+def test_the_check_switch_does_not_open_the_guard():
+    with override_settings(
+        SECRET_KEY=SHIPPED_SECRET_KEYS[0], DEBUG=False, STAPEL_PRODGUARD="off"
+    ):
+        with pytest.raises(ImproperlyConfigured):
+            verify_signing_keys()
+
+
+@pytest.mark.parametrize("key, lines", [
+    (STARTPROJECT_KEY, 1), ("short-but-unique", 1), (REAL_KEY, 0),
+], ids=["startproject", "short", "real"])
+def test_other_keys_start_and_weak_ones_are_logged(key, lines, caplog):
+    with override_settings(SECRET_KEY=key, JWT_SECRET_KEY=OTHER_KEY, DEBUG=False):
+        with caplog.at_level(logging.WARNING, logger=prodguard.__name__):
+            verify_signing_keys()
+    assert len(caplog.records) == lines
+    assert key not in caplog.text
+
+
+@pytest.mark.parametrize("key", [k.format(slug="app") for k in SHIPPED_SECRET_KEYS])
+def test_a_shipped_jwt_key_refuses_to_start(key):
+    with override_settings(SECRET_KEY=REAL_KEY, JWT_SECRET_KEY=key, DEBUG=False):
+        with pytest.raises(ImproperlyConfigured, match="JWT_SECRET_KEY is the placeholder") as refusal:
+            verify_signing_keys()
+    assert key not in str(refusal.value)
+
+
+@pytest.mark.parametrize("exempt", [
+    {"DEBUG": True},
+    {"DEBUG": False, "STAPEL_POSTURE": PROTOTYPE},
+    {"DEBUG": False, "JWT_ALGORITHM": "RS256"},
+], ids=["debug", "prototype", "rs256"])
+def test_a_shipped_jwt_key_is_no_matter_when_exempt_or_unused(exempt, caplog):
+    with override_settings(
+        SECRET_KEY=REAL_KEY, JWT_SECRET_KEY=SHIPPED_SECRET_KEYS[0], **exempt
+    ):
+        verify_signing_keys()
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["same value", "fallback"])
+def test_a_jwt_key_shared_with_secret_key_is_logged_once(declared, caplog):
+    with override_settings(SECRET_KEY=REAL_KEY, JWT_SECRET_KEY=REAL_KEY, DEBUG=False):
+        if not declared:
+            from django.conf import settings
+            del settings.JWT_SECRET_KEY
+        with caplog.at_level(logging.WARNING, logger=prodguard.__name__):
+            verify_signing_keys()
+    (record,) = caplog.records
+    assert "JWTs are signed with SECRET_KEY" in record.getMessage()
+    assert REAL_KEY not in caplog.text
+
+
+def test_the_defaults_of_the_core_settings_are_listed():
+    """A key default in the shipped settings is a listed literal, or another
+    setting that is checked itself."""
+    source = Path(prodguard.__file__).with_name("settings.py").read_text(encoding="utf-8")
+    defaults = {
+        node.targets[0].id: node.value.args[1]
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", "") in ("SECRET_KEY", "JWT_SECRET_KEY")
+    }
+    assert is_shipped_secret_key(defaults["SECRET_KEY"].value)
+    jwt_default = defaults["JWT_SECRET_KEY"]
+    assert getattr(jwt_default, "id", None) == "SECRET_KEY" or is_shipped_secret_key(
+        jwt_default.value)
+
+
+@pytest.mark.parametrize("key, starts", [("", False), (REAL_KEY, True)], ids=["empty", "real"])
+def test_the_guard_runs_at_startup(tmp_path, key, starts):
+    """Out of process: ``ready()`` is what a WSGI/ASGI server executes."""
+    (tmp_path / "guard_settings.py").write_text(
+        f"SECRET_KEY = {key!r}\n"
+        'INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth",'
+        ' "stapel_core.django"]\n')
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "from django.core.wsgi import get_wsgi_application; get_wsgi_application()"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+        env={**os.environ, "DJANGO_SETTINGS_MODULE": "guard_settings"})
+    assert (result.returncode == 0) is starts, result.stderr
+    assert ("SECRET_KEY is empty" in result.stderr) is not starts

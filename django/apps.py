@@ -37,6 +37,9 @@ class CommonDjangoConfig(AppConfig):
         from stapel_core import secrets as _secrets
 
         _secrets._reset_state()
+        from stapel_core.django.prodguard import verify_signing_keys
+
+        verify_signing_keys()
 
         # System checks (registered on import; W-level, never block deploys).
         from stapel_core.netintel import checks as _netintel_checks  # noqa: F401

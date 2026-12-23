@@ -86,8 +86,7 @@ def load_jwt_config_from_settings():
 
         config_params["secret_key"] = ""  # Not used for RS256
     else:
-        # For HS256, use secret_key
-        secret = getattr(settings, "JWT_SECRET_KEY", settings.SECRET_KEY)
+        secret = hmac_signing_key()
         # A well-known default secret means anyone can mint superuser tokens.
         # Refuse to start outside DEBUG rather than run forgeable.
         if not getattr(settings, "DEBUG", False) and (
@@ -103,6 +102,18 @@ def load_jwt_config_from_settings():
         config_params["secret_key"] = secret
 
     return JWTConfig(**config_params)
+
+
+def hmac_signing_key():
+    """The shared key JWTs are signed with, or ``None`` in RS256 mode.
+
+    ``JWT_SECRET_KEY``, else ``SECRET_KEY``.
+    """
+    from django.conf import settings
+
+    if getattr(settings, "JWT_ALGORITHM", "HS256") == "RS256":
+        return None
+    return getattr(settings, "JWT_SECRET_KEY", settings.SECRET_KEY)
 
 
 def jwt_cookie_names() -> tuple[str, str]:

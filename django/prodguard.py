@@ -44,7 +44,12 @@ missing secret before the guard even runs; the guard still covers the
 """
 from __future__ import annotations
 
+import logging
+import re
+
 from stapel_core.django.check_guard import declare_security_critical
+
+logger = logging.getLogger(__name__)
 
 MIN_SECRET_LENGTH = 50
 
@@ -124,6 +129,93 @@ def guard_db_password(password: str | None) -> None:
             "real, randomly generated password in the environment before "
             "starting in production (stapel-create-project writes one into "
             ".env automatically — see security-programme.md SEC-6)."
+        )
+
+
+#: Every signing-key value this framework ships or has shipped, for
+#: ``SECRET_KEY`` and ``JWT_SECRET_KEY`` alike: the default
+#: of ``stapel_core.django.settings`` and what stapel-tools writes into a
+#: project (``{slug}`` is the project's slug). A value added to a template or
+#: used as a default is added here.
+SHIPPED_SECRET_KEYS = (
+    "django-insecure-auth-service-change-this-in-production",
+    "django-insecure-change-this-in-production",
+    "django-insecure-{slug}-change-this",
+    "django-insecure-{slug}-dev-only",
+    "django-insecure-dev-{slug}-committed-local-only-never-deploy",
+    "django-insecure-dev-{slug}-jwt-committed-local-only",
+    "django-insecure-boot-smoke-only",
+    "{slug}-test-only-not-a-deployment-secret-0123456789",
+    "change_me_to_a_long_random_string",
+    "change_me_to_another_long_random_string",
+)
+
+_SHIPPED_SECRET_KEY = re.compile(
+    "|".join(re.escape(key).replace(r"\{slug\}", ".+") for key in SHIPPED_SECRET_KEYS)
+)
+
+
+def is_shipped_secret_key(value: str) -> bool:
+    """Is *value* one of :data:`SHIPPED_SECRET_KEYS`, and therefore public?
+
+    A key that only starts with ``django-insecure-`` is not: Django's
+    ``startproject`` generates a unique one per project.
+    """
+    return _SHIPPED_SECRET_KEY.fullmatch(value) is not None
+
+
+def _refuse_shipped(name: str, value: str) -> None:
+    from django.core.exceptions import ImproperlyConfigured
+
+    if is_shipped_secret_key(value):
+        raise ImproperlyConfigured(
+            f"{name} is the placeholder shipped with the framework. "
+            "Set a real, randomly generated secret key."
+        )
+
+
+def verify_signing_keys() -> None:
+    """Refuse to start on a signing key that is empty or shipped.
+
+    ``SECRET_KEY`` must be set and must not be one of
+    :data:`SHIPPED_SECRET_KEYS`; neither may the key that signs JWTs when they
+    are signed with HMAC. Weak or shared keys are logged. Called from
+    ``CommonDjangoConfig.ready()``: WSGI/ASGI servers do not run system
+    checks. Only ``DEBUG`` and the declared prototype stage
+    (``STAPEL_POSTURE``) are exempt; ``STAPEL_PRODGUARD`` is not consulted.
+    """
+    from django.conf import settings
+    from django.core.exceptions import ImproperlyConfigured
+
+    from stapel_core.django import presets
+    from stapel_core.django.jwt.utils import hmac_signing_key
+
+    if settings.DEBUG or presets.stage() == "prototype":
+        return
+    try:
+        secret = str(getattr(settings, "SECRET_KEY", "") or "")
+    except ImproperlyConfigured:  # Django raises on reading an empty key
+        secret = ""
+    if not secret:
+        raise ImproperlyConfigured(
+            "SECRET_KEY is empty. Set a randomly generated secret key."
+        )
+    _refuse_shipped("SECRET_KEY", secret)
+    if secret.startswith("django-insecure-") or len(secret) < MIN_SECRET_LENGTH:
+        logger.warning(
+            "SECRET_KEY is a development key or shorter than %d characters. "
+            "Set a randomly generated secret key for this deployment.",
+            MIN_SECRET_LENGTH,
+        )
+
+    jwt_key = hmac_signing_key()
+    if jwt_key is None:
+        return
+    _refuse_shipped("JWT_SECRET_KEY", str(jwt_key))
+    if str(jwt_key) == secret:
+        logger.warning(
+            "JWTs are signed with SECRET_KEY. Set JWT_SECRET_KEY to a key of "
+            "its own, so that the two can be rotated separately."
         )
 
 
@@ -400,11 +492,14 @@ __all__ = [
     "E002_WEAK_DB_PASSWORD",
     "MIN_SECRET_LENGTH",
     "OFF",
+    "SHIPPED_SECRET_KEYS",
     "W001_PRODGUARD_OFF",
     "check_production_secrets",
     "guard_secret",
     "guard_db_password",
     "guard_cookie_security",
+    "is_shipped_secret_key",
     "prodguard_mode",
     "register_checks",
+    "verify_signing_keys",
 ]

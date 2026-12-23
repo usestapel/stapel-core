@@ -328,7 +328,7 @@ def test_bootstrap_secret_provider_serves_the_settings_modules(project, tmp_path
 def test_declared_secret_provider_applies_after_startup(project, tmp_path):
     (tmp_path / "provider.py").write_text(PROVIDER)
     facts = project(
-        script=SECRETS_RUN, base=SECRETS_BASE,
+        script=SECRETS_RUN, env={"SECRET_KEY": "k" * 60}, base=SECRETS_BASE,
         stand=STAR + 'STAPEL_SECRETS = {"PROVIDER": "provider.Provider"}\n')
     assert facts["runtime"] == "provided"
 

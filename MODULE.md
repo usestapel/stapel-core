@@ -1757,6 +1757,13 @@ DATABASES["default"]["PASSWORD"] = get_secret("POSTGRES_PASSWORD")  # fail-close
   HSTS says so with `STAPEL_TLS_TERMINATED_UPSTREAM = True`; one that
   overwrites `X-Forwarded-Proto` says so with
   `STAPEL_TRUST_PROXY_SSL_HEADER = True`.
+- **prodguard, at startup.** `verify_signing_keys()` runs from
+  `CommonDjangoConfig.ready()`, so WSGI/ASGI servers run it too. Outside
+  `DEBUG` and the prototype stage of `STAPEL_POSTURE` it raises
+  `ImproperlyConfigured` for an empty `SECRET_KEY`, and for a `SECRET_KEY` or
+  HS256 signing key listed in `SHIPPED_SECRET_KEYS`. `STAPEL_PRODGUARD` does not
+  switch it off. A `django-insecure-` or short `SECRET_KEY`, and JWTs signed
+  with `SECRET_KEY`, are logged. In RS256 mode only `SECRET_KEY` is looked at.
 - **prodguard, automatic.** The two functions above are also a system check
   (`stapel_prodguard`, E001/E002), registered from `CommonDjangoConfig.ready()`
   and on the boot-gate roster. They were opt-in for years — imported only by
