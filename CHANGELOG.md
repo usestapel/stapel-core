@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Redirect targets are validated as same-site paths. `JWTCookieLoginView`, both
+  for a user who is already signed in and after the form, and
+  `setup_centralized_admin_login()` follow `next` only to a page of this
+  deployment. Any other value leads to the default page of the view.
+
+### Added
+
+- `stapel_core.django.redirects`: `safe_redirect_path()` and
+  `is_safe_redirect_target()`, the shared validator for a destination that comes
+  from the request. The rules are in MODULE.md, "Redirect targets".
+
+### Upgrade
+
+- A host that deliberately redirected to another host after login must list that
+  host: in `STAPEL_SITES` if this deployment serves it (`https` only), otherwise
+  in `success_url_allowed_hosts` of its `JWTCookieLoginView` subclass. Until
+  then the user lands on the default page. `setup_centralized_admin_login()`
+  reads `STAPEL_SITES` only.
+- `next` has to start with `/` or be a full URL. A URL name or a relative name
+  in `next` leads to the default page.
+
 ## [0.107.2] — 2026-12-23
 
 ### Upgrade

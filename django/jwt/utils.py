@@ -1353,20 +1353,27 @@ def setup_centralized_admin_login(admin_site, auth_service_prefix: str = "auth")
     from django.shortcuts import redirect
     from django.urls import get_script_prefix
 
+    from stapel_core.django.redirects import safe_redirect_path
+
     # Get current service URL prefix
     url_prefix = getattr(settings, "URL_PREFIX", "")
 
     def custom_admin_login(request, extra_context=None):
         """Redirect to centralized auth service for login."""
         # Get the page the user was trying to access
-        # If 'next' parameter exists, use it; otherwise default to current service admin
+        # If 'next' names a page of this deployment, use it; otherwise default
+        # to current service admin
         # (script-prefix aware — survives sub-path deployments).
         root = get_script_prefix()
-        next_url = request.GET.get("next", f"{root}{url_prefix}admin/")
+        next_url = safe_redirect_path(
+            request.GET.get("next"),
+            default=f"{root}{url_prefix}admin/",
+            request=request,
+        )
 
         # Build login URL with next parameter
         login_url = f"{root}{auth_service_prefix}/admin/login/"
-        if next_url and next_url != login_url:
+        if next_url != login_url:
             login_url = f"{login_url}?{urlencode({'next': next_url})}"
 
         return redirect(login_url)

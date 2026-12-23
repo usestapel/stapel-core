@@ -3804,6 +3804,56 @@ registry, so links minted outside a request land off-fleet.
    fine — they are ours, and they go through this same registry as ordinary
    sites.
 
+### Redirect targets — `safe_redirect_path` (`django/redirects.py`)
+
+The one validator for a destination that came from the request: `next`,
+`return_to`, `redirect_after`, a stored return URL, a link in a notification.
+Libraries call it instead of writing their own check.
+
+```python
+from stapel_core.django.redirects import is_safe_redirect_target, safe_redirect_path
+
+target = safe_redirect_path(
+    request.GET.get("next"),
+    default=admin_index_url(),        # your own destination; returned as given
+    request=request,                  # its host is allowed; https is required if it is secure
+    allowed_hosts=["app.example"],    # optional extra hosts, exact host[:port]
+)
+return HttpResponseRedirect(target)   # not redirect(): that also resolves URL names
+
+is_safe_redirect_target(value, request=request)   # the same rules, as a bool
+```
+
+The value comes back exactly as given, or the default does; nothing is trimmed
+or rewritten, and no value raises.
+
+| Accepted | Condition |
+|---|---|
+| A path | starts with one `/`; query and fragment are free |
+| `http(s)://<host>/…` | the host is the request's own or in `allowed_hosts`; `https` only when the request is secure or there is no request |
+| `https://<host>/…` | the host is a host or alias in `STAPEL_SITES`, on the default port |
+
+Everything else gets the default: a non-`str`, an empty value, a relative name
+without a leading `/`, `//host`, any other scheme, user info in the host part,
+surrounding whitespace, a control character or a backslash anywhere, more than
+2048 characters (8192 bytes once encoded).
+
+The path is also percent-decoded **once**, for the check only. The decoded path
+must pass the same rules and hold no `.` or `..` segment. A path that is still
+percent-encoded after that, or is not UTF-8, gets the default; it is never
+decoded again. The query and the fragment are not decoded: `?q=a%0Ab` is an
+ordinary value.
+
+`JWTCookieLoginView` (before and after the form) and
+`setup_centralized_admin_login()` use it. To allow another host:
+
+- a host this deployment serves belongs in `STAPEL_SITES`. That also feeds
+  `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS` and the WebSocket origins, so do not
+  list somebody else's host there;
+- any other host goes into `success_url_allowed_hosts` of your
+  `JWTCookieLoginView` subclass (Django's own attribute), or into
+  `allowed_hosts` of your own call.
+
 ### Sitemap aggregator — `STAPEL_SITEMAP` (`django/sitemap/`)
 
 Site-scoped `sitemap.xml` (index) + `sitemap-<n>.xml` (pages) assembled from
@@ -4392,6 +4442,8 @@ public. `"*"` is not a host name and is not classified here; a caller reading
   string silently assumes the module sits at the domain root and 404s the
   moment the deployment mounts the project under a prefix. Use `reverse()`,
   URL names in settings, or the mount registry (`django/mounts.py`).
+- **Do not redirect to a value from the request unchecked**, and do not write
+  another check for it: `safe_redirect_path()` (`django/redirects.py`).
 - **Action subscribers must be idempotent** — delivery is at-least-once
   (outbox retries, broker redelivery).
 

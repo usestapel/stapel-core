@@ -157,6 +157,10 @@
     {
       "select": "functions",
       "path": "background.py"
+    },
+    {
+      "select": "functions",
+      "path": "django/redirects.py"
     }
   ],
   "surface": {
@@ -411,6 +415,14 @@
     },
     "stapel/admin/no_access.html": {
       "intent": "The page a signed-in non-staff account gets on an admin path (HTTP 403): says the account has no admin access and offers to sign out. Rendered by AdminAccessMiddleware; override the template to restyle, do not bypass the middleware."
+    },
+    "safe_redirect_path": {
+      "kind": "factory",
+      "intent": "The destination for a redirect the caller named (next, return_to, a stored return URL): the value when it is a page of this deployment, else your default."
+    },
+    "is_safe_redirect_target": {
+      "kind": "predicate",
+      "intent": "The same rules as safe_redirect_path as a bool, for a serializer or a form that refuses the value instead of replacing it."
     }
   },
   "requires": []

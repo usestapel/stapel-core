@@ -21,6 +21,7 @@ import logging
 from django.contrib.auth.views import LoginView
 from django.contrib.auth import login
 from django.conf import settings
+from django.http import HttpResponseRedirect
 from django.utils.translation import gettext_lazy as _
 
 from .utils import set_jwt_cookies
@@ -97,12 +98,10 @@ class JWTCookieLoginView(LoginView):
         Redirect if user is already authenticated AND has admin access.
         Shows login form if user is not staff (to allow switching accounts).
         """
-        from django.shortcuts import redirect
-
         if request.user.is_authenticated:
             # Only redirect if user has admin access (is_staff or is_superuser)
             if has_admin_access(request.user):
-                next_url = request.GET.get('next', '')
+                next_url = self._same_site(request, request.GET.get('next'))
                 # Prevent redirect loop - if next is login page, go to admin index
                 if not next_url or '/login' in next_url:
                     # Deployment-canonical admin index (mount/script-prefix
@@ -110,7 +109,7 @@ class JWTCookieLoginView(LoginView):
                     from stapel_core.django.mounts import admin_index_url
                     next_url = admin_index_url()
                 logger.info(f"Staff user {request.user} redirecting to {next_url}")
-                return redirect(next_url)
+                return HttpResponseRedirect(next_url)
             else:
                 # User is authenticated but not staff - clear JWT cookies and session
                 from django.contrib.auth import logout
@@ -121,6 +120,30 @@ class JWTCookieLoginView(LoginView):
                 return self._clear_jwt_cookies(response)
 
         return super().dispatch(request, *args, **kwargs)
+
+    def _same_site(self, request, candidate) -> str:
+        """*candidate* when it is a destination of this deployment, else ``""``."""
+        from stapel_core.django.redirects import safe_redirect_path
+
+        return safe_redirect_path(
+            candidate,
+            default="",
+            request=request,
+            allowed_hosts=self.get_success_url_allowed_hosts(),
+        )
+
+    def get_redirect_url(self, request=None):
+        """The requested post-login destination, or ``""`` for the default one.
+
+        Django's method with core's validator, so the redirect after the form
+        and the one for a user who is already signed in follow one rule.
+        """
+        if request is None:
+            request = self.request
+        elif not hasattr(self, "request"):
+            self.request = request  # Django 6.1 allows a call outside dispatch
+        name = self.redirect_field_name
+        return self._same_site(request, request.POST.get(name, request.GET.get(name)))
 
     @staticmethod
     def _clear_jwt_cookies(response):
