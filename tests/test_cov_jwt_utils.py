@@ -98,6 +98,15 @@ class TestLoadJWTConfigFromSettings:
             with pytest.raises(ValueError, match="requires secret_key"):
                 jwt_utils.load_jwt_config_from_settings()
 
+    @pytest.mark.parametrize("debug", [False, True])
+    @pytest.mark.parametrize("key", [
+        "Zk3v9QpL" * 8, "shop-test-only-not-a-deployment-secret-0123456789",
+    ], ids=["own", "generated test suite"])
+    def test_hs256_needs_a_secret_key_beside_the_jwt_key(self, key, debug):
+        with override_settings(SECRET_KEY="", JWT_SECRET_KEY=key, DEBUG=debug):
+            with pytest.raises(ImproperlyConfigured, match="SECRET_KEY setting must not be empty"):
+                jwt_utils.load_jwt_config_from_settings()
+
     @pytest.mark.parametrize("key", [
         "test-secret-key-not-for-production", "codegen-not-a-real-secret",
         "shop-test-only-not-a-deployment-secret-0123456789",

@@ -219,8 +219,8 @@ def verify_signing_keys() -> None:
         return
     try:
         jwt_key = hmac_signing_key()
-    except ImproperlyConfigured:  # it falls back to an empty SECRET_KEY
-        jwt_key = None
+    except ImproperlyConfigured:  # SECRET_KEY is empty
+        jwt_key = getattr(settings, "JWT_SECRET_KEY", None)
     generated_test_key = jwt_key is not None and is_generated_test_suite_key(str(jwt_key))
     if generated_test_key:
         logger.warning(

@@ -11,6 +11,8 @@
   past it is a key of your own;
 - a library setting read while the settings were loading differs from its final
   value. `STAPEL_CORE = {"EARLY_SETTINGS_READ": "warn"}` logs it and starts;
+- `django.conf.settings` lacks names its settings module defines (Upgrade,
+  item 2). The same `"warn"` logs it and starts;
 - a selected secrets provider lacks a signing key (Upgrade, item 1).
 
 **The service starts, but issuing or verifying a token fails** when `DEBUG` is
@@ -34,7 +36,8 @@ of a service (web, worker, consumer) would get a different key.
 each service, with its production environment. It prints no key. With `DEBUG`
 off, `True` in the first line stops the start (unless the prototype stage is
 declared), `True` in the second stops tokens, and `True` in the third is only
-logged.
+logged. The check reads the keys in force before the upgrade: a service with a
+secrets provider selected may get other keys after it (Upgrade, item 1).
 
 ```python
 import re

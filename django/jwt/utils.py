@@ -126,15 +126,14 @@ def _refuse_public_key(secret) -> None:
 def hmac_signing_key():
     """The shared key JWTs are signed with, or ``None`` in RS256 mode.
 
-    ``JWT_SECRET_KEY``, else ``SECRET_KEY``.
+    ``JWT_SECRET_KEY``, else ``SECRET_KEY``. Raises on an empty
+    ``SECRET_KEY`` even when ``JWT_SECRET_KEY`` is set.
     """
     from django.conf import settings
 
     if getattr(settings, "JWT_ALGORITHM", "HS256") == "RS256":
         return None
-    if hasattr(settings, "JWT_SECRET_KEY"):
-        return settings.JWT_SECRET_KEY
-    return settings.SECRET_KEY
+    return getattr(settings, "JWT_SECRET_KEY", settings.SECRET_KEY)
 
 
 def jwt_cookie_names() -> tuple[str, str]:
