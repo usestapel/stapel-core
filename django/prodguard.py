@@ -227,7 +227,7 @@ def verify_signing_keys() -> None:
             "Tokens of this service are signed with a publicly known key, the "
             "one generated projects ship for their tests: anyone can forge "
             "them. Set JWT_SECRET_KEY to a value of its own (in test settings, "
-            "above the import of the base settings: "
+            "before the base import: "
             'os.environ.setdefault("JWT_SECRET_KEY", os.urandom(48).hex())). '
             "A later release refuses this key."
         )

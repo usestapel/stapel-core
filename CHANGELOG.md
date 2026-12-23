@@ -23,9 +23,11 @@ off and the key that signs HS256 JWTs is empty, starts with `django-insecure-`
 deployment that signs tokens with the public value generated projects ship for
 their tests, `<project>-test-only-not-a-deployment-secret-0123456789`; anyone
 can forge its tokens. A later release refuses this key. Set `JWT_SECRET_KEY` to
-a value of its own; in test settings, above the import of the base settings and
-in place of any other default for it:
-`os.environ.setdefault("JWT_SECRET_KEY", os.urandom(48).hex())`.
+a value of its own. In test settings, replace the default for it with
+`os.environ.setdefault("JWT_SECRET_KEY", os.urandom(48).hex())`. The line must
+stand before the base settings are imported, which read the variable at import;
+after it, it does nothing. Use it in test settings only: elsewhere each process
+of a service (web, worker, consumer) would get a different key.
 
 **Check the keys before upgrading**, on the release you run now: save this as
 `check.py` and run `python manage.py shell < check.py` in a fresh process of
@@ -116,7 +118,9 @@ print("DEBUG:", bool(s.DEBUG))
      includes the prototype stage with `DEBUG` off, where the log line is not
      written. The start will be refused in a later release. The public value
      generated projects ship for their tests still signs tokens and is logged
-     whenever `DEBUG` is off, in the prototype stage too. If a settings
+     whenever `DEBUG` is off, in the prototype stage too; the replacement for
+     test settings, and only for them, goes before the import of the base
+     settings (see above). If a settings
      module assigns `SECRET_KEY` below the star-import of the core settings,
      assign `JWT_SECRET_KEY` as well, or set both in the environment or the
      provider: the core settings derive the second from the first when they are
