@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.107.3] — 2026-12-23
+
 ### Fixed
 
 - Redirect targets are validated as same-site paths. `JWTCookieLoginView`, both
@@ -24,6 +26,9 @@
   reads `STAPEL_SITES` only.
 - `next` has to start with `/` or be a full URL. A URL name or a relative name
   in `next` leads to the default page.
+- A `next` longer than 2048 characters, or whose path is percent-encoded twice,
+  is not UTF-8, or holds a backslash, a control character or a dot segment,
+  leads to the default page.
 
 ## [0.107.2] — 2026-12-23
 
