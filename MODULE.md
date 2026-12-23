@@ -2518,7 +2518,7 @@ namespace, which alias) and its public API is unchanged.
 # both optional; if you change either, change it in EVERY peer service
 STAPEL_JWT_REVOCATION_CACHE = "default"                  # alias to borrow
 STAPEL_JWT_REVOCATION_NAMESPACE = "stapel_revocation"    # the shared prefix
-STAPEL_JWT_TOMBSTONE_TTL = 604800   # optional; clamped to JWT_REFRESH_TOKEN_LIFETIME
+STAPEL_JWT_TOMBSTONE_TTL = 1209600  # optional; never below JWT_REFRESH_TOKEN_LIFETIME
 STAPEL_JWT_SHADOW_IDENTITY_CONFLICT = "keep_both"   # or "rekey" (legacy, destructive)
 STAPEL_JWT_SHADOW_REFUSAL_TTL = 60                  # seconds a refused shadow row is remembered; 0 = off
 ```
@@ -2567,8 +2567,9 @@ each other's: `jwt_blacklist:<jti>` (is this token revoked), `user_blacklisted:<
 (is this person banned), `user_deleted:<uid>` (is this account gone),
 `user_deactivated:<uid>` (is this account suspended).
 
-TTL derives from the deployment's own `JWT_REFRESH_TOKEN_LIFETIME`, so
-lengthening refresh tokens lengthens tombstones automatically;
+TTL derives from the longer of the deployment's own `JWT_REFRESH_TOKEN_LIFETIME`
+and `SESSION_COOKIE_AGE`, so lengthening either lengthens tombstones
+automatically (`W005` warns when an explicit value is shorter than the session);
 `STAPEL_JWT_TOMBSTONE_TTL` may raise it and is **clamped**, never obeyed,
 below the refresh lifetime. `stapel_core.revocation.E002` refuses a boot that
 configures it shorter — a tombstone that ends before the credential does is

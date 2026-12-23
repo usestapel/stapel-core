@@ -32,6 +32,13 @@
   asserts a privilege. At the issuer: one query and one cache write after each
   `save()` of an existing user that names no `update_fields` or names a
   privilege.
+- **Deletion, deactivation and privilege records are kept longer by default**:
+  the longer of `JWT_REFRESH_TOKEN_LIFETIME` and `SESSION_COOKIE_AGE` of the
+  service that writes them, so 14 days instead of 7 with the defaults. An
+  explicit `STAPEL_JWT_TOMBSTONE_TTL` is used as before, and
+  `stapel_core.revocation.W005` warns when it is shorter than
+  `SESSION_COOKIE_AGE`. A consumer with longer sessions than the issuer still
+  needs the explicit setting at the issuer.
 - **Cost of the rest.** No additional query. A request whose token disagrees with a
   registered row no longer writes: 1 query instead of 4. A copy created
   without the flag is written once when the flag first arrives.

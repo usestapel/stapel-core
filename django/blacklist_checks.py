@@ -188,9 +188,10 @@ E002_TOMBSTONE_TTL_TOO_SHORT = declare_security_critical(
 @checks.register("stapel_blacklist")
 def check_tombstone_ttl(app_configs=None, **kwargs):
     """E002 — the tombstone must outlive the longest credential it must refuse.
+    W005 when it outlives every token but not this service's Django sessions.
 
-    ``STAPEL_JWT_TOMBSTONE_TTL`` defaults to ``JWT_REFRESH_TOKEN_LIFETIME``,
-    so this can only fire when a deployment set it explicitly and set it too
+    ``STAPEL_JWT_TOMBSTONE_TTL`` defaults to the longer of
+    ``JWT_REFRESH_TOKEN_LIFETIME`` and ``SESSION_COOKIE_AGE``, so this can only fire when a deployment set it explicitly and set it too
     low — or raised the refresh lifetime afterwards and left the tombstone
     behind, which is the failure this check really exists for: the two
     numbers drift apart silently, months apart, and the deployment that
@@ -203,7 +204,10 @@ def check_tombstone_ttl(app_configs=None, **kwargs):
     """
     from django.conf import settings
 
-    from stapel_core.django.jwt.tombstone import refresh_token_lifetime
+    from stapel_core.django.jwt.tombstone import (
+        refresh_token_lifetime,
+        session_lifetime,
+    )
 
     configured = getattr(settings, "STAPEL_JWT_TOMBSTONE_TTL", None)
     if configured is None:
@@ -221,6 +225,16 @@ def check_tombstone_ttl(app_configs=None, **kwargs):
         )]
 
     refresh = refresh_token_lifetime()
+    session = session_lifetime()
+    if refresh <= configured < session:
+        return [checks.Warning(
+            f"STAPEL_JWT_TOMBSTONE_TTL is {configured}s but SESSION_COOKIE_AGE "
+            f"is {session}s. A Django session can outlive the record that the "
+            "account was deleted or deactivated.",
+            hint="Remove STAPEL_JWT_TOMBSTONE_TTL to use the longer of the "
+                 "refresh and the session lifetime, or raise it.",
+            id="stapel_core.revocation.W005",
+        )]
     if configured >= refresh:
         return []
 

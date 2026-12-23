@@ -42,9 +42,9 @@ TTL
 ---
 A tombstone shorter than the longest-lived credential that can name the dead
 uid is a tombstone with a resurrection window at the end of it. So the default
-is derived from the deployment's own ``JWT_REFRESH_TOKEN_LIFETIME`` rather
-than a hardcoded number: lengthening the refresh TTL lengthens the tombstone
-automatically. ``STAPEL_JWT_TOMBSTONE_TTL`` can raise it (keeping tombstones
+is derived from the longer of the deployment's own ``JWT_REFRESH_TOKEN_LIFETIME``
+and ``SESSION_COOKIE_AGE`` rather than a hardcoded number: lengthening either
+lengthens the tombstone automatically. ``STAPEL_JWT_TOMBSTONE_TTL`` can raise it (keeping tombstones
 longer is always safe); a value BELOW the refresh lifetime is a
 misconfiguration and ``stapel_core.revocation.E002`` refuses the boot.
 
@@ -101,11 +101,22 @@ def refresh_token_lifetime() -> int:
         return DEFAULT_REFRESH_LIFETIME
 
 
+def session_lifetime() -> int:
+    """``SESSION_COOKIE_AGE``: how long a Django session can name an account."""
+    from django.conf import settings
+
+    try:
+        return int(settings.SESSION_COOKIE_AGE)
+    except (TypeError, ValueError):
+        return 0
+
+
 def tombstone_ttl() -> int:
     """How long a tombstone is kept, in seconds.
 
-    Derived from the deployment's refresh lifetime unless it explicitly asks
-    for longer. A shorter explicit value is not honoured silently — the
+    By default the longer of the refresh lifetime and ``SESSION_COOKIE_AGE``:
+    a session names the account as well. An explicit value is taken as it is
+    down to the refresh lifetime (W005 warns when a session outlives it). A shorter explicit value is not honoured silently — the
     system check refuses the boot — but this function still clamps, so a
     deployment running with the check silenced does not get the hole it
     silenced its way to.
@@ -115,7 +126,7 @@ def tombstone_ttl() -> int:
     floor = refresh_token_lifetime()
     configured = getattr(settings, "STAPEL_JWT_TOMBSTONE_TTL", None)
     if configured is None:
-        return floor
+        return max(floor, session_lifetime())
     try:
         return max(int(configured), floor)
     except (TypeError, ValueError):

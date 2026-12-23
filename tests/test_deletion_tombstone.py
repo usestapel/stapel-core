@@ -227,10 +227,13 @@ class TestIssuerModeIsUnaffected:
 # ---------------------------------------------------------------------------
 
 class TestTombstoneTtl:
-    def test_defaults_to_the_refresh_lifetime(self):
+    def test_defaults_to_the_longer_of_refresh_and_session(self):
         with override_settings(JWT_REFRESH_TOKEN_LIFETIME=1234):
             assert refresh_token_lifetime() == 1234
-            assert tombstone_ttl() == 1234
+            with override_settings(SESSION_COOKIE_AGE=1000):
+                assert tombstone_ttl() == 1234
+            with override_settings(SESSION_COOKIE_AGE=5000):
+                assert tombstone_ttl() == 5000
 
     def test_a_longer_explicit_value_is_honoured(self):
         with override_settings(
@@ -247,7 +250,7 @@ class TestTombstoneTtl:
     def test_the_ttl_is_what_gets_written(self):
         store = MagicMock()
         with patch(TOMBSTONE_STORE, return_value=store):
-            with override_settings(JWT_REFRESH_TOKEN_LIFETIME=4321):
+            with override_settings(JWT_REFRESH_TOKEN_LIFETIME=4321, SESSION_COOKIE_AGE=60):
                 tombstone_user("u-ttl")
         store.set.assert_called_once_with(f"{TOMBSTONE_PREFIX}u-ttl", "1", 4321)
 
@@ -271,9 +274,19 @@ class TestTombstoneTtlCheck:
 
     def test_silent_when_longer(self):
         with override_settings(
-            JWT_REFRESH_TOKEN_LIFETIME=600, STAPEL_JWT_TOMBSTONE_TTL=99999
+            JWT_REFRESH_TOKEN_LIFETIME=600, SESSION_COOKIE_AGE=900,
+            STAPEL_JWT_TOMBSTONE_TTL=99999
         ):
             assert self._run() == []
+
+    @pytest.mark.parametrize("ttl,found", [
+        (None, []), (700, ["stapel_core.revocation.W005"]), (900, [])])
+    def test_a_ttl_shorter_than_a_session_is_a_warning(self, ttl, found):
+        with override_settings(
+            JWT_REFRESH_TOKEN_LIFETIME=600, SESSION_COOKIE_AGE=900,
+            STAPEL_JWT_TOMBSTONE_TTL=ttl,
+        ):
+            assert [f.id for f in self._run()] == found
 
     def test_a_non_numeric_value_is_an_error(self):
         with override_settings(STAPEL_JWT_TOMBSTONE_TTL="soon"):
