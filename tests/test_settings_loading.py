@@ -5,14 +5,20 @@ process: a ``config.settings`` package, a library with one ``AppSettings`` per
 key style, and a factory the settings module calls.
 """
 import json
+import logging
 import os
 import subprocess
 import sys
+import types
 
 import pytest
+from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 
+from stapel_core import secrets, settings_loading
 from stapel_core.conf import AppSettings
+from stapel_core.config import resolve_settings_value
+from stapel_core.settings_loading import EarlySettingsReadWarning, verify_early_reads
 
 LIBRARY = '''
 from stapel_core.conf import AppSettings
@@ -219,12 +225,68 @@ def test_normalised_and_import_string_keys_still_report_a_change(project):
     assert "['ENTRIES']" in facts["error"] and "['BACKEND']" in facts["error"]
 
 
-def test_a_later_in_place_edit_is_a_change(project):
+PLANS_READ = (
+    'STAPEL_NESTED = {"PLANS": {"a": {"urls": ["/x"]}}}\n'
+    "from library import nested\nnested.PLANS\n"
+)
+PLANS_FINAL = RUN + "print('final', library.nested.PLANS, file=sys.stderr)\n"
+
+
+@pytest.mark.parametrize("edit", [
+    'STAPEL_NESTED["PLANS"]["a"]["urls"].append("/y")\n',
+    'STAPEL_NESTED["PLANS"]["a"]["urls"] = ["/x", "/y"]\n',
+])
+def test_a_later_in_place_edit_is_served_and_logged(project, edit):
+    facts = project(script=PLANS_FINAL, base=APPS + PLANS_READ, stand=STAR + edit)
+    assert facts["error"] == ""
+    assert "final {'a': {'urls': ['/x', '/y']}}" in facts["stderr"]
+    assert "STAPEL_NESTED['PLANS'] was read at" in facts["stderr"]
+
+
+def test_an_edited_copy_is_a_change(project):
     facts = project(
-        base=APPS + 'STAPEL_NESTED = {"PLANS": {"a": {"limit": 1}}}\n'
-        "from library import nested\nnested.PLANS\n",
-        stand=STAR + 'STAPEL_NESTED["PLANS"]["a"]["limit"] = 2\n')
+        base=APPS + PLANS_READ,
+        stand=STAR + 'STAPEL_NESTED = {"PLANS": {"a": {"urls": ["/x", "/y"]}}}\n')
     assert "STAPEL_NESTED['PLANS']" in facts["error"]
+
+
+ENTRYPOINT = '''
+import json, os, sys, warnings
+warnings.simplefilter("ignore")
+try:
+    if sys.argv[1] == "manage.py":
+        from django.core.management import execute_from_command_line
+        execute_from_command_line(["manage.py", "diffsettings"])
+    elif sys.argv[1] == "celery":
+        from celery import Celery
+        app = Celery("config")
+        app.config_from_object("django.conf:settings", namespace="CELERY")
+        app.loader.import_default_modules()
+    elif sys.argv[1] == "wsgi":
+        from django.core.wsgi import get_wsgi_application
+        get_wsgi_application()
+    else:
+        from django.core.asgi import get_asgi_application
+        get_asgi_application()
+    error = ""
+except Exception as exc:
+    error = f"{type(exc).__name__}: {exc}"
+import library
+print("\\n@@" + json.dumps({"error": error, "read": library.nested.READ}))
+'''
+
+
+@pytest.mark.parametrize("entry", ["wsgi", "asgi", "manage.py", "celery"])
+@pytest.mark.parametrize("leaf", ["", host("leaf")], ids=["same", "overridden"])
+def test_every_entry_point_gets_the_final_value_or_refuses(project, entry, leaf):
+    facts = project(
+        entry, script=ENTRYPOINT, env={"CELERY_SKIP_CHECKS": "1"},
+        base=APPS + host("host") + CALL, stand=STAR + leaf)
+    if leaf:
+        assert facts["error"].startswith("ImproperlyConfigured: STAPEL_")
+        assert facts["read"] == "leaf"
+    else:
+        assert facts == {**facts, "error": "", "read": "host"}
 
 
 def test_a_library_constant_is_not_a_host_setting(project, tmp_path):
@@ -287,3 +349,86 @@ def test_runtime_reads_are_cached_and_setting_changed_still_reloads():
     with override_settings(STAPEL_LOADINGTEST={"LOADINGTEST_KEY": "host"}):
         assert ours.LOADINGTEST_KEY == "host"
     assert ours.LOADINGTEST_KEY == "default"
+
+
+# ── the same rules in this process, on a module executed by hand ────
+
+
+@pytest.fixture
+def execute(monkeypatch):
+    """``execute(source, **names)`` runs *source* as the settings module."""
+    module = types.ModuleType("hand_settings")
+    module.__package__ = ""
+    monkeypatch.setitem(sys.modules, "hand_settings", module)
+    monkeypatch.setenv("DJANGO_SETTINGS_MODULE", "hand_settings")
+    monkeypatch.setattr(settings_loading, "_reads", [])
+    monkeypatch.setattr(settings_loading, "_warned", set())
+
+    def run(source, **names):
+        vars(module).update(names)
+        exec(compile(source, "hand_settings.py", "exec"), vars(module))
+        return module
+
+    return run
+
+
+@pytest.fixture
+def ours():
+    return AppSettings("STAPEL_HAND", defaults={"HAND_KEY": "default", "HAND_MAP": {}})
+
+
+def test_in_process_read_is_answered_uncached_and_checked(execute, ours):
+    with pytest.warns(EarlySettingsReadWarning, match="HAND_KEY") as caught:
+        module = execute(
+            'STAPEL_HAND = {"HAND_KEY": "host"}\nSEEN = [ours.HAND_KEY, ours.HAND_KEY]\n',
+            ours=ours)
+    assert module.SEEN == ["host", "host"]
+    assert [(w.filename, w.lineno) for w in caught] == [("hand_settings.py", 2)]
+    assert not ours._cache
+    with override_settings(STAPEL_HAND={"HAND_KEY": "other"}):
+        with pytest.raises(ImproperlyConfigured, match=r"STAPEL_HAND\['HAND_KEY'\]"):
+            verify_early_reads()
+        verify_early_reads()  # the records are spent
+
+
+def test_in_process_equal_value_passes_and_hatch_logs(execute, ours, caplog):
+    source = 'STAPEL_HAND = {"HAND_KEY": "host"}\nours.HAND_KEY\n'
+    with pytest.warns(EarlySettingsReadWarning):
+        execute(source, ours=ours)
+    with override_settings(STAPEL_HAND={"HAND_KEY": "host"}):
+        verify_early_reads()
+    execute(source, ours=ours)
+    with override_settings(STAPEL_CORE={"EARLY_SETTINGS_READ": "warn"}):
+        with caplog.at_level(logging.ERROR, logger=settings_loading.__name__):
+            verify_early_reads()
+    assert "STAPEL_HAND['HAND_KEY']" in caplog.text
+
+
+def test_in_process_edit_in_place_is_logged(execute, ours, caplog):
+    declared = {"HAND_MAP": {"a": [1, {2}]}}
+    with pytest.warns(EarlySettingsReadWarning):
+        execute("ours.HAND_MAP\n", ours=ours, STAPEL_HAND=declared)
+    declared["HAND_MAP"]["a"].append(3)
+    with override_settings(STAPEL_HAND=declared):
+        with caplog.at_level(logging.WARNING, logger=settings_loading.__name__):
+            verify_early_reads()
+    assert "edited in place" in caplog.text
+
+
+def test_in_process_partial_django_settings(execute):
+    execute("HAND_LATER = 1\n")
+    with override_settings(SETTINGS_MODULE="hand_settings"):
+        with pytest.raises(ImproperlyConfigured, match="lacks HAND_LATER"):
+            verify_early_reads()
+
+
+def test_in_process_seams_read_the_executing_module(execute, monkeypatch):
+    monkeypatch.setenv(secrets.BOOTSTRAP_PROVIDER_ENV, "boot.Provider")
+    module = execute(
+        "SEEN = [spec(), ttl(), resolve('HAND_FLAT'), resolve('HAND_ABSENT'), resolve('hand')]\n"
+        "STAPEL_SECRETS = {'PROVIDER': 'declared.Provider'}\n"
+        "SEEN.append(spec())\n",
+        spec=secrets._provider_spec, ttl=secrets._cache_ttl,
+        resolve=resolve_settings_value, HAND_FLAT=1, hand=1)
+    assert module.SEEN == [
+        "boot.Provider", 300.0, (True, 1), (False, None), (False, None), "declared.Provider"]

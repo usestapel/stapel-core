@@ -44,6 +44,7 @@ class EarlyRead(NamedTuple):
     owner: Any
     key: str
     value: Any
+    snapshot: Any
     site: str
     reader: str
 
@@ -149,7 +150,8 @@ class SettingsCache(dict):
         if any(r.owner is owner and r.key == key and r.site == site for r in _reads):
             return
         reader = _reader()
-        _reads.append(EarlyRead(owner, key, _snapshot(owner._raw(key)), site, reader))
+        raw = owner._raw(key)
+        _reads.append(EarlyRead(owner, key, raw, _snapshot(raw), site, reader))
         if (owner.namespace, site) in _warned:
             return
         _warned.add((owner.namespace, site))
@@ -165,11 +167,27 @@ class SettingsCache(dict):
 
 
 def _changed(read: EarlyRead) -> bool:
+    """Is the final value another one than the caller got?
+
+    A container edited in place is the caller's own object, so it is not
+    another value; whether the caller derived something from its earlier
+    content cannot be known, hence a log line and no refusal.
+    """
     try:
         final = read.owner._raw(read.key)
-        return not (final is read.value or bool(final == read.value))
+        if final == read.snapshot:
+            return False
     except Exception:
         return True
+    if final is not read.value:
+        return True
+    logger.warning(
+        "%s[%r] was read at %s (by %s) before the settings finished loading "
+        "and edited in place afterwards; anything computed from it there "
+        "uses the earlier content.",
+        read.owner.namespace, read.key, read.site, read.reader,
+    )
+    return False
 
 
 def _names_django_lacks() -> list[str]:

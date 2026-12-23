@@ -292,15 +292,17 @@ the core app becomes ready every record is compared with the final settings,
 and a difference raises `ImproperlyConfigured`, naming the namespace, the key
 and the call, never the values: the caller acted on a value the deployment does
 not have. The comparison uses the values as the host wrote them, so import
-strings and normalised keys do not count as differences. To fix it, pass the
-value explicitly, or make the call at the end of the module
-`DJANGO_SETTINGS_MODULE` names. The same step refuses to start when
-`django.conf.settings` lacks names its module defines (the module was imported
-directly and something used `django.conf.settings` before it finished).
+strings and normalised keys do not count as differences. A dict or list edited
+in place after the read is still the object the caller got, so it is logged
+and does not stop the start. To fix a difference, pass the value explicitly,
+or make the call at the end of the module `DJANGO_SETTINGS_MODULE` names. The
+same step refuses to start when `django.conf.settings` lacks names its module
+defines (the module was imported directly and something used
+`django.conf.settings` before it finished).
 `STAPEL_CORE["EARLY_SETTINGS_READ"] = "warn"` logs both instead. Settings
 layers are recognised by the top-level package they share with the settings
-module. Code that needs one setting at that stage uses
-`host_setting(name, default)` instead of `django.conf.settings`.
+module. Code that needs one setting at that stage uses `host_setting(name,
+default)` instead of `django.conf.settings`.
 
 ### comm transports — `STAPEL_COMM` dict (`comm/config.py`)
 

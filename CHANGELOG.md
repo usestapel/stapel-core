@@ -34,7 +34,8 @@
    key is set below the call, or a later settings layer changes it. Pass the
    value to the helper, or move the call to the end of the module
    `DJANGO_SETTINGS_MODULE` names. Helpers reading keys the project does not
-   set are not affected.
+   set are not affected. A dict or list edited in place after the read is
+   logged and does not stop the start.
 2. A process that imports the settings module directly and whose
    `django.conf.settings` ended up incomplete also stops starting. Import
    `django.conf.settings` instead.
