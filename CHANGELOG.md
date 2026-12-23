@@ -22,7 +22,17 @@
   form asks for one when such a copy is saved by hand. There is no migration.
 - The default username of a copy whose event has none is `user_` and 16 hex
   digits of its id, instead of 12. Existing names do not change.
-- **Cost.** No additional query. A request whose token disagrees with a
+- **A token issued before the issuer lowered `is_staff`, `is_superuser` or
+  `staff_roles` no longer restores them** in a service that holds copies. It
+  needs this release at the issuer and in that service, and the revocation
+  store they already share. The issuer records it on `save()` of the user;
+  stapel-auth 0.57.2 works unchanged for that. After a queryset `update()` call
+  `stapel_core.django.jwt.privileges.publish_privileges(uid)`.
+- **Cost of that.** In a request: one more cache read, only for a token that
+  asserts a privilege. At the issuer: one query and one cache write after each
+  `save()` of an existing user that names no `update_fields` or names a
+  privilege.
+- **Cost of the rest.** No additional query. A request whose token disagrees with a
   registered row no longer writes: 1 query instead of 4. A copy created
   without the flag is written once when the flag first arrives.
 
@@ -32,12 +42,19 @@
   for a registered account, `None` when this service has not been told. It
   reads the instance only.
 - `get_or_create_user_from_jwt(..., source="token" | "event")`.
+- `STAPEL_JWT_TOKEN_MAY_RAISE_PRIVILEGES` (default `True`). `False`: only
+  events raise privileges on a copy. Turn it on only where the event handler
+  passes `source="event"`; stapel-auth 0.57.2 does not, and its promotions
+  would be ignored.
 
 ### Fixed
 
 - A token issued before a guest signed up no longer returns the account to
   guest status, at the issuer or in a copy, and no `user.updated` follows from
   such a request.
+- Privileges removed at the issuer stay removed in the other services: an
+  access token issued earlier no longer writes them back, and the request that
+  carries it does not have them.
 - A copy created from an event without the guest flag is no longer recorded as
   a registered account on that ground. `is_anonymous: null` counts as absent,
   and `auth_type: "anonymous"` without the flag creates a guest.
@@ -47,7 +64,8 @@
 In this order:
 
 1. Upgrade stapel-core at the issuer first, then in the services that hold
-   copies. Until the issuer runs this release, a repaired row can be changed
+   copies. Where code changes privileges with a queryset `update()`, add
+   `publish_privileges()`. Until the issuer runs this release, a repaired row can be changed
    back by a token issued before the sign-up. The version of stapel-auth does
    not matter for this step.
 2. At the issuer, count the accounts that are marked as guests and have

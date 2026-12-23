@@ -2646,6 +2646,38 @@ refused. A username held by another id gets the reserved name under
 reports that as `None`. The tombstone and deactivation gates run first, and in
 authoritative mode it returns `None`.
 
+**What a token may write on an existing row** (`django/jwt/privileges.py`,
+`TOKEN_FIELDS`, 0.107.5). Every column the token sync writes is in that table;
+a test walks the writer and fails on one that is not.
+
+| Column | Rule | Meaning |
+|---|---|---|
+| `is_staff`, `is_superuser`, `staff_roles` | not from an older token | raised only by a token newer than the issuer's record; lowered by any |
+| `is_anonymous`, `auth_type` | one way | guest to registered, never back (next section) |
+| `email`, `phone` | informational | an outdated value may be written, and the next token or event corrects it |
+| `is_active`, `username`, verified flags, names, all others | not written | |
+
+**Lowering a privilege reaches the copies.** After a `save()` of the user that
+may have changed a privilege, the issuer publishes what the account holds now,
+with the time, as `user_privileges:<uid>` in the shared revocation store
+(`post_save` in issuer mode, after commit; kept as long as a deactivation
+record). A token issued at or before that time is believed only as far as the
+record goes: on the row, in the `staff_roles` claim the access layer reads,
+and so in the admin, `IsAdminUser` and the websocket scope of that same
+request. A later token is believed as sent, so a promotion still reaches a
+service that installs no projection. Only a token that asserts a privilege
+costs the one extra store read. `User.objects.filter(...).update(is_staff=False)`
+sends no signal: call
+`stapel_core.django.jwt.privileges.publish_privileges(uid)` after it, once it
+is committed. Without a record (an issuer older than 0.107.5, a flushed or
+unshared store) a token is believed as before. An unreachable store follows
+`STAPEL_BLACKLIST_FAIL_OPEN`.
+
+`STAPEL_JWT_TOKEN_MAY_RAISE_PRIVILEGES = False` makes events the only source
+that raises privileges; a token then only lowers them, on a new copy too. It is
+for a service whose projection passes `source="event"`. The default is `True`,
+because a service without a projection would never learn of a promotion.
+
 **Who writes `is_anonymous` and `auth_type`** (`django/jwt/utils.py`,
 `_sync_guest_fields`, 0.107.5). A token repeats what was true when it was
 issued, and a guest's token outlives the guest's sign-up. An event is the

@@ -424,6 +424,12 @@ class CommonDjangoConfig(AppConfig):
 
         connect_deactivation_broadcast()
 
+        # What the account's privileges are now, for the services that would
+        # otherwise believe a token issued before they were lowered.
+        from stapel_core.django.jwt.privileges import connect_privileges_broadcast
+
+        connect_privileges_broadcast()
+
         # Admin visibility (admin-suite AS-3): re-register contrib service
         # tables (auth.Group, sessions.Session) under declaration-aware admins
         # and apply STAPEL_ADMIN["MODELS"] overrides (None = unregister,

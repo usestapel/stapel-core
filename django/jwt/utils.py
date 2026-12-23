@@ -659,6 +659,7 @@ def _resolve_jwt_user(
 ):
     """The body of the two functions above. *reasons* collects the refusal."""
     from .guard import account_refusal, row_refusal
+    from .privileges import capped_by_row, current_claims, tokens_may_raise
 
     # The token's own claim and the fleet-wide records, BEFORE the row is
     # consulted at all: in consumer mode a missing row is the normal
@@ -672,6 +673,11 @@ def _resolve_jwt_user(
         )
         reasons.append(refusal)
         return None
+
+    if source == IDENTITY_SOURCE_TOKEN:
+        # Before the row: what an outdated token says about privileges must
+        # reach neither the row nor this request.
+        user_data = current_claims(user_data)
 
     user = _get_or_create_user_from_jwt(user_data, reasons, source)
 
@@ -691,6 +697,8 @@ def _resolve_jwt_user(
     if user is not None and "staff_roles" in user_data:
         from stapel_core.access.sources import CLAIM_ATTR
 
+        if source == IDENTITY_SOURCE_TOKEN and not tokens_may_raise():
+            user_data = capped_by_row(user_data, user)
         setattr(
             user, CLAIM_ATTR, [str(r) for r in (user_data.get("staff_roles") or [])]
         )
@@ -713,6 +721,7 @@ def _sync_user_from_jwt(
     written onto it, and the caller refuses it.
     """
     from .guard import row_refusal
+    from .privileges import capped_by_row, tokens_may_raise
 
     if row_refusal(user):
         return user
@@ -724,11 +733,16 @@ def _sync_user_from_jwt(
     changed: list[str] = []
     create_from_jwt = _create_users_from_token()
 
+    if source == IDENTITY_SOURCE_TOKEN and not tokens_may_raise():
+        user_data = capped_by_row(user_data, user)
+
     if create_from_jwt:
         # Consumer (shadow-copy) mode — REPLACE from the claim (c.3):
         # auth is the source of truth for staff status. The old
         # "upgrade-only" rule is gone: it made revocation impossible (A3)
-        # AND let a replayed stale token re-elevate a demoted admin.
+        # AND let a replayed stale token re-elevate a demoted admin. The
+        # claims arrive here already limited to what the issuer's record
+        # allows a token of this age (see .privileges).
         jwt_is_staff = bool(user_data.get("is_staff", False))
         jwt_is_superuser = bool(user_data.get("is_superuser", False))
         if user.is_staff != jwt_is_staff:
@@ -1105,6 +1119,11 @@ def _get_or_create_user_from_jwt(
             return None
 
         # Microservice mode: create user from JWT
+        if source == IDENTITY_SOURCE_TOKEN:
+            from .privileges import capped_by_row, tokens_may_raise
+
+            if not tokens_may_raise():
+                user_data = capped_by_row(user_data)
         try:
             username = user_data.get("username")
             email = user_data.get("email")
