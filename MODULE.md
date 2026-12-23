@@ -2678,6 +2678,10 @@ unshared store) a token is believed as before. An unreachable store follows
 that raises privileges; a token then only lowers them, on a new copy too. It is
 for a service whose projection passes `source="event"`. The default is `True`,
 because a service without a projection would never learn of a promotion.
+With `False`, a copy lowered by an older token, or by one failed read of the
+privileges record, is not raised by a newer token: it stays lowered until the
+next event for the account. The setting suits only a deployment where account
+events reach the service reliably.
 
 **Who writes `is_anonymous` and `auth_type`** (`django/jwt/utils.py`,
 `_sync_guest_fields`, 0.107.5). A token repeats what was true when it was

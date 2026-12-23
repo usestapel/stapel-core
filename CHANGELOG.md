@@ -39,6 +39,9 @@
   `stapel_core.revocation.W005` warns when it is shorter than
   `SESSION_COOKIE_AGE`. A consumer with longer sessions than the issuer still
   needs the explicit setting at the issuer.
+- **`serialize_user_to_jwt_data()` and `load_user_by_uid()` omit `is_anonymous`
+  and `auth_type` for a copy whose status is not known.** Code that reads
+  these keys from the result must use `.get()`.
 - **Cost of the rest.** No additional query. A request whose token disagrees with a
   registered row no longer writes: 1 query instead of 4. A copy created
   without the flag is written once when the flag first arrives.
@@ -52,7 +55,10 @@
 - `STAPEL_JWT_TOKEN_MAY_RAISE_PRIVILEGES` (default `True`). `False`: only
   events raise privileges on a copy. Turn it on only where the event handler
   passes `source="event"`; stapel-auth 0.57.2 does not, and its promotions
-  would be ignored.
+  would be ignored. With `False`, a copy lowered by an older token, or by one
+  failed read of the privileges record, is not raised by a newer token: it
+  stays lowered until the next event for the account. The setting suits only
+  a deployment where account events reach the service reliably.
 
 ### Fixed
 
@@ -92,8 +98,10 @@ In this order:
 3. Repair each of them with `save()`, not `update()`: set
    `is_anonymous = False` and the `auth_type` that matches the evidence.
    `save()` publishes `user.updated`, and that corrects the copies.
-4. Then announce the accounts whose copies may differ for another reason (a
-   `save()` per account at the issuer). A copy whose status is unknown takes
+4. Then announce the accounts whose copies may differ for another reason: run
+   `manage.py emit_user_projection` at the issuer, or call
+   `stapel_auth.user_projection.replay(queryset)` for some of them. A `save()`
+   that changes nothing publishes no event. A copy whose status is unknown takes
    the answer in either direction. A copy that wrongly reads "registered" and
    is not recognised as unknown becomes a guest only through a handler that
    passes `source="event"`, so do this step after the stapel-auth release that
