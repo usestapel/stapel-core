@@ -59,16 +59,20 @@ def body(apps=APPS):
 def host(tmp_path):
     """``host(settings, *argv)`` runs a project; argv defaults to a check."""
 
-    def run(settings, *argv, script=None, env=None):
+    def run(settings, *argv, script=None, env=None, files=None):
         (tmp_path / "config").mkdir(exist_ok=True)
         (tmp_path / "config" / "__init__.py").write_text("")
         (tmp_path / "config" / "settings.py").write_text(settings)
         (tmp_path / "config" / "urls.py").write_text("urlpatterns = []\n")
         (tmp_path / "manage.py").write_text(script or MANAGE)
+        for name, text in (files or {}).items():
+            (tmp_path / name).parent.mkdir(exist_ok=True)
+            (tmp_path / name).write_text(text)
         child = {k: v for k, v in os.environ.items() if k != "HOST_KEY"}
         child.update(
             DJANGO_SETTINGS_MODULE="config.settings", PYTHONPATH=str(tmp_path),
-            SECRET_KEY="k" * 60, JWT_SECRET_KEY="j" * 60, **(env or {}))
+            SECRET_KEY="k" * 60, JWT_SECRET_KEY="j" * 60)
+        child.update(env or {})
         return subprocess.run(
             [sys.executable, "manage.py", *(argv or ("check",))],
             cwd=tmp_path, env=child, capture_output=True, text=True, timeout=120)
@@ -164,6 +168,77 @@ def test_models_read_too_early_are_still_reported_as_not_loaded(host):
         "@@ script: Models aren't loaded yet.",
         "@@ settings: Models aren't loaded yet. False",
     ], result.stderr
+
+
+def test_shell_stops_with_the_settings_error(host):
+    result = host(*FAILING["guard"][:1], "shell", "-c", "print('@@ open')")
+    assert result.returncode != 0
+    assert FAILING["guard"][1] in result.stderr
+    assert "@@ open" not in result.stdout
+
+
+SWALLOW = """
+from django.apps import apps as _apps
+from django.core.exceptions import AppRegistryNotReady as _NotReady
+try:
+    _apps.get_models()
+except _NotReady:
+    print("@@ not ready")
+"""
+
+
+def test_a_settings_package_that_reads_models_keeps_its_settings(host):
+    result = host(
+        "", env={"DJANGO_SETTINGS_MODULE": "layers.stand"},
+        files={
+            "layers/__init__.py": "from .base import *\n",
+            "layers/base.py": (
+                "import stapel_core.django\n" + SWALLOW + 'MARK = "set"\n' + body()),
+            "layers/stand.py": "from .base import *\n",
+        },
+        script=(
+            "import django\ndjango.setup()\nfrom django.conf import settings\n"
+            'print("@@", settings.MARK, len(settings.INSTALLED_APPS))\n'))
+    assert "@@ set 3" in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("named", ["config.settings", ""], ids=["named", "no settings module"])
+def test_a_script_may_configure_after_reading_models_too_early(host, named):
+    result = host(
+        STAR + body(), env={"DJANGO_SETTINGS_MODULE": named},
+        script="import stapel_core.django\n" + SWALLOW + (
+            "from django.conf import settings\nsettings.configure(DEBUG=True)\n"
+            'print("@@ configured")\n'))
+    assert result.returncode == 0, result.stderr
+    assert "@@ not ready" in result.stdout and "@@ configured" in result.stdout
+
+
+def test_a_thread_that_reads_models_does_not_wait_for_the_settings(host):
+    result = host(
+        STAR + "import threading as _t\nfrom django.apps import apps as _apps\n"
+        "def _read():\n    try:\n        _apps.get_models()\n    except Exception:\n        pass\n"
+        "_thread = _t.Thread(target=_read, daemon=True)\n_thread.start()\n_thread.join(5)\n"
+        'print("@@ waiting:", _thread.is_alive())\n' + body(),
+        script="import django\ndjango.setup()\n")
+    assert "@@ waiting: False" in result.stdout, result.stderr
+
+
+def test_the_registry_is_changed_once_and_only_while_it_is_not_ready(host):
+    """``runserver`` declares an empty registry ready after a failed import,
+    so that it can start and print the error later."""
+    result = host(
+        STAR + "import importlib as _i\nfrom django.apps import apps as _apps\n"
+        "import stapel_core.django.settings_checks as _checks\n"
+        "_first = _apps.check_models_ready\n_i.reload(_checks)\n"
+        'print("@@ once:", _apps.check_models_ready is _first, "check_models_ready" in vars(_apps))\n'
+        + GUARD + body(),
+        script=(
+            "from django.conf import settings\nfrom django.apps import apps\n"
+            "try:\n    settings.DEBUG\nexcept Exception as exc:\n    print('@@', exc)\n"
+            "apps.apps_ready = apps.models_ready = apps.ready = True\n"
+            "apps.check_models_ready()\nprint('@@ ready')\n"))
+    assert [line for line in result.stdout.splitlines() if line.startswith("@@")] == [
+        "@@ once: True True", "@@ HOST_KEY is empty", "@@ ready"], result.stderr
 
 
 def test_the_guarded_host_passes_with_its_key(host):

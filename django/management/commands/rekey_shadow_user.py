@@ -482,9 +482,14 @@ def _carry_roles(old_roles, new_roles):
 
 
 def _reserved_shaped(username):
+    from stapel_core.django.jwt.guard import _ERASED_USERNAME
     from stapel_core.django.users.shadow import reserved_name_owner
 
-    return reserved_name_owner(username) is not None
+    # An erased row's name marks whoever carries it as erased.
+    return (
+        reserved_name_owner(username) is not None
+        or _ERASED_USERNAME.fullmatch(username or "") is not None
+    )
 
 
 def _username_after(old_username, new_pk, *, fresh, new_username=None):

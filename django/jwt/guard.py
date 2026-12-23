@@ -45,7 +45,7 @@ _INSTALLED_ATTR = "_stapel_session_guard"
 #: The username ``stapel_core.gdpr.identity.anonymize_identity`` writes. The
 #: full shape, not its ``deleted-`` prefix: a person may be called that. It is
 #: the marker because the token sync never writes a username; it does write the
-#: e-mail, which therefore decides only for a row without a username.
+#: e-mail, which therefore decides only for a row without a username of its own.
 _ERASED_USERNAME = re.compile(r"deleted-[0-9a-f]{32}")
 
 
@@ -57,14 +57,19 @@ def claims_refusal(claims: Optional[Mapping[str, Any]]) -> Optional[str]:
 
 
 def row_refusal(user) -> Optional[str]:
-    """Step 5: what an already loaded local row says. Reads nothing."""
+    """Step 5: what an already loaded local row says. Reads nothing.
+
+    On a user model whose ``username`` is empty or returns the e-mail, the
+    e-mail is the marker: there a copy with an ``@deleted.invalid`` address is
+    refused as erased, whoever wrote the address.
+    """
     if not getattr(user, "is_active", True):
         return REFUSED_INACTIVE_ROW
     from stapel_core.gdpr.identity import TOMBSTONE_EMAIL_SUFFIX
 
     username = str(getattr(user, "username", "") or "")
     email = str(getattr(user, "email", "") or "")
-    if username:
+    if username and username != email:
         erased = _ERASED_USERNAME.fullmatch(username) is not None
     else:
         erased = email.endswith(TOMBSTONE_EMAIL_SUFFIX)

@@ -2664,7 +2664,7 @@ re-pointers move with one UPDATE per relation (no `save()`, no
 `post_save`; `RevisionMixin` rows get new revisions; `post_repoint` after
 commit), and lists what it cannot see. (8) A merge keeps the live row's
 privileges, password, `is_active` and identity and takes the old username
-(unless it has the reserved shape); a fresh move carries no privileges or
+(unless it has the reserved shape or is the name of an erased row); a fresh move carries no privileges or
 password unless asked; an inactive old row needs an explicit choice. (9) The
 move waits at most `--lock-timeout` seconds (default 10, PostgreSQL) for a row
 lock; a lock timeout or deadlock changes nothing and says a re-run is safe.
@@ -3456,8 +3456,9 @@ without the core app too:
 
 A settings module that fails while Django keeps no settings object is no
 finding: the command stops with the module's own error, whichever check runs
-first. For that, importing `stapel_core.django` makes the global app registry
-ask the settings before it raises "Models aren't loaded yet."
+first. For that, a settings module that imports `stapel_core.django` makes the
+global app registry raise the settings error, if that module failed, before
+"Models aren't loaded yet."; this includes `shell`.
 
 #### Embedded-library static — `get_staticfiles_dirs()` / `stapel_core.staticfiles`
 

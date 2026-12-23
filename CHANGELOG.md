@@ -22,6 +22,8 @@
   request with a token makes up to five more cache reads (measured: 6 to 10
   with the middleware alone, 12 to 17 with the middleware and DRF cookie
   authentication), a request with only a Django session up to three (0 to 3).
+  At the issuer: up to three more with a token (4 to 6, 8 to 11), one with only
+  a session.
 - **How long the records are kept.** Deactivation and deletion records live for
   `STAPEL_JWT_TOMBSTONE_TTL`, by default the refresh token lifetime (7 days);
   Django's `SESSION_COOKIE_AGE` is 14 days by default. Set
@@ -40,22 +42,22 @@
 
 - A settings module that fails to import is reported with its own error
   whichever system check runs first. `makemigrations` could print
-  "Models aren't loaded yet." instead.
+  "Models aren't loaded yet." instead. `manage.py shell` now stops with that
+  error too, instead of opening without settings.
+- `rekey_shadow_user` does not give the surviving account the username of an
+  erased row.
 
-### Known limits
+### What a host has to do
 
-Not closed in this release; the next core patch continues here.
-
-- A token minted while the account was active is admitted until it expires when
-  the record is gone (expired, flushed, or in a store the consumer does not
-  share) and the local copy is out of date or was deleted.
-- `ModelBackend` sessions read outside `JWTAuthMiddleware` are not checked:
-  hosts without the middleware, the session stack of Channels, a direct call of
-  `django.contrib.auth.get_user(request)`.
-- `jwt_provider.validate_token()` returns the claims of an inactive account by
-  design. Code that calls it directly has to ask
-  `account_refusal(claims=..., user=...)` itself.
-- A websocket that is already open stays open.
+- Keep deactivation and deletion records at least as long as any session or
+  token of the account can live (`STAPEL_JWT_TOMBSTONE_TTL`), in a store that
+  all services share and that is not flushed.
+- Install `JWTAuthMiddleware` in every service that accepts Django sessions.
+  Code that resolves a user in another way asks
+  `stapel_core.django.jwt.guard.account_refusal(claims=..., user=...)` itself.
+  `jwt_provider.validate_token()` verifies a token; it does not judge the
+  account.
+- Close open websockets of an account when you deactivate it.
 
 ### Account state in consumer services
 
@@ -66,7 +68,9 @@ Not closed in this release; the next core patch continues here.
   claim is judged as before.
 - A local user row that is inactive or was erased is not updated from a token.
   An erased row is one with the username an erasure writes, `deleted-` and 32
-  hex digits; the e-mail decides only for a row without a username.
+  hex digits; the e-mail decides only for a row without a username, or on a user
+  model whose `username` returns the e-mail. For such a model a copy with an
+  `@deleted.invalid` address is refused.
 - The Django session of a consumer ends with the account. On every request that
   reads its user the session is checked against the same rules as a token; a
   banned, deleted, deactivated or inactive user is signed out and the session is

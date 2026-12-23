@@ -263,6 +263,22 @@ class TestTheRepairAfterAKeepBothConflict:
 
         assert _related_state(rel, old.pk, new) == before
 
+    def test_the_name_of_an_erased_row_is_not_carried_over(self, rel):
+        from stapel_core.gdpr.identity import erase_subject
+
+        old = User.objects.create_user(username="was", email="was@example.com")
+        new = User.objects.create_user(username="living", email="living@example.com")
+        erase_subject("account", str(old.pk))
+
+        _run(str(old.pk), str(new.pk), "--apply", "--merge-into-existing")
+
+        assert not User.objects.filter(pk=old.pk).exists()
+        assert User.objects.get(pk=new.pk).username == "living"
+        assert get_or_create_user_from_jwt({
+            "user_id": str(new.pk), "username": "living",
+            "email": "living@example.com", "is_active": True,
+        }).pk == new.pk
+
     def test_a_unique_slot_held_by_both_aborts_and_changes_nothing(self, rel, capsys):
         old, new, _ = _restored_db_conflict(rel)
         rel.Profile.objects.create(user_id=new, bio="new bio")

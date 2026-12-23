@@ -13,9 +13,10 @@ import pytest
 from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.contrib.auth import BACKEND_SESSION_KEY, SESSION_KEY, get_user_model
-from django.db import connection
+from django.contrib.auth.base_user import AbstractBaseUser
+from django.db import connection, models
 from django.test import Client, override_settings
-from django.test.utils import CaptureQueriesContext
+from django.test.utils import CaptureQueriesContext, isolate_apps
 
 from stapel_core.django.jwt.authentication import blacklist_user
 from stapel_core.django.jwt.deactivation import deactivate_user
@@ -306,9 +307,30 @@ class TestAnInactiveOrErasedCopyIsNotWritten:
         )
         self._unchanged(user, token)
 
+    @isolate_apps("stapel_core.django.users")
+    def test_on_a_model_whose_username_is_the_email_the_email_is_the_marker(self):
+        from stapel_core.django.jwt.guard import row_refusal
+        from stapel_core.gdpr.identity import anonymize_identity
+
+        class ByEmail(AbstractBaseUser):
+            email = models.EmailField(unique=True)
+            is_active = models.BooleanField(default=True)
+            USERNAME_FIELD = "email"
+            username = property(lambda self: self.email)
+
+            class Meta:
+                app_label = "users"
+
+        row = ByEmail(pk=1, email="a@example.com")
+        assert row_refusal(row) is None
+        with patch.object(ByEmail, "save"):
+            anonymize_identity(row)
+        row.is_active = True
+        assert row_refusal(row)
+
     @pytest.mark.parametrize("name", [
         "deleted-scenes-fan", "deleted-" + "a" * 31, "deleted-" + "a" * 33,
-        "deleted-" + "g" * 32,
+        "deleted-" + "g" * 32, "Deleted-" + "a" * 32, "deleted-" + "A" * 32,
     ])
     def test_a_person_whose_name_starts_like_an_erased_one(self, name):
         user = person()
@@ -400,6 +422,29 @@ class TestTheSessionEndsWithTheAccount:
         assert ask(path, token, client) == str(user.pk)
         assert client.session[SESSION_KEY] == str(user.pk)
         assert ask(path, token, client) == str(user.pk)
+
+    def test_a_middleware_that_read_the_former_person_first(self):
+        early = [*CONSUMER["MIDDLEWARE"]]
+        early.insert(2, "tests.inactive_identity_urls.early_reader")
+        former, user = person(), person()
+        client = Client()
+        client.force_login(former, backend="django.contrib.auth.backends.ModelBackend")
+        deactivate_user(former.pk)
+        with override_settings(MIDDLEWARE=early):
+            assert ask("/async", access(user), client) == str(user.pk)
+        assert client.session[SESSION_KEY] == str(user.pk)
+
+    def test_a_ban_between_two_reads_of_one_request(self):
+        user = person()
+        assert ask("/banned-meanwhile", None, signed_in(user)) == [str(user.pk), None, None]
+
+    def test_the_users_django_cached_on_the_request_go_too(self):
+        user = person()
+        client = Client()
+        client.force_login(user, backend="django.contrib.auth.backends.ModelBackend")
+        assert ask("/cached", None, client) == [str(user.pk)] * 2
+        deactivate_user(user.pk)
+        assert ask("/cached", None, client) == [None, None]
 
     @pytest.mark.parametrize("backend", CONSUMER["AUTHENTICATION_BACKENDS"])
     @pytest.mark.parametrize("path", ["/plain", "/async"])
