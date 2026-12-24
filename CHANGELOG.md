@@ -1,5 +1,98 @@
 # Changelog
 
+## [Unreleased]
+
+### Upgrade
+
+1. **Upgrading deletes nothing. Scheduling the new `sweep_outbox --apply`
+   does:** it deletes delivered outbox rows older than 14 days. See what it
+   would delete first: `manage.py sweep_outbox` only counts, per topic.
+2. A host that replays events from the outbox sets
+   `STAPEL_COMM["OUTBOX_RETENTION_DAYS"]` to `None`, or keeps single streams
+   with `OUTBOX_RETENTION_STREAMS = {"audit.": None}`, before step 5.
+3. Run `migrate` before the new code starts: `stapel_outbox.0002` adds two
+   nullable columns and makes `next_attempt_at` nullable. No table rewrite.
+   Restart `dispatch_outbox` with the new code.
+4. Rows whose delivery keeps failing are no longer retried for ever: after 7
+   days and 20 attempts they are parked. Rows that fail today get the full 7
+   days from the first attempt after the upgrade. `manage.py redrive_outbox`
+   lists parked rows and sends them again. `OUTBOX_PARK_AFTER_DAYS: None`
+   keeps the old behaviour.
+5. Schedule the purge: `**get_outbox_beat_schedule()` from
+   `stapel_core.django.outbox.beat`, or `sweep_outbox --apply` from cron.
+6. `manage.py check` may show new warnings (`stapel_outbox.W001` to `W004`,
+   `stapel_eventstore.W004` and `W005`), and `/api/health/` has
+   `checks.outbox`: overdue rows make the status `degraded`, still with HTTP
+   200. An alert on `bus_dlq_total` can now fire with `reason="outbox"`.
+7. A WebSocket client that names an account receives close codes 4409 and
+   4400 instead of a failed connection. 4401 and 4403 are as before.
+
+### Added
+
+- Outbox retention: `sweep_outbox [--apply] [--batch N]`,
+  `OUTBOX_RETENTION_DAYS` (14), `OUTBOX_RETENTION_STREAMS` (topic prefix →
+  days or `None`), a beat entry. It exits non-zero while rows past their
+  retention remain.
+- Parked outbox rows: `OUTBOX_PARK_AFTER_DAYS` (7), `OUTBOX_PARK_MIN_ATTEMPTS`
+  (20), `redrive_outbox`, `parked_at` in the admin.
+- Undelivered rows that no relay picks up are reported by
+  `stapel_outbox.W004` and `checks.outbox` after `OUTBOX_STALLED_MINUTES` (15).
+- `stapel_eventstore.W004` names event-store streams that are kept for ever
+  because `RETENTION` does not mention them; `{"stream": None}` states that it
+  is intended. `W005`: events past their limit exist, the sweep does not run.
+  `get_eventstore_beat_schedule()`. The defaults are unchanged.
+- `STAPEL_BUS_NEW_GROUP_START`: `earliest` (default, as before) or `latest`,
+  where a consumer group that does not exist yet starts. The creation of a
+  group is logged as a WARNING with its name, start and retained entries.
+
+### Changed
+
+- `last_error` of an outbox row holds the exception class and a short message
+  in which values of the event are replaced, not the full exception text. The
+  relay's log line for a failed row is reduced in the same way.
+- An update of a NATS durable repeats the start position it was created with.
+
+### Fixed
+
+- WebSocket close codes 4409 and 4400 reach the client. Before, the server
+  answered the handshake with HTTP 403 and the code was lost.
+- `jwt/status/` reports a revoked token, and a token of a banned, deleted,
+  deactivated or unknown account, as not valid.
+- Creating a user no longer writes to the revocation store inside the sign-up
+  transaction. Deactivating one still takes effect at once.
+
+### Service names and consumer groups
+
+Changing `SERVICE_NAME` replays the retained stream through every handler
+unless `STAPEL_COMM["SERVICE"]` or `consume_actions --group` pins the old
+group. `STAPEL_SERVICE_NAME` does not affect the bus identity. This is not new;
+the log line and the setting are.
+
+### Known limits
+
+- Undelivered and parked rows are never deleted by the sweep, so their payload
+  stays until they are delivered or discarded with `redrive_outbox --discard`.
+- `last_error` can still hold a value that was derived from the payload
+  (reformatted, cut). Values written by earlier versions stay until the row's
+  next attempt. Tracebacks of handlers go to the log as before.
+- The purge and the checks look at the default database, where the outbox lives.
+- `sweep_eventstore` deletes in one statement and has no dry run. W004 and W005
+  look at the default table and the first 50 streams.
+- With `latest`, Kafka and Redis Streams can skip the first events of a topic
+  (on Kafka also a partition) added to a running service. A renamed group
+  cannot be detected before it starts; no broker keeps the previous name.
+- The start position was exercised on Redis Streams through fakeredis, and on
+  NATS and Kafka through the client's config types and fakes. It was not
+  measured on a real Redis, NATS or Kafka.
+- Close codes were measured with `websockets` against uvicorn, not in a
+  browser. A peer that ignores the close holds its connection until the
+  server's close timeout (uvicorn: 10 s). A browser that offers only
+  `bearer.<token>` as subprotocol still sees a failed connection.
+- Reactivating an existing user still lifts the record inside the transaction.
+- Purge, measured on PostgreSQL 16, one local machine, payloads of about 1 KB:
+  300,000 rows in 1.8 s and 1,000,000 in 6.2 s, the
+  longest DELETE 18 ms.
+
 ## [0.108.0] - 2026-12-24
 
 Minor.

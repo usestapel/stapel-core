@@ -317,6 +317,11 @@ default)` instead of `django.conf.settings`.
 |---|---|---|
 | `ACTION_TRANSPORT` | `"inprocess"` | Action delivery: `inprocess` \| `bus` \| `memory` (`bus` delegates to `stapel_core.bus`) |
 | `OUTBOX_ENABLED` | `True` | Route every `emit()` through the transactional outbox (disable only in tests) |
+| `OUTBOX_RETENTION_DAYS` | `14` | How long a delivered outbox row is kept once `sweep_outbox --apply` is scheduled; `None` keeps it |
+| `OUTBOX_RETENTION_STREAMS` | `{}` | Topic prefix → days or `None`, longest prefix wins, e.g. `{"audit.": None, "chat.": 2}` |
+| `OUTBOX_PARK_AFTER_DAYS` | `7` | A row that has failed for this long is parked (with the next key); `None` retries for ever |
+| `OUTBOX_PARK_MIN_ATTEMPTS` | `20` | ... and at least this many attempts |
+| `OUTBOX_STALLED_MINUTES` | `15` | A row due for longer than this is reported: no relay is running, or it does not keep up |
 | `EMIT_OUTSIDE_ATOMIC` | `"warn"` | `emit()` with the outbox on but outside `transaction.atomic()`: `warn` (log with stack) \| `error` (raise `EmitOutsideAtomicError`) \| `allow`. Set `error` in module test settings to gate on it |
 | `FUNCTION_TRANSPORT` | `"inprocess"` | Function RPC: `inprocess` \| `nats` \| `http` \| dotted path to `transport(name, payload, timeout=None)` (e.g. gRPC) |
 | `FUNCTION_ROUTES` | `{}` | http transport: longest-prefix map of function name → base URL, e.g. `{"cdn.": "http://svc-cdn:8000/cdn"}` |
@@ -449,6 +454,40 @@ Mechanical guards behind it (they also protect plain `emit()`):
   emit_listing_updated` defect). Lexical only; suppress a proven false
   positive with `# emit-check: ok — <reason>`. Module repos run it in
   pre-commit/CI next to ruff.
+
+### Outbox retention, parked rows, a relay that is not running (`django/outbox/`)
+
+The outbox is a transit table, but its rows hold the full payload of every
+event. What happens to them:
+
+- **Delivered rows** are deleted by `manage.py sweep_outbox --apply` after
+  `OUTBOX_RETENTION_DAYS` (14), or the value of the longest matching prefix in
+  `OUTBOX_RETENTION_STREAMS`. Without `--apply` the command only counts, per
+  topic. Nothing is deleted until a host schedules it: splat
+  `get_outbox_beat_schedule()` (`stapel_core.django.outbox.beat`) into
+  `CELERY_BEAT_SCHEDULE`, or run the command from cron. Deletes run in batches
+  of 1000, each its own transaction; the command exits non-zero when rows past
+  their retention remain. A host that replays events from the outbox sets
+  `None`, or a value longer than its replay window, first.
+- **Rows that keep failing** are retried with backoff until they have failed
+  for `OUTBOX_PARK_AFTER_DAYS` *and* `OUTBOX_PARK_MIN_ATTEMPTS` times, then
+  parked (`parked_at`): never retried on their own, never deleted by the sweep,
+  counted in `bus_dlq_total{reason="outbox"}`. `manage.py redrive_outbox` lists
+  them; with ids, `--topic` or `--all` it puts them back in the queue;
+  `--discard <ids>` deletes them.
+- **`last_error`** holds the exception class and the first line of its message,
+  with values of the event replaced by `<payload>`; at most 300 characters.
+- **A relay that is not running** shows as `checks.outbox` in `/api/health/`
+  (not critical: the service still answers 200, status `degraded`) and in
+  `stapel_dependency_up{dependency="outbox"}`.
+
+| id | level | meaning |
+|---|---|---|
+| `stapel_outbox.E001` | Error | a retention or parking setting cannot be read |
+| `stapel_outbox.W001` | Warning | a beat schedule is configured and has no `sweep_outbox` entry |
+| `stapel_outbox.W002` | Warning | delivered rows more than two days past their retention exist |
+| `stapel_outbox.W003` | Warning | parked rows exist |
+| `stapel_outbox.W004` | Warning | rows due for longer than `OUTBOX_STALLED_MINUTES` exist |
 
 **The emit gate under tests — `stapel_core.testing`.** `EMIT_OUTSIDE_ATOMIC =
 "error"` was supposed to be how a library gated on the rule above in CI, and
@@ -661,7 +700,8 @@ path to a `BusBackend` subclass — a custom broker needs zero core changes:
 Django dict) mapping topic prefix → shorthand/dotted path;
 longest-prefix-wins, `""` is the default route (e.g.
 `{"task.": "kafka", "": "nats"}`). Connection settings (`bus/_config.py`,
-env-first then Django setting): `KAFKA_BOOTSTRAP_SERVERS`,
+env-first then Django setting): `STAPEL_BUS_NEW_GROUP_START` (`earliest` | `latest`, see below),
+`KAFKA_BOOTSTRAP_SERVERS`,
 `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM` / `_USERNAME` / `_PASSWORD`;
 `NATS_URL`, `STAPEL_NATS_STREAM` (`stapel-events`), `STAPEL_NATS_EVENT_PREFIX`
 (`stapel.evt`); `STAPEL_REDIS_BUS_URL` (falls back to `REDIS_URL`),
@@ -673,6 +713,22 @@ passed to `consume()` — same convention as Kafka's `group.id` / NATS's
 durable name), and reclaims entries abandoned by a dead consumer via
 XAUTOCLAIM once idle past the claim threshold. Consumers subclass
 `BaseBusConsumerCommand`.
+
+**A consumer group is an identity.** `consume_actions` reads as
+`<service>.actions`, the service being `STAPEL_COMM["SERVICE"]`, else
+`SERVICE_NAME`. **Changing `SERVICE_NAME` replays the retained stream** through
+every handler, because the new name is a new group, unless
+`STAPEL_COMM["SERVICE"]` or `--group` pins the old one.
+`STAPEL_SERVICE_NAME` does not affect the bus identity. A group that does not
+exist yet starts where `STAPEL_BUS_NEW_GROUP_START` says: `earliest` (default,
+everything the broker still holds) or `latest` (only what is published from
+then on). The setting never moves an existing group. Any other value stops the
+consumer and is `stapel_core.bus.E002`. The creation of a group is logged as a
+WARNING, `NEW consumer group`, with its name, start and the number of retained
+entries; for a service that is not new, that line means a changed name. "New"
+is per durable on NATS, per topic on Redis Streams, and per partition without a
+committed offset on Kafka, so there `latest` can skip the first events of a
+topic or partition added later.
 
 **In-process consumers** (`bus/subscriptions.py`, 0.94.0). On an in-process
 bus no consumer command can run (core refuses to start one), so a library
@@ -2302,7 +2358,7 @@ core primitive, not N bespoke tables). Facade API (root export
 | `BUFFER_SIZE` | `500` | replace | Flush when the write buffer reaches N rows |
 | `BUFFER_INTERVAL` | `5.0` | replace | Flush when the oldest buffered event is ≥ N seconds old |
 | `BUFFER_SYNC` | `False` | replace | Write-through every append (tests/low-volume); reads always flush first |
-| `RETENTION` | `{}` | replace | Per-stream raw retention in days, applied by `manage.py sweep_eventstore` |
+| `RETENTION` | `{}` | replace | Per-stream raw retention in days, applied by `manage.py sweep_eventstore`. A stream not named here is kept for ever and reported by `stapel_eventstore.W004`; `{"audit": None}` keeps it on purpose. `W005`: events more than two days past their limit exist, nothing runs the sweep (`get_eventstore_beat_schedule()` in `stapel_core.django.eventstore.beat`, or cron) |
 | `RETENTION_ROLLUP` | `{}` | replace | Per-stream rollup retention in days (raw ≠ rollup) |
 | `PARTITION_PERIOD` | `"month"` | replace | PG time-partition granularity (`month`/`day`); structural only off PostgreSQL |
 | `AUDIT_STREAMS` | `[]` | replace | Streams `manage.py audit_trail <person>` reads for one person's cross-module history; empty = discover by the `audit`/`*.audit` naming convention (a deployment that ROUTES an audit stream to another backend lists it here — discovery cannot see across backends) |
@@ -2613,7 +2669,8 @@ instead of `True`-if-it-did-not-raise (0.47.0): the person they are restoring
 stays locked out fleet-wide if the lift found nothing, and until 0.47.0 nothing
 said so. Suspending and restoring an account is an
 ordinary, repeatable operation, so the same receiver deletes the key on
-`is_active=True`. Do not copy the tombstone's no-automatic-lift rule here by
+`is_active=True` (for a newly created user after commit, so that a slow store
+does not hold the locks of a sign-up). Do not copy the tombstone's no-automatic-lift rule here by
 analogy.
 
 Only the authoritative store publishes: the receiver returns early in consumer
@@ -2986,7 +3043,7 @@ no setting.
 | `409 error.409.account_mismatch` | the credential or the resolved user is another account's (a guest is an account of its own), or there is no verifiable identity: no token, a bad signature, an unreadable token, a service key alone, a session alone whose account is banned or deactivated. One status and body for every reason |
 | Same account by a verifiable token that is expired, revoked or refused | no view runs, one open to anonymous callers included; the answer is what a view that requires authentication gives without the header (401 `error.401.unauthorized`, the usual cookie cleanup), without an `Allow` header and in the standard renderer; at the issuer the usual exchange of the refresh token comes first |
 | `400 error.400.expected_account_invalid` | empty, over 255 characters, more than one value, or not an id of the user model (a UUID without dashes, a leading zero) |
-| WebSocket | the header or the `expected_account` query parameter; close `4409` where HTTP answers 409, `4400` where it answers 400, `4401` for a refused token of the same account; after the origin gate (`4403`). As with `4401`, the close precedes accept, so a browser may report only a failed connection |
+| WebSocket | the header or the `expected_account` query parameter; close `4409` where HTTP answers 409, `4400` where it answers 400, `4401` for a refused token of the same account; after the origin gate (`4403`). `4409` and `4400` are sent after accept, so the client receives them; `4401` and `4403` precede it and reach a client as HTTP 403, in a browser a failed connection without a code. A client that offers subprotocols offers `bearer` and the token as two values: to `bearer.<token>` alone no subprotocol can be answered, and a browser then drops the connection before the code |
 | Capability | `capabilities.expected_account` in `GET <prefix>api/version/`, per service: `true` when `JWTAuthMiddleware` is installed. In code: `expected_account_enforced()` |
 | CORS | `CORS_ALLOW_HEADERS` in `django/settings.py` carries the header (`security.cors.STAPEL_REQUEST_HEADERS`); a host with its own list adds it |
 
@@ -3567,6 +3624,8 @@ delivery guarantees; cross-module facts still go through comm Actions.
 | Command | Purpose |
 |---|---|
 | `dispatch_outbox [--once] [--interval] [--batch]` | Outbox relay: deliver pending Action events (loop or cron pass) |
+| `sweep_outbox [--apply] [--batch N]` | Count (default) or delete delivered outbox rows past `OUTBOX_RETENTION_DAYS` |
+| `redrive_outbox [ids… \| --topic T \| --all] [--discard ids…]` | List parked outbox rows, send them again, or discard them |
 | `consume_actions [--topics ...] [--group ...]` | Bus→registry bridge: consume remote Actions into local `@on_action` handlers |
 | `serve_functions` | NATS Function server: expose this service's registered Functions (queue group = service name) |
 | `sweep_tasks` | Fail comm Tasks past their deadline (cron / celery beat) |
