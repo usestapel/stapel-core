@@ -56,13 +56,14 @@ a bearer token can no longer override. Fleet-wide lifecycle lives in this key
 space instead. In issuer mode nothing changes: the local database is the
 account, and it always was.
 
-A new account is lifted after commit
-------------------------------------
-Creating an active user also lifts, in case the id was deactivated before, but
-only once the transaction has committed: a slow store must not hold the locks
-of a sign-up. A deactivation is still written at once, inside the transaction,
-and it may land between that commit and the lift; so the lift deletes a record
-only while it holds the row and reads it active (:func:`_lift_if_active`).
+Creating an account lifts nothing
+---------------------------------
+Only an UPDATE that saves the account active lifts its record. Creating a user
+does not touch the store: a slow one would hold the locks of the sign-up, and a
+record found for the new id was written by a deactivation, perhaps in this very
+transaction. An id that was deactivated and is created again therefore stays
+refused until it is saved active once more or :func:`lift_deactivation` is
+called.
 
 Bulk updates
 ------------
@@ -137,9 +138,9 @@ def lift_deactivation(uid) -> bool:
     """Publish "this uid is active again". False when the store refused it.
 
     Unlike :func:`~stapel_core.django.jwt.tombstone.lift_tombstone`, this IS
-    on an automatic path: the receiver calls it whenever a user is saved
-    active. Reactivation is a legitimate operation and has to work without an
-    operator remembering anything.
+    on an automatic path: the receiver calls it whenever an existing
+    user is saved active. Reactivation is a legitimate operation and has to
+    work without an operator remembering anything.
     """
     from stapel_core.core.revocation_store import revocation_cache
 
@@ -164,36 +165,7 @@ def is_user_deactivated(uid) -> bool:
         return not _blacklist_fail_open()
 
 
-def _lift_if_active(uid, using=None) -> None:
-    """Lift the record of *uid* if there is one and its row is active now.
-
-    Without a record (every ordinary sign-up) this is one read of the store.
-    With one, the row is locked from the read of ``is_active`` to the delete: a
-    deactivation of the same row either waits for the lift and writes its
-    record after it, or is seen here and keeps its record.
-    """
-    from django.contrib.auth import get_user_model
-    from django.db import transaction
-
-    from stapel_core.core.revocation_store import revocation_cache
-
-    try:
-        if not revocation_cache().get(_key(uid)):
-            return
-        with transaction.atomic(using=using):
-            active = (
-                get_user_model()._base_manager.using(using).select_for_update()
-                .filter(pk=uid).values_list("is_active", flat=True).first()
-            )
-            if active:
-                lift_deactivation(uid)
-    except Exception as exc:
-        logger.error("Cannot lift deactivation for %s: %s", uid, exc)
-
-
-def _on_user_saved(
-    sender, instance, created=False, update_fields=None, using=None, **kwargs
-):
+def _on_user_saved(sender, instance, created=False, update_fields=None, **kwargs):
     """post_save receiver — the lifecycle change carries its own announcement.
 
     Only the authoritative store publishes. A consumer-mode service must never
@@ -220,11 +192,7 @@ def _on_user_saved(
 
     if not getattr(instance, "is_active", True):
         deactivate_user(pk)
-    elif created:
-        from django.db import transaction
-
-        transaction.on_commit(lambda: _lift_if_active(pk, using), using=using)
-    else:
+    elif not created:
         lift_deactivation(pk)
 
 

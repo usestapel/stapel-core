@@ -1,4 +1,4 @@
-"""Creating a user touches the revocation store only after the commit."""
+"""Creating a user never touches the revocation store: no record is lifted."""
 import uuid
 from unittest.mock import patch
 
@@ -8,7 +8,6 @@ from django.db import transaction
 from django.test import override_settings
 
 from stapel_core.core.revocation_store import reset_revocation_cache
-from stapel_core.django.jwt import deactivation
 from stapel_core.django.jwt.deactivation import (
     connect_deactivation_broadcast,
     deactivate_user,
@@ -42,22 +41,28 @@ def test_sign_up_does_not_talk_to_the_store_inside_its_transaction():
             assert store.mock_calls == []
 
 
-def test_a_recreated_id_is_lifted_after_commit():
-    uid = uuid.uuid4()
-    deactivate_user(uid)
+def test_an_explicit_deactivation_in_the_sign_up_transaction_stays():
+    """The row stays active; the record is the only thing that refuses it."""
     with transaction.atomic():
-        create(pk=uid)
-        assert is_user_deactivated(uid) is True
-    assert is_user_deactivated(uid) is False
+        user = create()
+        assert deactivate_user(user.pk)
+    assert user.is_active is True
+    assert is_user_deactivated(user.pk) is True
 
 
-def test_a_rolled_back_sign_up_lifts_nothing():
+def test_an_explicit_deactivation_after_the_sign_up_stays():
+    user = create()
+    deactivate_user(user.pk)
+    assert is_user_deactivated(user.pk) is True
+
+
+def test_a_recreated_id_stays_refused_until_it_is_saved_active():
     uid = uuid.uuid4()
     deactivate_user(uid)
-    with pytest.raises(RuntimeError), transaction.atomic():
-        create(pk=uid)
-        raise RuntimeError
+    user = create(pk=uid)
     assert is_user_deactivated(uid) is True
+    user.save()
+    assert is_user_deactivated(uid) is False
 
 
 def test_deactivated_before_the_commit_stays_deactivated():
@@ -69,21 +74,7 @@ def test_deactivated_before_the_commit_stays_deactivated():
     assert is_user_deactivated(user.pk) is True
 
 
-def test_deactivated_between_the_commit_and_the_lift_stays_deactivated():
-    real = deactivation._lift_if_active
-
-    def late(uid, using=None):
-        row = get_user_model().objects.get(pk=uid)
-        row.is_active = False
-        row.save()
-        real(uid, using)
-
-    with patch.object(deactivation, "_lift_if_active", late):
-        user = create()
-    assert is_user_deactivated(user.pk) is True
-
-
-def test_a_store_that_is_down_does_not_fail_a_committed_sign_up():
+def test_a_store_that_is_down_does_not_fail_a_sign_up():
     with patch(
         "stapel_core.core.revocation_store.revocation_cache", side_effect=ConnectionError
     ):
