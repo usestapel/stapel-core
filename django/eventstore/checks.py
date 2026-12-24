@@ -11,14 +11,15 @@
   ``CLAIM_RETENTION_DAYS`` exist: nothing runs ``sweep_eventstore`` and the
   claim table grows without bound. One ``EXISTS`` query on the
   ``claimed_at`` index; skipped when the table is not there yet.
-- ``stapel_eventstore.W004`` — streams whose raw events are kept for ever
+- ``stapel_eventstore.I004`` — streams whose raw events are kept for ever
   because ``RETENTION`` does not name them. ``{"stream": None}`` states that
   this is intended, or that another module deletes them by its own setting,
-  which this check cannot see.
+  which this check cannot see. It informs and does not warn: the host has a
+  decision to make, not a fault.
 - ``stapel_eventstore.W005`` — raw events past their stream's ``RETENTION``
   (plus two days) exist: nothing runs ``sweep_eventstore``.
 
-W004 and W005 see only streams stored in the default table (not a stream
+I004 and W005 see only streams stored in the default table (not a stream
 ``ROUTES`` sends to another engine).
 """
 from datetime import timedelta
@@ -133,7 +134,7 @@ def check_raw_retention(app_configs, **kwargs):
         return []
     findings = []
     if undecided:
-        findings.append(checks.Warning(
+        findings.append(checks.Info(
             "STAPEL_EVENTSTORE['RETENTION'] does not name these streams, so the "
             "event store keeps their raw events, with the payload, for ever: "
             f"{_named(undecided)}.",
@@ -141,7 +142,7 @@ def check_raw_retention(app_configs, **kwargs):
                  '({"delivery": 30}), or None where the stream is a record that '
                  'must stay or a module deletes its events itself '
                  '({"audit": None}).',
-            id="stapel_eventstore.W004",
+            id="stapel_eventstore.I004",
         ))
     if late:
         findings.append(checks.Warning(

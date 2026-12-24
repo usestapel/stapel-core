@@ -22,7 +22,7 @@ def record(stream, days):
 def found():
     return {
         f.id: f.msg for f in run_checks(tags=["stapel_eventstore"])
-        if f.id in ("stapel_eventstore.W004", "stapel_eventstore.W005")
+        if f.id in ("stapel_eventstore.I004", "stapel_eventstore.W005")
     }
 
 
@@ -31,8 +31,12 @@ def test_a_stream_without_a_decision_is_named(settings):
     record("audit", 900)
     settings.STAPEL_EVENTSTORE = {"RETENTION": {"audit": None}}
     messages = found()
-    assert list(messages) == ["stapel_eventstore.W004"]
-    assert messages["stapel_eventstore.W004"].endswith("for ever: delivery.")
+    assert list(messages) == ["stapel_eventstore.I004"]
+    from django.core.checks import INFO
+
+    assert [f.level for f in run_checks(tags=["stapel_eventstore"])
+            if f.id == "stapel_eventstore.I004"] == [INFO]
+    assert messages["stapel_eventstore.I004"].endswith("for ever: delivery.")
 
 
 def test_events_past_the_limit_are_reported_until_the_sweep_runs(settings):
@@ -65,7 +69,7 @@ def test_a_stream_stored_elsewhere_is_not_judged(settings):
     record("analytics", 900)
     record("delivery", 1)
     settings.STAPEL_EVENTSTORE = {"ROUTES": {"analytics": ElsewhereStore}}
-    assert found()["stapel_eventstore.W004"].endswith("for ever: delivery.")
+    assert found()["stapel_eventstore.I004"].endswith("for ever: delivery.")
 
 
 def test_nothing_stored_nothing_said():
