@@ -26,7 +26,26 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import Iterator
 
-__all__ = ["close_stale_connections", "worker_db_lifecycle"]
+__all__ = ["close_stale_connections", "indexed_distinct", "worker_db_lifecycle"]
+
+
+def indexed_distinct(queryset, field: str, limit: int | None = None) -> list[str]:
+    """The distinct non-empty values of an INDEXED text *field*, in order.
+
+    One index seek per value instead of the full scan ``SELECT DISTINCT``
+    costs on PostgreSQL, so it is cheap on a large table with few values.
+    """
+    values: list[str] = []
+    last = ""
+    while limit is None or len(values) < limit:
+        last = (
+            queryset.filter(**{f"{field}__gt": last})
+            .order_by(field).values_list(field, flat=True).first()
+        )
+        if last is None:
+            break
+        values.append(last)
+    return values
 
 
 def close_stale_connections() -> None:

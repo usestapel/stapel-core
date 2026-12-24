@@ -4,9 +4,11 @@ from __future__ import annotations
 import logging
 from datetime import timedelta
 
+from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.utils import timezone
 
+from .errors import describe_failure
 from .models import OutboxEvent
 
 logger = logging.getLogger(__name__)
@@ -26,15 +28,60 @@ class DeliveryFailed(RuntimeError):
     """The transport reported a delivery error for this message."""
 
 
-def _mark_failed(row: OutboxEvent, exc: Exception) -> None:
-    row.attempts += 1
-    row.next_attempt_at = timezone.now() + _backoff(row.attempts)
-    row.last_error = repr(exc)[:2000]
-    row.save(update_fields=["attempts", "next_attempt_at", "last_error"])
-    logger.warning(
-        "outbox delivery failed topic=%s attempts=%s: %r",
-        row.topic, row.attempts, exc,
+def _exhausted(row: OutboxEvent, now) -> bool:
+    from .retention import parking_policy
+
+    try:
+        after, min_attempts = parking_policy()
+    except ImproperlyConfigured:
+        # Reported by stapel_outbox.E001. A policy that cannot be read parks
+        # nothing: the event stays on the retry ladder.
+        return False
+    return (
+        after is not None
+        and row.attempts >= min_attempts
+        and now - row.first_failed_at >= after
     )
+
+
+def _mark_failed(row: OutboxEvent, exc: Exception) -> None:
+    now = timezone.now()
+    row.attempts += 1
+    row.first_failed_at = row.first_failed_at or now
+    row.last_error = describe_failure(exc, row.event_json)
+    if _exhausted(row, now):
+        row.parked_at = now
+        row.next_attempt_at = None
+    else:
+        row.next_attempt_at = now + _backoff(row.attempts)
+    row.save(update_fields=[
+        "attempts", "first_failed_at", "last_error", "next_attempt_at", "parked_at",
+    ])
+    if row.parked_at is None:
+        logger.warning(
+            "outbox delivery failed topic=%s attempts=%s: %s",
+            row.topic, row.attempts, row.last_error,
+        )
+        return
+    logger.error(
+        "outbox row %s topic=%s parked after %s attempts since %s: %s. The "
+        "event was NOT delivered; `manage.py redrive_outbox %s` retries it.",
+        row.pk, row.topic, row.attempts, row.first_failed_at, row.last_error, row.pk,
+    )
+    # After commit: a sweep runs in one transaction, and a listener that
+    # fails on the database must not take the batch with it.
+    transaction.on_commit(lambda: _announce_parked(row))
+
+
+def _announce_parked(row: OutboxEvent) -> None:
+    from stapel_core.bus.dlq import record_parked
+    from stapel_core.bus.event import Event
+
+    try:
+        event = Event.from_json(row.event_json)
+    except Exception:  # noqa: BLE001 - an unreadable row is parked all the same
+        event = None
+    record_parked(row.topic, event, reason="outbox")
 
 
 def _mark_dispatched(row: OutboxEvent) -> None:
@@ -127,7 +174,9 @@ def _deliver_row(row: OutboxEvent) -> bool:
 
 def dispatch_one(pk) -> bool:
     """Deliver a single row (first-chance path from emit's on_commit)."""
-    row = OutboxEvent.objects.filter(pk=pk, dispatched_at__isnull=True).first()
+    row = OutboxEvent.objects.filter(
+        pk=pk, dispatched_at__isnull=True, parked_at__isnull=True
+    ).first()
     if row is None:
         return True
     return _deliver_row(row)
@@ -141,7 +190,7 @@ def dispatch_pending(limit: int = 100) -> tuple[int, int]:
 
     now = timezone.now()
     qs = OutboxEvent.objects.filter(
-        dispatched_at__isnull=True, next_attempt_at__lte=now
+        dispatched_at__isnull=True, parked_at__isnull=True, next_attempt_at__lte=now
     ).order_by("created_at")
 
     delivered = failed = 0

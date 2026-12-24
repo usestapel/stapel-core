@@ -10,6 +10,25 @@ _DEFAULTS: dict[str, Any] = {
     # Write every emit() through the transactional outbox. Disable only in
     # tests that assert synchronous delivery.
     "OUTBOX_ENABLED": True,
+    # How long a DISPATCHED outbox row is kept, in days, applied by
+    # `manage.py sweep_outbox --apply`. The row holds the whole event, so
+    # "forever" keeps personal data nobody reads again. None keeps every row
+    # (a host that replays from the outbox).
+    "OUTBOX_RETENTION_DAYS": 14,
+    # Per-stream overrides, longest matching prefix of the event name wins:
+    # {"orders.": 30, "audit.": None}. None keeps the stream.
+    "OUTBOX_RETENTION_STREAMS": {},
+    # A row whose delivery still fails is parked (no more retries, listed by
+    # `manage.py redrive_outbox`) once BOTH hold: this many days since its
+    # first failed attempt, and at least this many attempts. The second keeps
+    # a relay that was off for a week from parking a row it tried twice.
+    # OUTBOX_PARK_AFTER_DAYS = None retries for ever.
+    "OUTBOX_PARK_AFTER_DAYS": 7,
+    "OUTBOX_PARK_MIN_ATTEMPTS": 20,
+    # A row that has been due for this long without an attempt means that no
+    # relay runs (or it does not keep up): check stapel_outbox.W004 and the
+    # "outbox" entry of /api/health/. Longer than the relay's own cadence.
+    "OUTBOX_STALLED_MINUTES": 15,
     # emit() with the outbox on but outside transaction.atomic() breaks the
     # "event leaves iff the transaction commits" guarantee (the outbox row
     # commits detached from the mutation). warn (default) | error | allow.

@@ -15,6 +15,7 @@ from .models import OutboxEvent
 class OutboxEventAdmin(StapelModelAdmin):
     list_display = (
         "id", "topic", "created_at", "dispatched_at", "attempts", "next_attempt_at",
+        "parked_at",
     )
     list_filter = ("topic",)
     search_fields = ("topic", "event_json", "last_error")
