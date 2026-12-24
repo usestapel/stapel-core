@@ -154,12 +154,13 @@ class JWTAuthMiddleware(MiddlewareMixin):
         return None
 
     def process_view(self, request, view_func, view_args, view_kwargs):
-        """A request that names its account and resolved nobody does not reach
-        a view that would run without a user. A DRF view that authenticates
-        with ``JWTCookieAuthentication`` gives its own answer."""
+        """A request that names its account and resolved nobody reaches no
+        view: it is answered here as by a view that requires authentication.
+        The exception is an admissible delegated token, which only the view's
+        own authenticator admits: see :func:`.expected_account.delegated_view`."""
         from . import expected_account as rule
 
-        if not rule.is_marked_not_current(request) or rule.authenticator_answers(view_func):
+        if not rule.is_marked_not_current(request) or rule.delegated_view(request, view_func):
             return None
         return rule.protected_view_response(request)
 

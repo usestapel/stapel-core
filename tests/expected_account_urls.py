@@ -1,10 +1,12 @@
 """Routes for tests/test_expected_account.py: every view records that it ran
 and writes one row."""
+import functools
 import uuid
 
-from django.contrib.auth.models import Group
+from django.contrib.auth.models import AnonymousUser, Group
 from django.http import JsonResponse
 from django.urls import path
+from django.views.decorators.cache import cache_page
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework.authentication import BaseAuthentication, SessionAuthentication
 from rest_framework.permissions import AllowAny, BasePermission, IsAuthenticated
@@ -103,6 +105,44 @@ class HostFirst(Open):
     authentication_classes = [HostAuthentication, JWTCookieAuthentication]
 
 
+class AnswersFromDispatch(Open):
+    def dispatch(self, request, *args, **kwargs):
+        return JsonResponse(_act("view", request.user))
+
+
+class ActsBeforeDispatch(Open):
+    def dispatch(self, request, *args, **kwargs):
+        _act("before", request.user)
+        return super().dispatch(request, *args, **kwargs)
+
+
+class InitialWithoutSuper(Open):
+    def initial(self, request, *args, **kwargs):
+        pass
+
+    def get(self, request):
+        """Never asks who the user is."""
+        return Response(_act("view", AnonymousUser()))
+
+    post = get
+
+
+class ActsBeforeInitial(Open):
+    def initial(self, request, *args, **kwargs):
+        RAN.append("before")
+        Group.objects.create(name=uuid.uuid4().hex)
+        super().initial(request, *args, **kwargs)
+
+
+def acts_before(view):
+    @functools.wraps(view)
+    def wrapper(request, *args, **kwargs):
+        _act("before", request.user)
+        return view(request, *args, **kwargs)
+
+    return wrapper
+
+
 @csrf_exempt
 def plain(request):
     return JsonResponse(_act("view", request.user))
@@ -121,6 +161,12 @@ urlpatterns = [
     path("api/lenient", OpenLenient.as_view()),
     path("api/host-first", HostFirst.as_view()),
     path("api/set-in-the-route", Open.as_view(authentication_classes=[])),
+    path("api/answers-from-dispatch", AnswersFromDispatch.as_view()),
+    path("api/before-dispatch", ActsBeforeDispatch.as_view()),
+    path("api/initial-without-super", InitialWithoutSuper.as_view()),
+    path("api/before-initial", ActsBeforeInitial.as_view()),
+    path("api/decorated", acts_before(Open.as_view())),
+    path("api/cached", cache_page(60)(Open.as_view())),
     path("api/plain", plain),
     path("admin/plain", plain),
     # Paths the JWT middleware leaves to the view.

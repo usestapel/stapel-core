@@ -11,11 +11,12 @@ Minor.
   server gave it; comparison ignores case. A request that carries another
   account's credential, or no verifiable one, is refused with 409
   `error.409.account_mismatch` before any view code, permission or throttle
-  runs, and no user copy is created or updated. The answer is the same for
-  every reason. A view runs only for a currently valid identity of the named
-  account: for its expired, revoked or refused token every view, one open to
-  anonymous callers included, gives the answer of a view that requires
-  authentication (401 `error.401.unauthorized`). An empty
+  runs, and no user copy is created or updated. Status and body are
+  the same for every reason. A view runs only for a currently valid identity of
+  the named account: when a verifiable token is that account's but is expired,
+  revoked or refused, no view runs, one open to anonymous callers included, and
+  the answer is that of a view that requires authentication (401
+  `error.401.unauthorized`). An empty
   value, more than one, or one that is not an account id is 400
   `error.400.expected_account_invalid`. All methods, DRF and plain Django
   views. Without the header nothing changes. The check has no setting.
@@ -72,10 +73,16 @@ Minor.
   handshake. On paths the JWT middleware skips (`/login/`, `/docs/` and the
   like) a plain Django view reads the session user, while a token, if present,
   is what is compared.
-- The 401 made for a view that does not authenticate with
-  `JWTCookieAuthentication` is the standard one: it has no `Allow` header and
-  does not use that view's own renderers or status (a view with
-  `SessionAuthentication` alone answers 403 without the header).
+- The 401 for a token of the named account that is not currently valid is made
+  by the check, not by the view: it has no `Allow` header and uses the standard
+  renderer, not the view's own.
+- For requests that carry a delegated token the check covers views that
+  authenticate through `JWTCookieAuthentication`. What a view does before that
+  authentication (in its own `dispatch`, in an `initial` that does not call the
+  base one, in a decorator) runs without a user for a valid delegated token of
+  the named account.
+- A request whose only credential is a Django session of the named account gets
+  409, not 401, when that account is banned or deactivated. No view runs.
 - A service that exchanges the refresh cookie in passing answers the first
   request to a `JWTCookieAuthentication` view with 401 and the new access
   cookie, as without the header; the repeated request is served. Other views

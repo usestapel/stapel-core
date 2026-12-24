@@ -2983,8 +2983,8 @@ no setting.
 | | |
 |---|---|
 | Value | the `user_id` as the server gave it (the token's claim, `str(pk)` at the issuer). Comparison ignores case and surrounding space; a user model whose key is case-sensitive text keeps its case. A copy is looked up by that claim, so its primary key is the same id in every service |
-| `409 error.409.account_mismatch` | the credential or the resolved user is another account's (a guest is an account of its own), or there is no verifiable identity: no token, a bad signature, an unreadable token, a service key alone. One body for every reason |
-| Same account, token expired, revoked or refused | what a view that requires authentication answers without the header (401 `error.401.unauthorized`, the usual cookie cleanup), on every view, one open to anonymous callers included; at the issuer the usual exchange of the refresh token comes first |
+| `409 error.409.account_mismatch` | the credential or the resolved user is another account's (a guest is an account of its own), or there is no verifiable identity: no token, a bad signature, an unreadable token, a service key alone, a session alone whose account is banned or deactivated. One status and body for every reason |
+| Same account by a verifiable token that is expired, revoked or refused | no view runs, one open to anonymous callers included; the answer is what a view that requires authentication gives without the header (401 `error.401.unauthorized`, the usual cookie cleanup), without an `Allow` header and in the standard renderer; at the issuer the usual exchange of the refresh token comes first |
 | `400 error.400.expected_account_invalid` | empty, over 255 characters, more than one value, or not an id of the user model (a UUID without dashes, a leading zero) |
 | WebSocket | the header or the `expected_account` query parameter; close `4409` where HTTP answers 409, `4400` where it answers 400, `4401` for a refused token of the same account; after the origin gate (`4403`). As with `4401`, the close precedes accept, so a browser may report only a failed connection |
 | Capability | `capabilities.expected_account` in `GET <prefix>api/version/`, per service: `true` when `JWTAuthMiddleware` is installed. In code: `expected_account_enforced()` |
@@ -2993,22 +2993,28 @@ no setting.
 `JWTAuthMiddleware` decides, for DRF views, plain Django views and
 `authentication_classes = []` alike. It first compares the account the
 presented tokens claim, before validating, exchanging or syncing anything: a
-request for another account reads no store and creates or updates no copy. Then
-it compares the user the usual steps resolved. When they resolved nobody and
-the request carries a signed token of the named account, expired or revoked, a
-DRF view that authenticates with `JWTCookieAuthentication` answers for itself
-(the class raises `NotAuthenticated` where it would let the view go on without
-a user), and `process_view` answers for every other view. A subclass of the
-middleware that overrides `process_view` calls `super()`. A session of another
-account beside such a token is a mismatch. `JWTCookieAuthentication` applies
-the same rule on a host without the middleware.
+token of another account reads no store and creates or updates no copy (a
+session of another account costs the read of the session row). Then it compares
+the user the usual steps resolved. When they resolved nobody and the request
+carries a signed token of the named account, expired or revoked, `process_view`
+answers instead of the view, whatever the view is. The one exception is a
+delegated token that is admitted for this request (accepted, valid, in scope,
+alone), on a DRF view that authenticates with `JWTCookieAuthentication`: only
+that class admits it, so the view is reached. A subclass of the middleware that
+overrides `process_view` calls `super()`. A session of another account beside a
+token of the named one is a mismatch. `JWTCookieAuthentication` raises
+`NotAuthenticated` where it would let a DRF view go on without a user, and
+applies the same rule on a host without the middleware.
 
 Not covered: a request answered by a middleware placed before
 `JWTAuthMiddleware`; a request whose user a view or a host's own authenticator
 decides by itself (a signed link, a webhook signature: the header is compared
 with the cookie, bearer or session account); a plain Django view on a path the
 middleware skips (`/login/`, `/docs/`, …) when a valid token of one account and
-a session of another are both present (the token is compared); sockets not
+a session of another are both present (the token is compared); what a
+view does before it authenticates (its own `dispatch`, an `initial` that does
+not call the base one, a decorator), for a valid delegated token of the named
+account: it runs without a user; sockets not
 behind `channels.JWTAuthMiddleware`, and a socket after its handshake. Neither
 the header nor its two answers are in the OpenAPI schema: there is no seam that
 declares a header on every operation.

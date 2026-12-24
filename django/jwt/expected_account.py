@@ -4,8 +4,8 @@ The client names that account in ``X-Stapel-Expected-Account``. The request is
 refused with 409 ``error.409.account_mismatch`` before any view code runs when
 it would be served as another account, or when nothing it carries verifiably
 names an account. A view runs only for a currently valid identity of the named
-account: when the token is that account's but is expired, revoked or refused,
-every view, one open to anonymous callers included, gives the answer of a view
+account: when a verifiable token is that account's but is expired, revoked or
+refused, every view, one open to anonymous callers included, gives the answer of a view
 that requires authentication. Without the header nothing here applies.
 
 The value is the ``user_id`` as the server gave it: the token's claim, which is
@@ -22,12 +22,12 @@ Where it is decided:
   account they claim, before they are validated, exchanged or synced to a user
   row: a request for another account reads no store and writes nothing. What
   the usual authentication then resolved is compared again. When it resolved
-  nobody, ``process_view`` answers for every view that does not authenticate
-  with the class below.
+  nobody, ``process_view`` answers instead of the view, whatever the view is
+  (:func:`delegated_view` is the exception).
 * :class:`~stapel_core.django.jwt.authentication.JWTCookieAuthentication`: a
-  DRF view that would go on without a user is answered 401 from here, so a view
-  that requires authentication answers as it always does. On a host without the
-  middleware it also compares the account.
+  DRF view that would go on without a user is answered 401, for example when
+  the middleware resolved an identity the class does not read. On a host
+  without the middleware it also compares the account.
 * :class:`~stapel_core.django.jwt.channels.JWTAuthMiddleware`, for a WebSocket
   handshake (the header, or the ``expected_account`` query parameter).
 """
@@ -259,8 +259,9 @@ def session_answers(request, authenticator, expected: str) -> bool:
 
 
 def authenticator_answers(view_func) -> bool:
-    """Is *view_func* a DRF view on which ``JWTCookieAuthentication`` is sure
-    to be asked before the view runs? Any doubt is a no."""
+    """Does *view_func* declare ``JWTCookieAuthentication`` as the class that
+    authenticates it first? A view that answers from its own ``dispatch`` or
+    ``initial`` is not recognised."""
     from rest_framework.views import APIView
 
     from .authentication import JWTCookieAuthentication
@@ -280,6 +281,24 @@ def authenticator_answers(view_func) -> bool:
         if not _reads_the_session(entry):
             return False
     return False
+
+
+def delegated_view(request, view_func) -> bool:
+    """Does *request* carry a delegated token that is admitted here and now
+    (accepted, valid, in scope, alone), for a view that authenticates with
+    ``JWTCookieAuthentication``? The middleware does not authenticate such a
+    token, so the view's authenticator has to be reached."""
+    from .authentication import JWTCookieAuthentication
+    from .delegation import DelegationRefused, DelegationScopeDenied, is_delegated_token
+
+    if not is_delegated_token(_presented_tokens(request)[0]):
+        return False
+    if not authenticator_answers(view_func):
+        return False
+    try:
+        return JWTCookieAuthentication()._delegated_admission(request) is not None
+    except (DelegationRefused, DelegationScopeDenied):
+        return False
 
 
 @lru_cache(maxsize=None)

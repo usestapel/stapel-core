@@ -11,6 +11,7 @@ from unittest.mock import patch
 import jwt as pyjwt
 import pytest
 from asgiref.sync import async_to_sync
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.db import connection
@@ -318,6 +319,11 @@ OPEN_VIEWS = [
     "/api/open", "/api/open-with-session", "/api/late", "/api/chooses", "/api/lenient",
     "/api/host-first", "/api/set-in-the-route", "/docs/open", *OUTSIDE_DRF,
 ]
+#: Views that do something before, or instead of, DRF's authentication.
+EARLY_VIEWS = [
+    "/api/answers-from-dispatch", "/api/before-dispatch", "/api/initial-without-super",
+    "/api/before-initial", "/api/decorated",
+]
 PROTECTED_VIEWS = ["/api/write", "/api/with-session", "/docs/write"]
 
 
@@ -358,16 +364,41 @@ class TestTheSameAccountsRefusedCredential:
     """No view runs; every one answers as a protected view does without the
     header."""
 
-    @pytest.mark.parametrize("path", OPEN_VIEWS + PROTECTED_VIEWS + ["/api/session-first"])
+    @pytest.mark.parametrize(
+        "path", OPEN_VIEWS + EARLY_VIEWS + PROTECTED_VIEWS + ["/api/session-first", "/api/cached"])
     def test_expired(self, path):
         user = account()
         client = holding(expired(user))
-        answer = ask(client, path, user.pk)
-        if path == "/api/session-first":
-            # The status follows the first authenticator, which has no challenge.
-            assert (answer["status"], answer["ran"], answer["rows"]) == (403, [], 0)
-        else:
-            assert answer == protected_answer(client, path)
+        assert ask(client, path, user.pk) == protected_answer(client, path)
+
+    def test_an_answer_cached_for_anonymous_callers_is_not_given(self):
+        user = account()
+        client = holding(expired(user))
+        first, warm = (ask(client, "/api/cached", method="get") for _ in range(2))
+        assert (first["ran"], warm["ran"], warm["status"]) == (["view"], [], 200)
+        assert ask(client, "/api/cached", user.pk, method="get") == protected_answer(
+            client, "/api/cached", method="get")
+
+    @pytest.mark.parametrize("path", EARLY_VIEWS)
+    def test_without_the_header_such_a_view_runs_as_before(self, path):
+        answer = ask(holding(expired(account())), path)
+        assert answer["status"] == 200 and answer["ran"] and answer["rows"]
+
+    @pytest.mark.parametrize("path", EARLY_VIEWS)
+    def test_such_a_view_is_served_for_a_valid_token(self, path):
+        user = account()
+        client = holding(tokens(user)[0])
+        assert ask(client, path, user.pk) == ask(client, path)
+
+    @pytest.mark.parametrize("end", [banned, deactivated])
+    @pytest.mark.parametrize("path", PROTECTED_VIEWS + ["/api/open", "/api/plain"])
+    def test_a_session_alone_of_a_closed_account(self, path, end):
+        """A session that was refused no longer names anybody."""
+        user = account()
+        client, _ = carrying("session", user)
+        end(user, None)
+        before = rows()
+        assert_refused(send(client, path, user.pk), before)
 
     @pytest.mark.parametrize("path", OPEN_VIEWS)
     def test_without_the_header_an_open_view_runs_as_before(self, path):
@@ -397,7 +428,7 @@ class TestTheSameAccountsRefusedCredential:
 
     @pytest.mark.parametrize("copies", [True, False], ids=["copy", "original"])
     @pytest.mark.parametrize("may_manage_cookies", [False, True])
-    @pytest.mark.parametrize("path", OPEN_VIEWS + PROTECTED_VIEWS)
+    @pytest.mark.parametrize("path", OPEN_VIEWS + EARLY_VIEWS + PROTECTED_VIEWS)
     @pytest.mark.parametrize("end", [signed_out, banned, deactivated])
     def test_revoked_or_closed(self, path, end, may_manage_cookies, copies):
         user = account()
@@ -658,7 +689,8 @@ class TestDelegatedToken:
     @pytest.fixture(autouse=True)
     def accepting(self, service):
         with override_settings(STAPEL_DELEGATION={
-            "ACCEPT": True, "SCOPES": {"r": {"paths": [r"/api/(write|open)"]}},
+            "ACCEPT": True, "SCOPES": {"r": {"paths": [
+                r"/api/(write|open|initial-without-super|before-initial|decorated)"]}},
         }):
             yield
 
@@ -696,6 +728,31 @@ class TestDelegatedToken:
         user = account()
         response = send(Client(), path, user.pk, "get", **self.bearer(user))
         assert (response.status_code, RAN) == (403, [])
+
+    @pytest.mark.parametrize("path", ["/api/before-initial", "/api/decorated"])
+    def test_a_valid_one_reaches_a_view_with_steps_of_its_own(self, path):
+        user = account()
+        extra = self.bearer(user)
+        named = ask(Client, path, user.pk, method="get", **extra)
+        assert named == ask(Client, path, method="get", **extra)
+        assert (named["status"], named["ran"]) == (200, ["before", "view"])
+
+    @pytest.mark.parametrize("path", [
+        "/api/write", "/api/open", "/api/initial-without-super", "/api/before-initial",
+        "/api/decorated"])
+    @pytest.mark.parametrize("why, status", [
+        ("banned", 401), ("deactivated", 401), ("not accepted", 401), ("method", 403)])
+    def test_one_that_is_not_admitted_reaches_no_view(self, path, why, status):
+        user = account()
+        extra = self.bearer(user)
+        if why in ("banned", "deactivated"):
+            {"banned": banned, "deactivated": deactivated}[why](user, None)
+        delegation = {} if why == "not accepted" else settings.STAPEL_DELEGATION
+        method = "post" if why == "method" else "get"
+        with override_settings(STAPEL_DELEGATION=delegation):
+            answer = ask(Client, path, user.pk, method=method, **extra)
+            assert (answer["status"], answer["ran"], answer["rows"]) == (status, [], 0)
+            assert answer == ask(Client, "/api/write", method=method, **extra)
 
     def test_out_of_scope_stays_403(self):
         user = account()
