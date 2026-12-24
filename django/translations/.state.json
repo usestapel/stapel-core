@@ -12,6 +12,10 @@
       "hash": "b9e8e17f5f41d501",
       "origin": "seed:stapel-builtin"
     },
+    "error.400.expected_account_invalid": {
+      "hash": "e8043eb9d1014842",
+      "origin": "llm"
+    },
     "error.400.expected_list": {
       "hash": "c3a54ef8b2668571",
       "origin": "seed:stapel-builtin"
@@ -131,6 +135,10 @@
     "error.408.request_timeout": {
       "hash": "70f60044d161bbdd",
       "origin": "seed:stapel-builtin"
+    },
+    "error.409.account_mismatch": {
+      "hash": "a2e8f61369bcf8b4",
+      "origin": "llm"
     },
     "error.409.conflict": {
       "hash": "b79d6998c7b1fe74",
@@ -190,6 +198,10 @@
       "hash": "b9e8e17f5f41d501",
       "origin": "seed:stapel-builtin"
     },
+    "error.400.expected_account_invalid": {
+      "hash": "e8043eb9d1014842",
+      "origin": "llm"
+    },
     "error.400.expected_list": {
       "hash": "c3a54ef8b2668571",
       "origin": "seed:stapel-builtin"
@@ -309,6 +321,10 @@
     "error.408.request_timeout": {
       "hash": "70f60044d161bbdd",
       "origin": "seed:stapel-builtin"
+    },
+    "error.409.account_mismatch": {
+      "hash": "a2e8f61369bcf8b4",
+      "origin": "llm"
     },
     "error.409.conflict": {
       "hash": "b79d6998c7b1fe74",

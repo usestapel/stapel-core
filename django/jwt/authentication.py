@@ -296,6 +296,58 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
         """
         Authenticate the request using JWT from cookies.
 
+        Where the request names the account it is made for
+        (``X-Stapel-Expected-Account``), any other outcome is refused: see
+        :mod:`stapel_core.django.jwt.expected_account`.
+
+        Args:
+            request: Django request object
+
+        Returns:
+            tuple: (user, None) if authenticated, None otherwise
+        """
+        from .expected_account import read_expected_account
+
+        expected = read_expected_account(request)
+        if expected is None:
+            return self._authenticate(request)
+        return self._authenticate_expected(request, expected)
+
+    def _authenticate_expected(self, request, expected: str):
+        from rest_framework.exceptions import AuthenticationFailed
+
+        from . import expected_account as rule
+
+        http = getattr(request, "_request", request)
+        # The middleware has already compared the tokens where it is installed.
+        if not rule.is_confirmed(http, expected) and not rule.request_tokens_claim(
+            http, expected
+        ):
+            raise rule.account_mismatch()
+        try:
+            result = self._authenticate(request)
+        except AuthenticationFailed:
+            result = None
+            refused = True
+        else:
+            # Nobody, and no authenticator left to ask.
+            refused = (
+                self._is_last_authenticator(request) if result is None
+                else not rule.is_account(result[0], expected)
+            )
+        if refused:
+            rule.without_cookie_cleanup(http)
+            raise rule.account_mismatch()
+        return result
+
+    def _is_last_authenticator(self, request) -> bool:
+        authenticators = getattr(request, "authenticators", None)
+        return bool(authenticators) and authenticators[-1] is self
+
+    def _authenticate(self, request):
+        """
+        The authentication itself, whatever account the request names.
+
         Args:
             request: Django request object
 

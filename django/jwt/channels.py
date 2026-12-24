@@ -89,6 +89,15 @@ page cannot produce a header, a subprotocol or a query token it has never
 seen, so the ``Origin`` adds nothing there — while requiring one would refuse
 every service-to-service and native client, which legitimately send none.
 
+The account the client expects
+------------------------------
+A handshake may name the account it is made for, in the
+``X-Stapel-Expected-Account`` header or, from a browser, the
+``expected_account`` query parameter. It is refused with **4409** when it would
+be served as another account or as nobody (instead of 4401), and with **4400**
+when the value is not an account id. The origin gate comes first. See
+:mod:`stapel_core.django.jwt.expected_account`.
+
 Optional dependency
 -------------------
 Channels is an **optional** extra. This submodule is never imported by the
@@ -144,6 +153,12 @@ CLOSE_CODE_UNAUTHORIZED = 4401
 # close code can tell a rejected credential from a rejected origin, and so a
 # client does not read a misconfiguration as "your token is bad".
 CLOSE_CODE_FORBIDDEN = 4403
+
+# The handshake names the account it is made for (see
+# stapel_core.django.jwt.expected_account): 4409 when it would be served as
+# another account or as nobody, 4400 when the value is not an account id.
+CLOSE_CODE_ACCOUNT_MISMATCH = 4409
+CLOSE_CODE_BAD_REQUEST = 4400
 
 #: Credential channels that a cross-site page cannot produce. Only the cookie
 #: is ambient, so only the cookie is gated on Origin.
@@ -357,6 +372,45 @@ def _extract_token(scope) -> str | None:
     return _extract_credential(scope)[0]
 
 
+def _expected_account(scope) -> str | None:
+    """The account this handshake names, or ``None``.
+
+    The ``X-Stapel-Expected-Account`` header, or the ``expected_account``
+    query parameter for a browser, which cannot set a handshake header. Raises
+    ``ExpectedAccountRefused`` (400) for a value that is not an account id and
+    for more than one value.
+    """
+    from .expected_account import (
+        EXPECTED_ACCOUNT_HEADER,
+        EXPECTED_ACCOUNT_QUERY_PARAM,
+        parse_expected_account,
+    )
+
+    name = EXPECTED_ACCOUNT_HEADER.lower().encode()
+    values = {
+        value.decode("latin-1") for key, value in scope.get("headers") or ()
+        if key == name
+    }
+    query = (scope.get("query_string") or b"").decode("latin-1")
+    values.update(
+        parse_qs(query, keep_blank_values=True).get(EXPECTED_ACCOUNT_QUERY_PARAM, ())
+    )
+    if not values:
+        return None
+    # Two different ids joined are not an id, so this refuses them as well.
+    return parse_expected_account(",".join(sorted(values)))
+
+
+def _credentials_claim(expected: str, token, refresh_token) -> bool:
+    from django.conf import settings
+
+    from .expected_account import tokens_claim
+
+    if not getattr(settings, "JWT_REFRESH_ALLOWED", False):
+        refresh_token = None
+    return tokens_claim(expected, token, refresh_token)
+
+
 def _authenticate_token(token: str):
     """Validate a token and resolve the Django user, mirroring HTTP auth.
 
@@ -480,6 +534,20 @@ class JWTAuthMiddleware:
             await self._deny(receive, send, code=CLOSE_CODE_FORBIDDEN)
             return
 
+        from .expected_account import ExpectedAccountRefused, is_account
+
+        try:
+            expected = _expected_account(scope)
+        except ExpectedAccountRefused:
+            await self._deny(receive, send, code=CLOSE_CODE_BAD_REQUEST)
+            return
+        # Before the token is validated, exchanged or synced to a user row.
+        if expected is not None and not _credentials_claim(
+            expected, token, refresh_token
+        ):
+            await self._deny(receive, send, code=CLOSE_CODE_ACCOUNT_MISMATCH)
+            return
+
         user = None
         claims = None
         refreshed = None
@@ -499,6 +567,10 @@ class JWTAuthMiddleware:
                 # quietly (DEBUG) just like an invalid token.
                 logger.debug("Channels JWT authentication failed")
                 user, claims, refreshed = None, None, None
+
+        if expected is not None and not (claims and is_account(user, expected)):
+            await self._deny(receive, send, code=CLOSE_CODE_ACCOUNT_MISMATCH)
+            return
 
         if user is None or claims is None:
             await self._deny(receive, send)

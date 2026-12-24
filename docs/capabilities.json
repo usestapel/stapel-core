@@ -288,6 +288,12 @@
       "intent": "{distribution: version} for every installed stapel-* distribution, read from the running interpreter — what the process IMPORTED, not what requirements.txt says the image was built from."
     },
     {
+      "name": "service_capabilities",
+      "kind": "factory",
+      "path": "stapel_core.django.monitoring.version.service_capabilities",
+      "intent": "The capabilities block of the version endpoint: what a client may rely on THIS service to do, by name. expected_account: X-Stapel-Expected-Account is checked."
+    },
+    {
       "name": "version_view",
       "kind": "gate_function",
       "path": "stapel_core.django.monitoring.version.version_view",

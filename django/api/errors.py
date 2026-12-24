@@ -35,6 +35,7 @@ ERR_405_METHOD_NOT_ALLOWED = "error.405.method_not_allowed"
 ERR_406_NOT_ACCEPTABLE = "error.406.not_acceptable"
 ERR_408_REQUEST_TIMEOUT = "error.408.request_timeout"
 ERR_409_CONFLICT = "error.409.conflict"
+ERR_409_ACCOUNT_MISMATCH = "error.409.account_mismatch"
 ERR_410_GONE = "error.410.gone"
 ERR_413_PAYLOAD_TOO_LARGE = "error.413.payload_too_large"
 ERR_415_UNSUPPORTED_MEDIA_TYPE = "error.415.unsupported_media_type"
@@ -46,6 +47,7 @@ ERR_400_VALIDATION_ERROR = "error.400.validation_error"
 ERR_400_EXPECTED_LIST = "error.400.expected_list"
 ERR_400_TOO_MANY_IDS = "error.400.too_many_ids"
 ERR_400_INVALID_AD_ID = "error.400.invalid_ad_id"
+ERR_400_EXPECTED_ACCOUNT_INVALID = "error.400.expected_account_invalid"
 ERR_404_AD_NOT_FOUND = "error.404.ad_not_found"
 ERR_500_INTERNAL = "error.500.internal"
 ERR_503_MANDATE_UNAVAILABLE = "error.503.mandate_unavailable"
@@ -68,6 +70,9 @@ COMMON_ERRORS = {
     ERR_406_NOT_ACCEPTABLE: "Not acceptable",
     ERR_408_REQUEST_TIMEOUT: "Request timeout",
     ERR_409_CONFLICT: "Resource already exists",
+    # X-Stapel-Expected-Account (stapel_core.django.jwt.expected_account). One
+    # answer whether another account or nobody is signed in.
+    ERR_409_ACCOUNT_MISMATCH: "This request was made for an account that is not signed in here",
     ERR_410_GONE: "Resource has been permanently removed",
     ERR_413_PAYLOAD_TOO_LARGE: "Request body is too large",
     ERR_415_UNSUPPORTED_MEDIA_TYPE: "Unsupported media type",
@@ -82,6 +87,7 @@ COMMON_ERRORS = {
     # truncates; both numbers travel so the client can split the request.
     ERR_400_TOO_MANY_IDS: "Too many ids: {requested} requested, at most {limit} per batch request",
     ERR_400_INVALID_AD_ID: "Invalid advertisement ID",
+    ERR_400_EXPECTED_ACCOUNT_INVALID: "The expected account is not a valid account id",
     ERR_404_AD_NOT_FOUND: "Listing not found",
     # Universal field validation — DRF error codes mapped to localizable keys.
     # Params always include {field}; some include {max_length}, {min_length}, etc.
@@ -233,6 +239,10 @@ _PARAM_TYPE_REGISTRY[ERR_400_TOO_MANY_IDS] = {"requested": "integer", "limit": "
 # Retrying an out-of-scope delegated request never succeeds: the caller asked
 # for something the user did not delegate, which is the caller's defect.
 _REMEDIATION_REGISTRY[ERR_403_DELEGATION_SCOPE] = "bug"
+_REMEDIATION_REGISTRY[ERR_400_EXPECTED_ACCOUNT_INVALID] = "bug"
+# Never "retry": the same request is refused until the signed-in account is
+# the one it names.
+_REMEDIATION_REGISTRY[ERR_409_ACCOUNT_MISMATCH] = "reauthenticate"
 
 #: code -> package that re-registered a key another package owns with a
 #: different en text, without claiming it. The owner's translations were made

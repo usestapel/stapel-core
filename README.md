@@ -27,9 +27,9 @@ pip install stapel-core
 | Version | `0.107.6` |
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
 | Django | `Django>=5.2,<7.0` |
-| Usage surface | 61 |
+| Usage surface | 62 |
 | Extension points | 21 |
-| Error codes | 44 |
+| Error codes | 46 |
 
 ## Documentation
 

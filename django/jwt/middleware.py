@@ -107,10 +107,49 @@ class JWTAuthMiddleware(MiddlewareMixin):
         3. Check blacklist -> reject if blacklisted
         4. Validate access token -> authenticate if valid
         5. If invalid, try refresh (if allowed)
-        """
-        path = request.path
 
+        A request with ``X-Stapel-Expected-Account`` is refused when that is
+        not the account these steps arrive at.
+        """
         guard_session_user(request)
+
+        from .expected_account import ExpectedAccountRefused, read_expected_account
+        from .expected_account import refusal_response
+
+        try:
+            expected = read_expected_account(request)
+            if expected is None:
+                return self._process_tokens(request)
+            return self._process_expected(request, expected)
+        except ExpectedAccountRefused as refused:
+            return refusal_response(refused)
+
+    def _process_expected(self, request, expected: str):
+        """:meth:`_process_tokens` for a request that names its account
+        (see :mod:`.expected_account`). Raises when it is served as another."""
+        from . import expected_account as rule
+
+        use_tokens = not self._session_admin_path(request.path)
+        # Before anything is validated, refreshed or written.
+        if use_tokens and not rule.request_tokens_claim(request, expected):
+            raise rule.account_mismatch()
+
+        response = self._process_tokens(request)
+        if response is not None:
+            return response
+
+        if not rule.request_identity_is(
+            request, expected, use_tokens=use_tokens,
+            tokens_processed=not self._should_skip(request.path),
+        ):
+            rule.without_cookie_cleanup(request)
+            raise rule.account_mismatch()
+        rule.confirm(request, expected)
+        return None
+
+    def _process_tokens(self, request):
+        """Steps 1-5 of :meth:`process_request`."""
+        path = request.path
 
         # Step 1: Skip paths that don't need auth
         if self._should_skip(path):

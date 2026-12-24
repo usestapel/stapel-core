@@ -2,7 +2,7 @@
 
 The Django substrate every Stapel module sits on: comm (Action/Function/Task/Signal/Projection inter-module communication over a transactional outbox), the transport-agnostic bus, AppSettings namespaces, step-up verification, self-documenting flows, i18n catalogs, the media/netintel/eventstore/captcha/secrets seams, the privilege gateway, the staff mandate, DRF API conventions (StapelResponse, error registry, permission classes, presenters, the serializer seam and thin-view base) and the URL-mount + cross-service navigation registries. No HTTP surface of its own worth cataloguing and no CTO-facing feature axes — the core is what the feature modules are made of.
 
-Contract: surface 61 · extension points 21 · error codes 44.
+Contract: surface 62 · extension points 21 · error codes 46.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Usage surface — call these before writing your own
@@ -140,6 +140,8 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   The destination for a redirect the caller named (next, return_to, a stored return URL): the value when it is a page of this deployment, else your default.
 - sanitize_id — stapel_core.observability.context.sanitize_id
   Make an untrusted correlation id safe to log, label and forward — closed alphabet, length-capped. Apply it to any id read off the network before it reaches a log field or a metric label.
+- service_capabilities — stapel_core.django.monitoring.version.service_capabilities
+  The capabilities block of the version endpoint: what a client may rely on THIS service to do, by name. expected_account: X-Stapel-Expected-Account is checked.
 - start_trace — stapel_core.observability.context.start_trace
   Open a correlated unit of work: binds trace/span/correlation/causation ids for the block, so every log line, metric and comm envelope inside it carries them. TraceContextMiddleware does this per request; call it directly for a worker, a cron job or a management command, which otherwise run uncorrelated.
 
@@ -187,11 +189,12 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 - user_repointers [in_process_registry]
   users.rekey: user ids without a foreign key that rekey_shadow_user moves.
 
-## Error codes (44) — the StapelError envelope
+## Error codes (46) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.bad_request [400] fix_input
 - error.400.captcha_invalid [400] retry
 - error.400.captcha_required [400] retry
+- error.400.expected_account_invalid [400] bug
 - error.400.expected_list [400] fix_input
 - error.400.field.blank [400] fix_input {field}
 - error.400.field.does_not_exist [400] fix_input {field}
@@ -222,6 +225,7 @@ Render `t(code, params)`; branch UX on the remediation. Localized text lives in 
 - error.405.method_not_allowed [405] retry
 - error.406.not_acceptable [406] retry
 - error.408.request_timeout [408] retry
+- error.409.account_mismatch [409] reauthenticate
 - error.409.conflict [409] fix_input
 - error.410.gone [410] retry
 - error.413.payload_too_large [413] retry

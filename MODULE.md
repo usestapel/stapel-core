@@ -2973,6 +2973,40 @@ again for the same model and field, is a no-op; another target under the name
 raises. A char column registered with `register_user_id_column` matches the
 dashed and the 32-hex form of the id; a moved row keeps its form.
 
+### A request conditional on the account — `X-Stapel-Expected-Account` (`django/jwt/expected_account.py`)
+
+A client may name the account it believes it is acting as. When the request
+would be served as another account, or as nobody, it is refused before any view
+code; without the header nothing changes. Always on, no setting.
+
+| | |
+|---|---|
+| Value | the account id as clients receive it: the token's `user_id` claim, `str(pk)` at the issuer. A copy is looked up by that claim, so its primary key is the same id in every service |
+| Refused | `409 error.409.account_mismatch`, one body for every reason: another account, a guest where an account is named or the reverse, no credential, an expired or refused one, a service key alone. It replaces the 401 an expired token gets without the header |
+| Not an account id | `400 error.400.expected_account_invalid`: empty, repeated, or not the canonical spelling (upper-case UUID, leading zero) |
+| WebSocket | the header or the `expected_account` query parameter; close `4409` on a mismatch, `4400` for a value that is not an id, after the origin gate (`4403`). As with `4401`, the close precedes accept, so a browser may report only a failed connection |
+| Capability | `capabilities.expected_account` in `GET <prefix>api/version/`, per service: `true` when `JWTAuthMiddleware` is installed. In code: `expected_account_enforced()` |
+| CORS | `CORS_ALLOW_HEADERS` in `django/settings.py` carries the header (`security.cors.STAPEL_REQUEST_HEADERS`); a host with its own list adds it |
+
+`JWTAuthMiddleware` decides, for DRF views, plain Django views and
+`authentication_classes = []` alike. It first compares the account the
+presented tokens claim, before validating, exchanging or syncing anything: a
+request for another account reads no store and creates or updates no copy. Then
+it compares the user the usual steps resolved. `JWTCookieAuthentication` also
+compares the account DRF resolves, because a token view sees nobody where only
+a Django session is left. A host without the middleware has that second check
+alone.
+
+Not covered: a request answered by a middleware placed before
+`JWTAuthMiddleware`; a request whose user a view or a later authenticator
+decides by itself (a signed link, a webhook signature, a host's own
+authenticator: the header is compared with the cookie or bearer account); a
+plain Django view on a path the middleware skips (`/login/`, `/docs/`, …) when
+a token of one account and a session of another are both present (the token is
+compared); sockets not behind `channels.JWTAuthMiddleware`, and a socket after
+its handshake. Neither the header nor its two answers are in the OpenAPI
+schema: there is no seam that declares a header on every operation.
+
 ### Delegated tokens — read-only access for a third-party resource server (`django/jwt/delegation.py`)
 
 A delegated token is a JWT with `token_type: "delegated"`: short-lived,

@@ -89,6 +89,7 @@ __all__ = [
     # CORS
     "CORS_ALLOW_ALL_ORIGINS",
     "CORS_ALLOWED_ORIGINS",
+    "CORS_ALLOW_HEADERS",
     # i18n
     "LANGUAGE_CODE",
     "TIME_ZONE",
@@ -296,6 +297,15 @@ from stapel_core.security.cors import derive_allow_credentials
 CORS_ALLOW_CREDENTIALS = derive_allow_credentials(
     CORS_ALLOW_ALL_ORIGINS, CORS_ALLOWED_ORIGINS
 )
+
+# Request headers a cross-origin client may send. A project that sets its own
+# list keeps X-Stapel-Expected-Account in it: browsers do not send a request
+# whose header the preflight answer leaves out.
+from corsheaders.defaults import default_headers as _cors_default_headers
+
+from stapel_core.security.cors import STAPEL_REQUEST_HEADERS
+
+CORS_ALLOW_HEADERS = (*_cors_default_headers, *STAPEL_REQUEST_HEADERS)
 
 # Common app lists and middleware scaffolding (services can extend/override)
 COMMON_INSTALLED_APPS = [

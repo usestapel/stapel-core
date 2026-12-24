@@ -651,6 +651,19 @@ def _drop_unreachable_delegation_code(codes: set[str]) -> None:
         codes.discard(ERR_403_DELEGATION_SCOPE)
 
 
+def _drop_expected_account_codes(codes: set[str]) -> None:
+    """The two answers to ``X-Stapel-Expected-Account`` belong to every
+    request a service serves, not to one operation, and there is no seam that
+    declares a header on every operation. The authenticator walk would name
+    the answers without the header that causes them, so they are left out."""
+    from stapel_core.django.api.errors import (
+        ERR_400_EXPECTED_ACCOUNT_INVALID,
+        ERR_409_ACCOUNT_MISMATCH,
+    )
+
+    codes -= {ERR_400_EXPECTED_ACCOUNT_INVALID, ERR_409_ACCOUNT_MISMATCH}
+
+
 def collect_error_codes(
     view: Any,
     method: str,
@@ -683,6 +696,7 @@ def collect_error_codes(
     for authenticator in authenticators:
         walker.walk(getattr(type(authenticator), "authenticate", None), type(authenticator))
     _drop_unreachable_delegation_code(walker.codes)
+    _drop_expected_account_codes(walker.codes)
     try:
         gates = list(view.get_permissions())
     except Exception:

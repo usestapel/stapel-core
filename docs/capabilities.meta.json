@@ -402,6 +402,10 @@
       "intent": "{distribution: version} for every installed stapel-* distribution, read from the running interpreter — what the process IMPORTED, not what requirements.txt says the image was built from.",
       "kind": "factory"
     },
+    "service_capabilities": {
+      "intent": "The capabilities block of the version endpoint: what a client may rely on THIS service to do, by name. expected_account: X-Stapel-Expected-Account is checked.",
+      "kind": "factory"
+    },
     "build_info": {
       "intent": "The image identity a Python process cannot derive for itself — commit, image name/tag, build time — from the STAPEL_GIT_SHA / STAPEL_IMAGE_* / STAPEL_BUILD_TIME env the deployment stamps. Unset reports null, never a stale plausible value.",
       "kind": "factory"

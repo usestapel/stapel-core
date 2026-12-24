@@ -1,5 +1,60 @@
 # Changelog
 
+## [Unreleased]
+
+Minor.
+
+### Added
+
+- **`X-Stapel-Expected-Account`: lets a client make a request conditional on
+  the account it believes it is acting as.** The value is the account id as
+  clients receive it (the token's `user_id`). When the request would be served
+  as another account or as nobody, it is refused with 409
+  `error.409.account_mismatch` before any view code, permission or throttle
+  runs, and no user copy is created or updated. The answer is the same for
+  every reason. A value that is not an account id in its canonical spelling is
+  400 `error.400.expected_account_invalid`. All methods, DRF and plain Django
+  views, views open to anonymous callers included. Without the header nothing
+  changes. The check has no setting.
+- WebSocket handshakes through `channels.JWTAuthMiddleware`: the same header,
+  or the `expected_account` query parameter. Close code 4409 on a mismatch,
+  4400 for a value that is not an account id.
+- `GET <prefix>api/version/` has a `capabilities` object;
+  `capabilities.expected_account` is `true` when the service checks the header.
+
+### Changed
+
+- The shared settings define `CORS_ALLOW_HEADERS`: the django-cors-headers
+  defaults plus the new header.
+
+### Upgrade
+
+- Nothing to do with the shared CORS settings and `JWTAuthMiddleware` in
+  `MIDDLEWARE`. There is no migration.
+- A project with its own `CORS_ALLOW_HEADERS`, or a proxy that answers
+  preflight requests, adds `x-stapel-expected-account` to its list first.
+  Otherwise browsers do not send cross-origin requests that carry the header.
+- Clients may start sending the header to a service once that service reports
+  the capability; earlier versions ignore it. An expired session gets 409
+  instead of 401 on such a request: on 409 a client asks who is signed in,
+  without the header, and repeats the request only if it is still the same
+  account. Requests that sign in, refresh a token or ask who is signed in do
+  not carry the header.
+
+### Known limits
+
+- Without `JWTAuthMiddleware` only views that authenticate with
+  `JWTCookieAuthentication` check the header, and the capability is `false`.
+- Not checked: requests answered by an earlier middleware; the user that a view
+  or a host's own authenticator decides by itself (signed links, webhooks);
+  sockets not behind `channels.JWTAuthMiddleware`, and an open socket after its
+  handshake. On paths the JWT middleware skips (`/login/`, `/docs/` and the
+  like) a plain Django view reads the session user, while a token, if present,
+  is what is compared.
+- A browser may report a refused handshake as a failed connection without the
+  close code.
+- The header and its two answers are not in the OpenAPI schema.
+
 ## [0.107.6] - 2026-12-24
 
 ### Changed

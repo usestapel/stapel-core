@@ -16,6 +16,10 @@ which is exactly the sort of untestable corner where a security rule rots.
 """
 from __future__ import annotations
 
+#: Request headers of this library that a cross-origin client may send, on top
+#: of the django-cors-headers defaults.
+STAPEL_REQUEST_HEADERS = ("x-stapel-expected-account",)
+
 
 def derive_allow_credentials(allow_all: bool, allowed_origins) -> bool:
     """Whether cookies may travel cross-origin, given the two origin settings.

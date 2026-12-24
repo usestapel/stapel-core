@@ -160,6 +160,22 @@ def build_info():
     }
 
 
+def service_capabilities():
+    """What a client may rely on this service to do, by name.
+
+    Per service, because each one runs its own release: a client asks the
+    service it is about to call. ``expected_account``: the service checks
+    ``X-Stapel-Expected-Account``
+    (:mod:`stapel_core.django.jwt.expected_account`).
+    """
+    from stapel_core.django.jwt.expected_account import (
+        EXPECTED_ACCOUNT_CAPABILITY,
+        expected_account_enforced,
+    )
+
+    return {EXPECTED_ACCOUNT_CAPABILITY: expected_account_enforced()}
+
+
 @contract_exempt(
     "build-identity probe: an outside observer asking what this container is, "
     "not an operation of the service's API"
@@ -180,6 +196,7 @@ def version_view(request):
             "service": getattr(settings, "SERVICE_NAME", "unknown"),
             **info,
             "libraries": installed_libraries(),
+            "capabilities": service_capabilities(),
             "runtime": {
                 "python": platform.python_version(),
                 "django": django.get_version(),
