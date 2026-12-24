@@ -48,6 +48,7 @@ TYPE_CHECKED = "verified decode, then the slot's own token_type is required"
 PRIMITIVE = "core primitive; its callers are classified"
 UNVERIFIED = "unverified read for routing, expiry or jti lookup; grants nothing"
 COMPARED = "verified only to compare its account with the one the request names; admits nobody"
+SIGNATURE = "asks only whether the signature verifies: is a refused handshake told why"
 REVOCATION = "revocation: blacklisting a delegated token is allowed and grants nothing"
 
 #: (path, enclosing function, callee) -> (calls, classification)
@@ -75,6 +76,7 @@ CLASSIFIED = {
     ("django/jwt/middleware.py", "JWTAuthMiddleware._authenticate", "validate_token"): (2, ACCESS_ONLY),
     ("django/jwt/backends.py", "JWTAuthBackend.authenticate", "validate_token"): (1, ACCESS_ONLY),
     ("django/jwt/channels.py", "_authenticate_token", "validate_token"): (1, ACCESS_ONLY),
+    ("django/jwt/channels.py", "_signed_by_the_issuer", "decode_token"): (1, SIGNATURE),
     ("django/jwt/claims.py", "_verified_claims", "validate_token"): (1, ACCESS_ONLY),
     ("django/jwt/views.py", "_usable", "decode_token"): (1, TYPE_CHECKED),
 }

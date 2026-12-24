@@ -75,6 +75,8 @@ ENTRY_POINTS = {
     ("django/jwt/expected_account.py", "tokens_claim"): NO_USER,
     # Says that a request that resolved nobody is that account's own.
     ("django/jwt/expected_account.py", "tokens_were_issued_to"): NO_USER,
+    # Whether a refused handshake is told why; nobody is admitted by it.
+    ("django/jwt/channels.py", "_signed_by_the_issuer"): NO_USER,
     # Revokes the presented token by its jti, whoever holds it.
     ("django/jwt/provider.py", "JWTProvider.blacklist_token"): NO_USER,
     # Whether jwt/status calls a presented token valid. The user and profile it
