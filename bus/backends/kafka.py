@@ -406,6 +406,11 @@ class KafkaBus(BusBackend):
                         part, timeout=BROKER_PROBE_TIMEOUT
                     )
                     retained += max(0, high - low)
+            if retained == 0:
+                # An idle topic leaves the group without an offset, start after
+                # start; there is nothing to replay or to skip.
+                logger.debug("KafkaBus: group %r has no offset, topics are empty", group)
+                return
             announce_new_group(
                 "KafkaBus", group, sorted({part.topic for part in parts}), start, retained,
             )

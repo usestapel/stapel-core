@@ -230,6 +230,12 @@ def test_kafka_names_a_group_without_committed_offsets(caplog):
     KafkaBus._announce_if_new(FakeKafka(-1001, -1001), "g", parts, "earliest")
     [line] = new_group_lines(caplog)
     assert "8 retained entries will be handled" in line
+    # An idle topic has no offset at every start, and nothing to replay.
+    caplog.clear()
+    empty = FakeKafka(-1001)
+    empty.get_watermark_offsets = lambda part, timeout=None: (9, 9)
+    KafkaBus._announce_if_new(empty, "g", parts, "earliest")
+    assert new_group_lines(caplog) == []
     # A client that cannot answer costs the line, not the consumer.
     KafkaBus._announce_if_new(object(), "g", parts, "earliest")
 
