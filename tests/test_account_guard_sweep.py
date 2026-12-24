@@ -77,9 +77,9 @@ ENTRY_POINTS = {
     ("django/jwt/expected_account.py", "tokens_were_issued_to"): NO_USER,
     # Revokes the presented token by its jti, whoever holds it.
     ("django/jwt/provider.py", "JWTProvider.blacklist_token"): NO_USER,
-    # Reports the validity and expiry of the presented tokens. Its user and
-    # profile are request.user, which the middleware resolved.
-    ("django/jwt/views.py", "JWTStatusView.get"): NO_USER,
+    # Whether jwt/status calls a presented token valid. The user and profile it
+    # reports are request.user, which the middleware resolved.
+    ("django/jwt/views.py", "_usable"): GUARD,
     # Reads the claims of the user the request already has.
     ("django/jwt/claims.py", "_verified_claims"): NO_USER,
 }

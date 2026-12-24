@@ -187,6 +187,8 @@ def test_prometheus_dependency_up_metric(rf, monkeypatch):
 
 
 def test_prometheus_no_dependency_metric_when_none_registered(rf, monkeypatch):
+    # Core registers checks of its own when its apps are ready.
+    monkeypatch.setattr(health_mod, "_dependency_checks", [])
     monkeypatch.setattr(health_mod, "connection", _OkConnection())
     resp = health_mod.prometheus_metrics(rf.get("/api/metrics/"))
     assert "dependency_up" not in resp.content.decode()
