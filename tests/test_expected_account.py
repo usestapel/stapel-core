@@ -905,7 +905,7 @@ def handshake(token=None, *, header=None, query=None, how="cookie", refresh=None
     with patch("channels.db.close_old_connections"):
         async_to_sync(JWTAuthMiddlewareStack(inner, allowed_origins=[ORIGIN]))(
             scope, receive, send_)
-    return seen[0] if seen else sent[0]["code"]
+    return seen[0] if seen else sent[-1]["code"]
 
 
 class TestWebSocket:

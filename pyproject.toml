@@ -108,6 +108,10 @@ dev = [
     # only ever exercise the degraded no-op path of the backend every
     # deployment gets out of the box.
     "prometheus-client>=0.19",
+    # a real WebSocket client against a real ASGI server: which close codes
+    # reach the client is decided by the server, not by the middleware.
+    "uvicorn>=0.30",
+    "websockets>=13",
     # the `settings` fixture most Django-facing tests use.
     "pytest-django>=4.5",
 ]

@@ -99,6 +99,11 @@ credential is another account's or there is no verifiable one, and with
 the named account is **4401** as without it. The origin gate comes first. See
 :mod:`stapel_core.django.jwt.expected_account`.
 
+4409 and 4400 are sent AFTER accept, so the client reads them: a server turns
+a close before accept into HTTP 403, and the code is lost. The consumer is
+still never reached. 4401 and 4403 stay before accept; to a browser they are a
+failed connection without a code (``onerror``, close code 1006).
+
 Optional dependency
 -------------------
 Channels is an **optional** extra. This submodule is never imported by the
@@ -545,13 +550,13 @@ class JWTAuthMiddleware:
         try:
             expected = _expected_account(scope)
         except ExpectedAccountRefused:
-            await self._deny(receive, send, code=CLOSE_CODE_BAD_REQUEST)
+            await self._tell(scope, receive, send, CLOSE_CODE_BAD_REQUEST)
             return
         # Before the token is validated, exchanged or synced to a user row.
         if expected is not None and not _credentials_claim(
             expected, token, refresh_token
         ):
-            await self._deny(receive, send, code=CLOSE_CODE_ACCOUNT_MISMATCH)
+            await self._tell(scope, receive, send, CLOSE_CODE_ACCOUNT_MISMATCH)
             return
 
         user = None
@@ -578,7 +583,7 @@ class JWTAuthMiddleware:
             is_account(user, expected) if user is not None
             else tokens_were_issued_to(expected, token, refresh_token)
         ):
-            await self._deny(receive, send, code=CLOSE_CODE_ACCOUNT_MISMATCH)
+            await self._tell(scope, receive, send, CLOSE_CODE_ACCOUNT_MISMATCH)
             return
 
         if user is None or claims is None:
@@ -645,6 +650,28 @@ class JWTAuthMiddleware:
         except Exception:
             # If the transport is already gone, closing is moot.
             pass
+        await send({"type": "websocket.close", "code": code})
+
+    async def _tell(self, scope, receive, send, code: int):
+        """Refuse with a code the client receives: accept, then close at once.
+
+        Nothing is read from the client and the consumer is never invoked. The
+        answer names the offered auth scheme, because a browser drops the
+        connection when it offered subprotocols and none was chosen; a value
+        that holds the token is never repeated, so ``"bearer.<token>"`` gets no
+        choice.
+        """
+        try:
+            await receive()  # the initial websocket.connect
+        except Exception:
+            # As in _deny: a transport that is gone has nobody to tell.
+            pass
+        scheme = next(
+            (p for p in _subprotocols_from_scope(scope)
+             if p.lower() in _SUBPROTOCOL_SCHEMES),
+            None,
+        )
+        await send({"type": "websocket.accept", "subprotocol": scheme})
         await send({"type": "websocket.close", "code": code})
 
 
