@@ -24,6 +24,8 @@
    `stapel_eventstore.W004` and `W005`), and `/api/health/` has
    `checks.outbox`: overdue rows make the status `degraded`, still with HTTP
    200. An alert on `bus_dlq_total` can now fire with `reason="outbox"`.
+   `stapel_eventstore.W004` cannot see a retention that a module applies by its
+   own setting; name such a stream in `RETENTION` with `None`.
 7. A WebSocket client that names an account receives close codes 4409 and
    4400 instead of a failed connection. 4401 and 4403 are as before.
 

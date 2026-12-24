@@ -13,7 +13,8 @@
   ``claimed_at`` index; skipped when the table is not there yet.
 - ``stapel_eventstore.W004`` — streams whose raw events are kept for ever
   because ``RETENTION`` does not name them. ``{"stream": None}`` states that
-  this is intended.
+  this is intended, or that another module deletes them by its own setting,
+  which this check cannot see.
 - ``stapel_eventstore.W005`` — raw events past their stream's ``RETENTION``
   (plus two days) exist: nothing runs ``sweep_eventstore``.
 
@@ -133,11 +134,13 @@ def check_raw_retention(app_configs, **kwargs):
     findings = []
     if undecided:
         findings.append(checks.Warning(
-            "The event store keeps the raw events of these streams, with their "
-            f"payload, for ever: {_named(undecided)}.",
+            "STAPEL_EVENTSTORE['RETENTION'] does not name these streams, so the "
+            "event store keeps their raw events, with the payload, for ever: "
+            f"{_named(undecided)}.",
             hint="Decide per stream in STAPEL_EVENTSTORE['RETENTION']: days "
                  '({"delivery": 30}), or None where the stream is a record that '
-                 'must stay ({"audit": None}).',
+                 'must stay or a module deletes its events itself '
+                 '({"audit": None}).',
             id="stapel_eventstore.W004",
         ))
     if late:
