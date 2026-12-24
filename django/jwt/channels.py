@@ -99,10 +99,12 @@ credential is another account's or there is no verifiable one, and with
 the named account is **4401** as without it. The origin gate comes first. See
 :mod:`stapel_core.django.jwt.expected_account`.
 
-4409 and 4400 are sent AFTER accept, so the client reads them: a server turns
-a close before accept into HTTP 403, and the code is lost. The consumer is
-still never reached. 4401 and 4403 stay before accept; to a browser they are a
-failed connection without a code (``onerror``, close code 1006).
+A server turns a close before accept into HTTP 403, and the code is lost. So
+4409 and 4400 are sent AFTER accept, but only to a client that presented a
+token this fleet signed (an expired one counts); the consumer is still never
+reached. Without a credential, or with one whose signature does not verify, the
+refusal comes before accept and costs no open connection. So do 4401 and 4403.
+To a browser that is a failed connection without a code (``onerror``, 1006).
 
 Optional dependency
 -------------------
@@ -418,6 +420,19 @@ def _credentials_claim(expected: str, token, refresh_token) -> bool:
     return tokens_claim(expected, token, refresh_token)
 
 
+def _signed_by_the_issuer(*tokens) -> bool:
+    """Does the signature of a presented token verify? Expired ones count."""
+    from .provider import jwt_provider
+
+    for token in filter(None, tokens):
+        try:
+            if jwt_provider.handler.decode_token(token, verify=True, allow_expired=True):
+                return True
+        except Exception:  # noqa: BLE001 - not a token we can vouch for
+            logger.debug("Channels JWT: unreadable credential")
+    return False
+
+
 def _authenticate_token(token: str):
     """Validate a token and resolve the Django user, mirroring HTTP auth.
 
@@ -550,13 +565,17 @@ class JWTAuthMiddleware:
         try:
             expected = _expected_account(scope)
         except ExpectedAccountRefused:
-            await self._tell(scope, receive, send, CLOSE_CODE_BAD_REQUEST)
+            await self._refuse_named(
+                scope, receive, send, CLOSE_CODE_BAD_REQUEST, token, refresh_token
+            )
             return
         # Before the token is validated, exchanged or synced to a user row.
         if expected is not None and not _credentials_claim(
             expected, token, refresh_token
         ):
-            await self._tell(scope, receive, send, CLOSE_CODE_ACCOUNT_MISMATCH)
+            await self._refuse_named(
+                scope, receive, send, CLOSE_CODE_ACCOUNT_MISMATCH, token, refresh_token
+            )
             return
 
         user = None
@@ -583,7 +602,9 @@ class JWTAuthMiddleware:
             is_account(user, expected) if user is not None
             else tokens_were_issued_to(expected, token, refresh_token)
         ):
-            await self._tell(scope, receive, send, CLOSE_CODE_ACCOUNT_MISMATCH)
+            await self._refuse_named(
+                scope, receive, send, CLOSE_CODE_ACCOUNT_MISMATCH, token, refresh_token
+            )
             return
 
         if user is None or claims is None:
@@ -652,8 +673,19 @@ class JWTAuthMiddleware:
             pass
         await send({"type": "websocket.close", "code": code})
 
+    async def _refuse_named(self, scope, receive, send, code, *tokens):
+        """Refuse a handshake that names an account: with a code the client
+        reads when it presented a genuine token, before accept otherwise."""
+        if _signed_by_the_issuer(*tokens):
+            await self._tell(scope, receive, send, code)
+        else:
+            await self._deny(receive, send, code=code)
+
     async def _tell(self, scope, receive, send, code: int):
         """Refuse with a code the client receives: accept, then close at once.
+
+        Only through :meth:`_refuse_named`: a peer that ignores the close keeps
+        its connection until the server's close timeout.
 
         Nothing is read from the client and the consumer is never invoked. The
         answer names the offered auth scheme, because a browser drops the
