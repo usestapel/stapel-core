@@ -261,13 +261,17 @@ class JWTHandler:
         signing_key = self.config.get_signing_key()
         return jwt.encode(payload, signing_key, algorithm=self.config.algorithm, headers=headers if headers else None)
 
-    def decode_token(self, token: str, verify: bool = True) -> Optional[Dict[str, Any]]:
+    def decode_token(
+        self, token: str, verify: bool = True, *, allow_expired: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """
         Decode and validate a JWT token.
 
         Args:
             token: JWT token string
             verify: Whether to verify token signature and expiration
+            allow_expired: With ``verify``, accept a token past its ``exp``:
+                it says who the token was issued to, never that it is valid
 
         Returns:
             Decoded token payload as dictionary, or None if invalid
@@ -275,7 +279,7 @@ class JWTHandler:
         try:
             options = {
                 "verify_signature": verify,
-                "verify_exp": verify,
+                "verify_exp": verify and not allow_expired,
                 "verify_iss": verify and bool(self.config.issuer),
                 "verify_aud": verify and bool(self.config.audience),
             }

@@ -1,16 +1,18 @@
 """A request may be conditional on the account it believes it is acting as.
 
-The client names that account in ``X-Stapel-Expected-Account``. When the
-account the request is served as is another one, or there is none, the request
-is refused with 409 ``error.409.account_mismatch`` before any view code runs.
-Without the header nothing here applies.
+The client names that account in ``X-Stapel-Expected-Account``. The request is
+refused with 409 ``error.409.account_mismatch`` before any view code runs when
+it would be served as another account, or when nothing it carries verifiably
+names an account. When it carries a token or a session of the named account,
+the header changes nothing: an expired, revoked or refused token gets the
+answer it gets without the header. Without the header nothing here applies.
 
-The value is the account id exactly as clients receive it: the token's
-``user_id`` claim, which is ``str(pk)`` of the user at the issuer. A service
-with copies looks its row up by that claim, so the row's primary key is the
-same id in every service. Any other spelling of an id (upper case, no dashes,
-a leading zero) and an empty value are 400
-``error.400.expected_account_invalid``.
+The value is the ``user_id`` as the server gave it: the token's claim, which is
+``str(pk)`` of the user at the issuer. A service with copies looks its row up by
+that claim, so the row's primary key is the same id in every service. The value
+is read as the primary key type reads it, so the case of a UUID does not
+matter; a key that is case-sensitive text stays so. An empty value, more than
+one, or one that is not an id is 400 ``error.400.expected_account_invalid``.
 
 Where it is decided:
 
@@ -19,9 +21,8 @@ Where it is decided:
   account they claim, before they are validated, exchanged or synced to a user
   row: a request for another account reads no store and writes nothing. What
   the usual authentication then resolved is compared again.
-* :class:`~stapel_core.django.jwt.authentication.JWTCookieAuthentication`,
-  for the account DRF itself resolves: a view may see nobody where the Django
-  session still names somebody.
+* :class:`~stapel_core.django.jwt.authentication.JWTCookieAuthentication`, for
+  a host without that middleware.
 * :class:`~stapel_core.django.jwt.channels.JWTAuthMiddleware`, for a WebSocket
   handshake (the header, or the ``expected_account`` query parameter).
 """
@@ -68,18 +69,28 @@ def account_mismatch() -> ExpectedAccountRefused:
     return ExpectedAccountRefused(409, ERR_409_ACCOUNT_MISMATCH)
 
 
-def parse_expected_account(raw: str) -> str:
-    """*raw* when it is an account id in its canonical spelling, else raises."""
+def _account_id(value) -> Optional[str]:
+    """*value* as the user model spells its primary key, ``None`` when it is
+    not one or differs from that spelling by more than letter case."""
     from django.contrib.auth import get_user_model
     from django.core.exceptions import ValidationError
 
-    if _WELL_FORMED.fullmatch(raw):
-        try:
-            if str(get_user_model()._meta.pk.to_python(raw)) == raw:
-                return raw
-        except (ValidationError, ValueError, TypeError, OverflowError):
-            pass
-    raise ExpectedAccountRefused(400, ERR_400_EXPECTED_ACCOUNT_INVALID)
+    text = str(value).strip()
+    if not _WELL_FORMED.fullmatch(text):
+        return None
+    try:
+        account = str(get_user_model()._meta.pk.to_python(text))
+    except (ValidationError, ValueError, TypeError, OverflowError):
+        return None
+    return account if account.lower() == text.lower() else None
+
+
+def parse_expected_account(raw: str) -> str:
+    """The account id *raw* spells, else raises."""
+    account = _account_id(raw)
+    if account is None:
+        raise ExpectedAccountRefused(400, ERR_400_EXPECTED_ACCOUNT_INVALID)
+    return account
 
 
 def read_expected_account(request) -> Optional[str]:
@@ -103,18 +114,44 @@ def tokens_claim(expected: str, *tokens: Optional[str]) -> bool:
     for token in tokens:
         if token:
             claims = jwt_provider.handler.decode_token(token, verify=False) or {}
-            if str(claims.get("user_id") or "") != expected:
+            if _account_id(claims.get("user_id")) != expected:
                 return False
     return True
+
+
+def tokens_were_issued_to(expected: str, *tokens: Optional[str]) -> bool:
+    """Is one of the tokens signed by the issuer for *expected*? An expired or
+    revoked one counts: it does not admit anybody, it says whose request this
+    is."""
+    from .provider import jwt_provider
+
+    for token in tokens:
+        if token:
+            claims = jwt_provider.handler.decode_token(
+                token, verify=True, allow_expired=True) or {}
+            if _account_id(claims.get("user_id")) == expected:
+                return True
+    return False
+
+
+def _presented_tokens(request) -> tuple:
+    from .authentication import _bearer_credential
+    from .delegation import is_delegated_token
+    from .utils import extract_jwt_from_request
+
+    access, refresh = extract_jwt_from_request(request)
+    if not access:
+        # A delegated token is recognised in any spelling of the scheme.
+        bearer = _bearer_credential(request.headers.get("authorization", ""))
+        access = bearer if is_delegated_token(bearer) else None
+    return access, refresh
 
 
 def request_tokens_claim(request, expected: str) -> bool:
     """:func:`tokens_claim` over the tokens authentication would use."""
     from django.conf import settings
 
-    from .utils import extract_jwt_from_request
-
-    access, refresh = extract_jwt_from_request(request)
+    access, refresh = _presented_tokens(request)
     if not getattr(settings, "JWT_REFRESH_ALLOWED", False):
         refresh = None
     return tokens_claim(expected, access, refresh)
@@ -124,10 +161,24 @@ def is_account(user, expected: str) -> bool:
     return bool(getattr(user, "is_authenticated", False)) and str(user.pk) == expected
 
 
-def _request_user_is(request, expected: str) -> bool:
+def request_is_of(request, expected: str, *, tokens_processed: bool = True) -> bool:
+    """Is *request*, once authenticated in the usual way, one of *expected*?
+
+    The user it resolved decides. When it resolved nobody, a signed token of
+    the account is enough, and the request gets the usual answer.
+    ``tokens_processed`` is false on the paths the JWT middleware leaves to
+    the view: there a valid token names the account, before the session does.
+    """
     from django.utils.functional import SimpleLazyObject
 
-    from .guard import _session_uid
+    from .guard import _session_uid, account_refusal
+    from .provider import jwt_provider
+
+    access, refresh = _presented_tokens(request)
+    if not tokens_processed and access:
+        claims = jwt_provider.validate_token(access)
+        if claims and account_refusal(claims=claims) is None:
+            return _account_id(claims.get("user_id")) == expected
 
     user = getattr(request, "user", None)
     if type(user) is SimpleLazyObject:
@@ -135,61 +186,9 @@ def _request_user_is(request, expected: str) -> bool:
         uid = _session_uid(request)
         if uid is not None and str(uid) != expected:
             return False
-    return is_account(user, expected)
-
-
-def _delegated_identity_is(request, token: str, expected: str) -> bool:
-    """A delegated token is admitted by DRF, after the middleware; here it is
-    only verified."""
-    from django.conf import settings
-
-    from .delegation import claims_refusal, delegation_accepted
-    from .provider import jwt_provider
-    from .utils import jwt_cookie_names
-
-    first_party = (
-        *jwt_cookie_names(), getattr(settings, "SESSION_COOKIE_NAME", "sessionid"),
-    )
-    if not delegation_accepted() or any(request.COOKIES.get(n) for n in first_party):
-        return False
-    claims = jwt_provider.validate_delegated_token(token)
-    return (
-        bool(claims)
-        and str(claims.get("user_id")) == expected
-        and claims_refusal(claims) is None
-    )
-
-
-def request_identity_is(
-    request, expected: str, *, use_tokens: bool, tokens_processed: bool
-) -> bool:
-    """Is *request*, after the JWT middleware's own work, served as *expected*?
-
-    ``use_tokens`` is false on a session-auth admin path, where a token names
-    nobody. ``tokens_processed`` is false on the paths the middleware leaves
-    to the view; there a valid token names the account, and without one the
-    session does.
-    """
-    if use_tokens:
-        from .authentication import _bearer_credential
-        from .delegation import is_delegated_token
-
-        bearer = _bearer_credential(request.headers.get("authorization", ""))
-        if is_delegated_token(bearer):
-            return _delegated_identity_is(request, bearer, expected)
-        if not tokens_processed:
-            from .guard import account_refusal
-            from .provider import jwt_provider
-            from .utils import extract_jwt_from_request
-
-            access, _ = extract_jwt_from_request(request)
-            claims = jwt_provider.validate_token(access) if access else None
-            if claims:
-                return (
-                    str(claims.get("user_id")) == expected
-                    and account_refusal(claims=claims) is None
-                )
-    return _request_user_is(request, expected)
+    if getattr(user, "is_authenticated", False):
+        return is_account(user, expected)
+    return tokens_were_issued_to(expected, access, refresh)
 
 
 def confirm(request, expected: str) -> None:
@@ -201,8 +200,8 @@ def is_confirmed(request, expected: str) -> bool:
 
 
 def without_cookie_cleanup(request) -> None:
-    """A refusal does not say what became of the credential: the stale-cookie
-    cleanup is left to the next request without the header."""
+    """A 409 does not say what became of the credential: the stale-cookie
+    cleanup is left to the next request."""
     request._jwt_clear_cookies = False
 
 

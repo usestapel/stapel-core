@@ -108,8 +108,8 @@ class JWTAuthMiddleware(MiddlewareMixin):
         4. Validate access token -> authenticate if valid
         5. If invalid, try refresh (if allowed)
 
-        A request with ``X-Stapel-Expected-Account`` is refused when that is
-        not the account these steps arrive at.
+        A request with ``X-Stapel-Expected-Account`` is refused when it is
+        another account's or nobody's.
         """
         guard_session_user(request)
 
@@ -126,7 +126,7 @@ class JWTAuthMiddleware(MiddlewareMixin):
 
     def _process_expected(self, request, expected: str):
         """:meth:`_process_tokens` for a request that names its account
-        (see :mod:`.expected_account`). Raises when it is served as another."""
+        (see :mod:`.expected_account`). Raises when it is not that account's."""
         from . import expected_account as rule
 
         use_tokens = not self._session_admin_path(request.path)
@@ -138,9 +138,9 @@ class JWTAuthMiddleware(MiddlewareMixin):
         if response is not None:
             return response
 
-        if not rule.request_identity_is(
-            request, expected, use_tokens=use_tokens,
-            tokens_processed=not self._should_skip(request.path),
+        if not rule.request_is_of(
+            request, expected,
+            tokens_processed=not (use_tokens and self._should_skip(request.path)),
         ):
             rule.without_cookie_cleanup(request)
             raise rule.account_mismatch()

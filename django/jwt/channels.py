@@ -93,9 +93,10 @@ The account the client expects
 ------------------------------
 A handshake may name the account it is made for, in the
 ``X-Stapel-Expected-Account`` header or, from a browser, the
-``expected_account`` query parameter. It is refused with **4409** when it would
-be served as another account or as nobody (instead of 4401), and with **4400**
-when the value is not an account id. The origin gate comes first. See
+``expected_account`` query parameter. It is refused with **4409** when its
+credential is another account's or there is no verifiable one, and with
+**4400** when the value is not an account id. An expired or refused token of
+the named account is **4401** as without it. The origin gate comes first. See
 :mod:`stapel_core.django.jwt.expected_account`.
 
 Optional dependency
@@ -155,8 +156,8 @@ CLOSE_CODE_UNAUTHORIZED = 4401
 CLOSE_CODE_FORBIDDEN = 4403
 
 # The handshake names the account it is made for (see
-# stapel_core.django.jwt.expected_account): 4409 when it would be served as
-# another account or as nobody, 4400 when the value is not an account id.
+# stapel_core.django.jwt.expected_account): 4409 when it is another
+# account's or nobody's, 4400 when the value is not an account id.
 CLOSE_CODE_ACCOUNT_MISMATCH = 4409
 CLOSE_CODE_BAD_REQUEST = 4400
 
@@ -387,18 +388,19 @@ def _expected_account(scope) -> str | None:
     )
 
     name = EXPECTED_ACCOUNT_HEADER.lower().encode()
-    values = {
+    values = [
         value.decode("latin-1") for key, value in scope.get("headers") or ()
         if key == name
-    }
+    ]
     query = (scope.get("query_string") or b"").decode("latin-1")
-    values.update(
+    values.extend(
         parse_qs(query, keep_blank_values=True).get(EXPECTED_ACCOUNT_QUERY_PARAM, ())
     )
     if not values:
         return None
-    # Two different ids joined are not an id, so this refuses them as well.
-    return parse_expected_account(",".join(sorted(values)))
+    accounts = sorted({parse_expected_account(value) for value in values})
+    # Two ids joined are not an id, so more than one is refused as well.
+    return parse_expected_account(",".join(accounts))
 
 
 def _credentials_claim(expected: str, token, refresh_token) -> bool:
@@ -534,7 +536,11 @@ class JWTAuthMiddleware:
             await self._deny(receive, send, code=CLOSE_CODE_FORBIDDEN)
             return
 
-        from .expected_account import ExpectedAccountRefused, is_account
+        from .expected_account import (
+            ExpectedAccountRefused,
+            is_account,
+            tokens_were_issued_to,
+        )
 
         try:
             expected = _expected_account(scope)
@@ -568,7 +574,10 @@ class JWTAuthMiddleware:
                 logger.debug("Channels JWT authentication failed")
                 user, claims, refreshed = None, None, None
 
-        if expected is not None and not (claims and is_account(user, expected)):
+        if expected is not None and not (
+            is_account(user, expected) if user is not None
+            else tokens_were_issued_to(expected, token, refresh_token)
+        ):
             await self._deny(receive, send, code=CLOSE_CODE_ACCOUNT_MISMATCH)
             return
 

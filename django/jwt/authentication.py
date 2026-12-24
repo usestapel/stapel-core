@@ -297,7 +297,7 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
         Authenticate the request using JWT from cookies.
 
         Where the request names the account it is made for
-        (``X-Stapel-Expected-Account``), any other outcome is refused: see
+        (``X-Stapel-Expected-Account``), another account's is refused: see
         :mod:`stapel_core.django.jwt.expected_account`.
 
         Args:
@@ -319,30 +319,23 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
         from . import expected_account as rule
 
         http = getattr(request, "_request", request)
-        # The middleware has already compared the tokens where it is installed.
-        if not rule.is_confirmed(http, expected) and not rule.request_tokens_claim(
-            http, expected
-        ):
+        # Already decided where the JWT middleware is installed.
+        confirmed = rule.is_confirmed(http, expected)
+        if not confirmed and not rule.request_tokens_claim(http, expected):
             raise rule.account_mismatch()
         try:
             result = self._authenticate(request)
         except AuthenticationFailed:
-            result = None
-            refused = True
+            if confirmed or rule.request_is_of(http, expected):
+                raise
+            raise rule.account_mismatch()
+        if result is None:
+            same = confirmed or rule.request_is_of(http, expected)
         else:
-            # Nobody, and no authenticator left to ask.
-            refused = (
-                self._is_last_authenticator(request) if result is None
-                else not rule.is_account(result[0], expected)
-            )
-        if refused:
-            rule.without_cookie_cleanup(http)
+            same = rule.is_account(result[0], expected)
+        if not same:
             raise rule.account_mismatch()
         return result
-
-    def _is_last_authenticator(self, request) -> bool:
-        authenticators = getattr(request, "authenticators", None)
-        return bool(authenticators) and authenticators[-1] is self
 
     def _authenticate(self, request):
         """

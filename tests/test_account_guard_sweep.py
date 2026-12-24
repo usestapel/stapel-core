@@ -53,7 +53,7 @@ ENTRY_POINTS = {
     ("django/jwt/session.py", "EmailAuthBackend.get_user"): GUARD,
     ("django/jwt/backends.py", "JWTAuthBackend.get_user"): GUARD,
     ("django/jwt/middleware.py", "JWTAuthMiddleware.process_request"): GUARD,
-    ("django/jwt/expected_account.py", "request_identity_is"): GUARD,
+    ("django/jwt/expected_account.py", "request_is_of"): GUARD,
     ("django/jwt/utils.py", "get_or_create_user_from_jwt"): VIA_RESOLVER,
     ("django/jwt/utils.py", "resolve_jwt_user"): VIA_RESOLVER,
     ("django/jwt/middleware.py", "JWTAuthMiddleware._authenticate"): VIA_RESOLVER,
@@ -73,8 +73,8 @@ ENTRY_POINTS = {
     # Compares the account a token claims with the one the request names; the
     # answer can only refuse the request.
     ("django/jwt/expected_account.py", "tokens_claim"): NO_USER,
-    # The same for a verified delegated token; DRF admits it through admit().
-    ("django/jwt/expected_account.py", "_delegated_identity_is"): NO_USER,
+    # Says that a request that resolved nobody is that account's own.
+    ("django/jwt/expected_account.py", "tokens_were_issued_to"): NO_USER,
     # Revokes the presented token by its jti, whoever holds it.
     ("django/jwt/provider.py", "JWTProvider.blacklist_token"): NO_USER,
     # Reports the validity and expiry of the presented tokens. Its user and

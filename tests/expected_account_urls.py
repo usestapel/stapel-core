@@ -1,5 +1,7 @@
 """Routes for tests/test_expected_account.py: every view records that it ran
 and writes one row."""
+import uuid
+
 from django.contrib.auth.models import Group
 from django.http import JsonResponse
 from django.urls import path
@@ -19,7 +21,7 @@ RAN = []
 
 def _act(name, user):
     RAN.append(name)
-    Group.objects.create(name=f"written-{len(RAN)}")
+    Group.objects.create(name=uuid.uuid4().hex)
     return {"user": str(user.pk) if user.is_authenticated else None}
 
 

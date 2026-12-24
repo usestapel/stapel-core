@@ -271,14 +271,6 @@ class TestNobody:
         before = rows()
         assert_refused(send(Client(), path, user.pk), before)
 
-    @pytest.mark.parametrize("path", TOKEN_VIEWS + OUTSIDE_DRF)
-    def test_an_expired_token(self, path):
-        user = account()
-        client = Client()
-        client.cookies["stapel_jwt"] = expired(user)
-        before = rows()
-        assert_refused(send(client, path, user.pk), before)
-
     @pytest.mark.parametrize("value", ["garbage", "a.b.c"])
     def test_an_unreadable_token(self, value):
         user = account()
@@ -296,32 +288,6 @@ class TestNobody:
         before = rows()
         assert_refused(send(client, "/api/open", user.pk), before)
 
-    @pytest.mark.parametrize("path", ["/api/open", "/api/plain", "/docs/plain"])
-    @pytest.mark.parametrize("end", [
-        lambda user, token: blacklist_user(str(user.pk)),
-        lambda user, token: deactivate_user(str(user.pk)),
-        lambda user, token: jwt_provider.blacklist_token(token),
-    ], ids=["banned", "deactivated", "revoked"])
-    def test_a_refused_token(self, path, end):
-        user = account()
-        client = Client()
-        token = client.cookies["stapel_jwt"] = tokens(user)[0]
-        end(user, token)
-        before = rows()
-        with override_settings(JWT_REFRESH_ALLOWED=True):  # may manage cookies
-            response = send(client, path, user.pk)
-        assert_refused(response, before)
-        assert not response.cookies
-
-    @pytest.mark.parametrize("path", ["/api/write", "/api/open"])
-    def test_a_session_the_view_does_not_read(self, path):
-        """The access cookie is gone, the Django session is not: the view
-        would see nobody."""
-        user = account()
-        client, _ = carrying("session", user)
-        before = rows()
-        assert_refused(send(client, path, user.pk), before)
-
     @pytest.mark.parametrize("key", ["service-key", "wrong"])
     @pytest.mark.parametrize("path", ["/api/open", "/api/plain"])
     def test_a_service_key_names_no_account(self, path, key):
@@ -335,14 +301,114 @@ class TestNobody:
         assert send(client, "/api/open", user.pk, HTTP_X_API_KEY="service-key").status_code == 200
 
 
+def signed_out(user, token):
+    jwt_provider.blacklist_token(token)
+
+
+def banned(user, token):
+    blacklist_user(str(user.pk))
+
+
+def deactivated(user, token):
+    deactivate_user(str(user.pk))
+
+
+class TestTheSameAccountsRefusedCredential:
+    """The header changes nothing: whatever the request got without it."""
+
+    def same_answer(self, make_client, path, user, **extra):
+        def ask(**named):
+            RAN.clear()
+            before = Group.objects.count()
+            response = send(make_client(), path, **named, **extra)
+            cookies = {
+                name: (bool(c.value), c["max-age"]) for name, c in response.cookies.items()}
+            return (response.status_code, response.content, cookies, list(RAN),
+                    Group.objects.count() - before)
+
+        plain = ask()
+        assert ask(expected=user.pk) == plain
+        return plain
+
+    @pytest.mark.parametrize("middleware", [STACK, WITHOUT_JWT_MIDDLEWARE])
+    @pytest.mark.parametrize("path", TOKEN_VIEWS + OUTSIDE_DRF)
+    def test_expired(self, path, middleware):
+        user = account()
+        token = expired(user)
+
+        def client():
+            made = Client()
+            made.cookies["stapel_jwt"] = token
+            return made
+
+        with override_settings(MIDDLEWARE=middleware):
+            status = self.same_answer(client, path, user)[0]
+        assert status == (401 if path in ("/api/write", "/api/with-session", "/docs/write") else 200)
+
+    def test_an_expired_bearer(self):
+        user = account()
+        extra = {"HTTP_AUTHORIZATION": f"Bearer {expired(user)}"}
+        assert self.same_answer(Client, "/api/write", user, **extra)[0] == 401
+
+    @pytest.mark.parametrize("may_manage_cookies", [False, True])
+    @pytest.mark.parametrize("path", ["/api/write", "/api/open", "/api/plain", "/docs/write"])
+    @pytest.mark.parametrize("end", [signed_out, banned, deactivated])
+    def test_revoked_or_closed(self, path, end, may_manage_cookies):
+        user = account()
+        token = tokens(user)[0]
+        end(user, token)
+
+        def client():
+            made = Client()
+            made.cookies["stapel_jwt"] = token
+            return made
+
+        with override_settings(JWT_REFRESH_ALLOWED=may_manage_cookies):
+            assert self.same_answer(client, path, user)[0] == (
+                401 if path.endswith("write") else 200)
+
+    def test_only_the_refresh_cookie_is_left(self):
+        """The browser drops the access cookie when it expires."""
+        user = account()
+        token = tokens(user)[1]
+
+        def client():
+            made = Client()
+            made.cookies["stapel_refresh_jwt"] = token
+            return made
+
+        assert self.same_answer(client, "/api/write", user)[0] == 401
+
+    @pytest.mark.parametrize("path", ["/api/write", "/api/open"])
+    def test_only_a_session_the_view_does_not_read(self, path):
+        user = account()
+        answer = self.same_answer(lambda: carrying("session", user)[0], path, user)
+        assert answer[0] == (401 if path == "/api/write" else 200)
+
+    @pytest.mark.parametrize("path, middleware", [
+        ("/api/with-session", STACK), ("/api/plain", STACK), ("/docs/plain", STACK),
+        ("/api/with-session", WITHOUT_JWT_MIDDLEWARE),
+    ])
+    def test_beside_the_session_of_another_account(self, path, middleware):
+        """The request would be served as the session's account."""
+        mine, other = account(), account()
+        client, _ = carrying("session", other)
+        client.cookies["stapel_jwt"] = expired(mine)
+        before = rows()
+        with override_settings(MIDDLEWARE=middleware):
+            assert_refused(send(client, path, mine.pk), before)
+
+
 class TestOneAnswer:
     def answers(self, path):
         mine, other = account(), account()
-        dead = Client()
-        dead.cookies["stapel_jwt"] = expired(mine)
+        unreadable = Client()
+        unreadable.cookies["stapel_jwt"] = "garbage"
+        late = Client()
+        late.cookies["stapel_jwt"] = expired(other)
         clients = [
             Client(), carrying("cookie", other)[0], carrying("cookie", guest())[0],
-            carrying("session", other)[0], carrying("session", mine)[0], dead,
+            carrying("session", other)[0], unreadable, late,
         ]
         return [send(client, path, mine.pk) for client in clients]
 
@@ -366,7 +432,6 @@ class TestTheValue:
         "", " ", "me", "null", "1", "a,b", "\u00e9", "x" * 300,
         str(uuid.UUID(int=1)).replace("-", ""),
         "{%s}" % uuid.UUID(int=1),
-        str(uuid.UUID(int=0xABCDEF)).upper(),
         f"{uuid.UUID(int=1)}, {uuid.UUID(int=1)}",
     ])
     def test_not_an_account_id(self, path, value):
@@ -374,6 +439,23 @@ class TestTheValue:
         before = rows()
         assert_refused(
             send(client, path, value), before, 400, ERR_400_EXPECTED_ACCOUNT_INVALID)
+
+    @pytest.mark.parametrize("spell", [
+        str.upper, str.title, " {} ".format, "\t{}".format])
+    def test_case_and_surrounding_space_do_not_matter(self, spell):
+        user, other = account(), account()
+        client, _ = carrying("cookie", user)
+        for path in ("/api/write", "/api/plain"):
+            assert send(client, path, spell(str(user.pk))).status_code == 200
+            assert send(client, path, spell(str(other.pk))).status_code == 409
+
+    def test_a_text_key_keeps_its_case(self):
+        from django.db import models
+
+        key = models.CharField(primary_key=True, max_length=20)
+        with patch("django.contrib.auth.get_user_model") as model:
+            model.return_value._meta.pk = key
+            assert rule.parse_expected_account(" aB ") == "aB"
 
     @pytest.mark.parametrize("value, ok", [
         ("42", True), ("042", False), ("+42", False), ("4_2", False), ("9" * 200, True),
@@ -428,14 +510,15 @@ class TestRefresh:
         exchange.assert_not_called()
         assert not response.cookies
 
-    def test_a_token_view_is_served_on_the_next_request(self):
-        """The view reads the presented cookie, which had expired; the answer
-        carries the new one, as it does without the header."""
+    @pytest.mark.parametrize("path", ["/api/write", "/api/with-session"])
+    def test_a_token_view_answers_as_without_the_header(self, path):
         user = account()
-        client = self.client(user)
-        assert send(client, "/api/open", user.pk).status_code == 409
-        assert RAN == []
-        assert send(client, "/api/open", user.pk).json() == {"user": str(user.pk)}
+        plain, named = self.client(user), self.client(user)
+        first = [send(plain, path), send(named, path, user.pk)]
+        assert first[0].status_code == first[1].status_code
+        assert first[0].content == first[1].content
+        assert all(r.cookies["stapel_jwt"].value for r in first)
+        assert send(named, path, user.pk).json() == {"user": str(user.pk)}
 
 
 class TestSessionAuthAdmin:
@@ -495,11 +578,13 @@ class TestDelegatedToken:
 
     @pytest.mark.parametrize("middleware", [STACK, WITHOUT_JWT_MIDDLEWARE])
     def test_a_service_that_does_not_accept_it(self, middleware):
-        user = account()
-        extra = self.bearer(user)
+        mine, other = account(), account()
+        extra = self.bearer(mine)
         before = rows()
         with override_settings(STAPEL_DELEGATION={}, MIDDLEWARE=middleware):
-            assert_refused(send(Client(), "/api/open", user.pk, "get", **extra), before)
+            assert send(Client(), "/api/open", None, "get", **extra).status_code == 401
+            assert send(Client(), "/api/open", mine.pk, "get", **extra).status_code == 401
+            assert_refused(send(Client(), "/api/open", other.pk, "get", **extra), before)
 
     def test_out_of_scope_stays_403(self):
         user = account()
@@ -647,8 +732,11 @@ def handshake(token=None, *, header=None, query=None, how="cookie", refresh=None
 
     scope = {"type": "websocket", "headers": headers,
              "query_string": (query or "").encode()}
-    async_to_sync(JWTAuthMiddlewareStack(inner, allowed_origins=[ORIGIN]))(
-        scope, receive, send_)
+    # Channels closes the database connection around each call, and with it
+    # the transaction this test runs in (visible on PostgreSQL only).
+    with patch("channels.db.close_old_connections"):
+        async_to_sync(JWTAuthMiddlewareStack(inner, allowed_origins=[ORIGIN]))(
+            scope, receive, send_)
     return seen[0] if seen else sent[0]["code"]
 
 
@@ -674,10 +762,24 @@ class TestWebSocket:
         assert handshake(None) == 4401
         assert handshake(None, header=user.pk) == 4409
         assert handshake(expired(user)) == 4401
-        assert handshake(expired(user), header=user.pk) == 4409
-        token = tokens(user)[0]
-        blacklist_user(str(user.pk))
-        assert handshake(token, header=user.pk) == 4409
+        assert handshake("garbage", header=user.pk) == 4409
+
+    @pytest.mark.parametrize("end", [signed_out, banned, deactivated])
+    def test_the_same_accounts_refused_token(self, end):
+        user, other = account(), account()
+        assert handshake(expired(user), header=user.pk) == 4401
+        assert handshake(expired(user), header=other.pk) == 4409
+        token, refresh = tokens(user)
+        assert handshake(None, refresh=refresh, header=user.pk) == 4401
+        end(user, token)
+        assert handshake(token, header=user.pk) == 4401
+        assert handshake(token, header=other.pk) == 4409
+
+    def test_case_does_not_matter(self):
+        user = account()
+        upper = str(user.pk).upper()
+        assert handshake(
+            tokens(user)[0], header=upper, query=f"expected_account={user.pk}") == str(user.pk)
 
     @pytest.mark.parametrize("given", [
         {"header": ""}, {"header": "me"}, {"query": "expected_account="},

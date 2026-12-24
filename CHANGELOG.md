@@ -7,18 +7,19 @@ Minor.
 ### Added
 
 - **`X-Stapel-Expected-Account`: lets a client make a request conditional on
-  the account it believes it is acting as.** The value is the account id as
-  clients receive it (the token's `user_id`). When the request would be served
-  as another account or as nobody, it is refused with 409
+  the account it believes it is acting as.** The value is the `user_id` as the
+  server gave it; comparison ignores case. A request that carries another
+  account's credential, or no verifiable one, is refused with 409
   `error.409.account_mismatch` before any view code, permission or throttle
   runs, and no user copy is created or updated. The answer is the same for
-  every reason. A value that is not an account id in its canonical spelling is
-  400 `error.400.expected_account_invalid`. All methods, DRF and plain Django
-  views, views open to anonymous callers included. Without the header nothing
-  changes. The check has no setting.
+  every reason. For the named account the header changes nothing: an expired,
+  revoked or refused token gets the answer it gets without the header. An empty
+  value, more than one, or one that is not an account id is 400
+  `error.400.expected_account_invalid`. All methods, DRF and plain Django
+  views. Without the header nothing changes. The check has no setting.
 - WebSocket handshakes through `channels.JWTAuthMiddleware`: the same header,
-  or the `expected_account` query parameter. Close code 4409 on a mismatch,
-  4400 for a value that is not an account id.
+  or the `expected_account` query parameter. Close code 4409 for 409, 4400 for
+  400; a refused token of the named account stays 4401.
 - `GET <prefix>api/version/` has a `capabilities` object;
   `capabilities.expected_account` is `true` when the service checks the header.
 
@@ -34,12 +35,29 @@ Minor.
 - A project with its own `CORS_ALLOW_HEADERS`, or a proxy that answers
   preflight requests, adds `x-stapel-expected-account` to its list first.
   Otherwise browsers do not send cross-origin requests that carry the header.
-- Clients may start sending the header to a service once that service reports
-  the capability; earlier versions ignore it. An expired session gets 409
-  instead of 401 on such a request: on 409 a client asks who is signed in,
-  without the header, and repeats the request only if it is still the same
-  account. Requests that sign in, refresh a token or ask who is signed in do
-  not carry the header.
+- Earlier versions ignore the header.
+
+### For client authors
+
+- **When to send it:** on writes queued on behalf of an account, to a service
+  that reports `capabilities.expected_account`. Not on sign-in, token refresh
+  or "who am I" calls. The value is the `user_id` as the server gave it.
+- **401** means what it always did: refresh the token and repeat the request
+  with the same header.
+- **409 `error.409.account_mismatch`:** ask who is signed in, without the
+  header (refreshing the token if that call answers 401). Repeat the request
+  only if it is the same account; otherwise drop the queued write or hand it to
+  the person. A browser drops the access cookie when it expires: where the
+  refresh cookie is not sent to the service either (`JWT_REFRESH_COOKIE_PATH`),
+  the request carries no credential and gets 409, not 401.
+- **400 `error.400.expected_account_invalid`:** a defect in the client; do not
+  repeat.
+- **WebSocket:** `?expected_account=<user_id>`. 4409 is handled as 409, 4400 as
+  400, 4401 as before. The handshake is refused before it is accepted, so a
+  browser may report a failed connection without the code.
+- `GET <prefix>api/version/` answers 404 to everyone but staff where
+  `STAPEL_VERSION_ENDPOINT["PUBLIC"]` is `False`; a client cannot see the
+  capability there.
 
 ### Known limits
 
@@ -51,8 +69,10 @@ Minor.
   handshake. On paths the JWT middleware skips (`/login/`, `/docs/` and the
   like) a plain Django view reads the session user, while a token, if present,
   is what is compared.
-- A browser may report a refused handshake as a failed connection without the
-  close code.
+- A view open to anonymous callers runs as anonymous for an expired token of
+  the named account, as it does without the header.
+- An expired token of the named account beside a Django session of another one
+  is 409, also for a view that would not read the session.
 - The header and its two answers are not in the OpenAPI schema.
 
 ## [0.107.6] - 2026-12-24
