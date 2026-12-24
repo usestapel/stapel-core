@@ -17,6 +17,7 @@ from ..delivery import DELIVERED, UNTRACKED, expect_delivery, track_delivery
 from ..dlq import record_parked
 from ..event import Event
 from ..liveness import ConsumerLiveness
+from ..new_group import announce_new_group
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,10 @@ MAX_POLL_TIMEOUT = 1.0
 
 #: Bound on the metadata request that answers "are the brokers reachable?".
 BROKER_PROBE_TIMEOUT = 5.0
+
+#: Partitions whose retained entries are counted for the new-group log line;
+#: each one is a request to the broker.
+MAX_COUNTED_PARTITIONS = 20
 
 #: Ceiling, in seconds, on the wait before retrying an offset whose DLQ copy
 #: could not be confirmed.
@@ -226,7 +231,12 @@ class KafkaBus(BusBackend):
         )
         config["error_cb"] = liveness.on_broker_error
         consumer = Consumer(config)
-        self._subscribe(consumer, topics, liveness)
+        self._subscribe(
+            consumer, topics, liveness,
+            on_first_assign=lambda parts: self._announce_if_new(
+                consumer, group, parts, config["auto.offset.reset"]
+            ),
+        )
         liveness.declare_metrics()
 
         running = threading.Event()
@@ -377,7 +387,35 @@ class KafkaBus(BusBackend):
         return True  # pragma: no cover - the ladder always returns above
 
     @staticmethod
-    def _subscribe(consumer, topics: list[str], liveness: ConsumerLiveness) -> None:
+    def _announce_if_new(consumer, group: str, parts, start: str) -> None:
+        """Log when the group has no committed offset on any of *parts*.
+
+        Never raises: it runs inside the rebalance callback, for a log line.
+        """
+        try:
+            if not parts:
+                return
+            committed = consumer.committed(parts, timeout=BROKER_PROBE_TIMEOUT)
+            if any(part.offset >= 0 for part in committed):
+                return
+            retained = None
+            if len(parts) <= MAX_COUNTED_PARTITIONS:
+                retained = 0
+                for part in parts:
+                    low, high = consumer.get_watermark_offsets(
+                        part, timeout=BROKER_PROBE_TIMEOUT
+                    )
+                    retained += max(0, high - low)
+            announce_new_group(
+                "KafkaBus", group, sorted({part.topic for part in parts}), start, retained,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("KafkaBus: cannot tell whether the group is new", exc_info=True)
+
+    @staticmethod
+    def _subscribe(
+        consumer, topics: list[str], liveness: ConsumerLiveness, *, on_first_assign=None,
+    ) -> None:
         """Subscribe with rebalance callbacks — the assignment is the signal.
 
         ``on_lost`` exists since confluent-kafka 1.6 and is what fires when
@@ -385,8 +423,15 @@ class KafkaBus(BusBackend):
         is the incident's exact shape; an older client reports the same thing
         through ``on_revoke``.
         """
+        first = [on_first_assign] if on_first_assign else []
+
+        def _on_assign(_consumer, parts):
+            liveness.on_assign(parts)
+            if first and parts:
+                first.pop()(parts)
+
         callbacks = {
-            "on_assign": lambda _c, parts: liveness.on_assign(parts),
+            "on_assign": _on_assign,
             "on_revoke": lambda _c, parts: liveness.on_revoke(parts),
             "on_lost": lambda _c, parts: liveness.on_revoke(parts),
         }

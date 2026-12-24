@@ -16,6 +16,7 @@ import importlib
 from django.core import checks
 
 E001_MISSING_TRANSPORT_LIBRARY = "stapel_core.bus.E001"
+E002_UNKNOWN_GROUP_START = "stapel_core.bus.E002"
 
 #: Backend shorthand -> (module to probe for importability, pip extra name).
 #: ``memory`` and ``routing`` need no extra third-party client and are
@@ -64,7 +65,30 @@ def check_bus_backend_library(app_configs=None, **kwargs):
     return []
 
 
+@checks.register("stapel_bus")
+def check_new_group_start(app_configs=None, **kwargs):
+    """E002 — ``STAPEL_BUS_NEW_GROUP_START`` is neither earliest nor latest.
+
+    Whether a group was RENAMED is not checked: a broker does not say which
+    group a service used before. A new group is logged when it is created.
+    """
+    from .new_group import new_group_start
+
+    try:
+        new_group_start()
+    except ValueError as exc:
+        return [checks.Error(
+            f"{exc}. A consumer refuses to start on it.",
+            hint="earliest: a new consumer group reads everything the broker still "
+                 "holds (the default). latest: only what is published from now on.",
+            id=E002_UNKNOWN_GROUP_START,
+        )]
+    return []
+
+
 __all__ = [
     "E001_MISSING_TRANSPORT_LIBRARY",
+    "E002_UNKNOWN_GROUP_START",
     "check_bus_backend_library",
+    "check_new_group_start",
 ]

@@ -30,6 +30,7 @@ Requires nats-py (``pip install 'stapel-core[nats]'``).
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import re
 import signal
@@ -41,6 +42,7 @@ from ..base import DEFAULT_FLUSH_TIMEOUT, BusBackend
 from ...net.nats_log import ConnectionLog
 from ..event import Event
 from ..liveness import ConsumerLiveness
+from ..new_group import LATEST, announce_new_group, new_group_start
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +118,8 @@ IMMUTABLE_FIELDS = (
 #: STARTS reading; the server applies them once, at creation, and an
 #: existing durable is already past that point. A difference here is
 #: history, not drift, and crash-looping over it would be a false alarm.
+#: The server refuses an update that names another start position, so an
+#: update repeats the live one (see ``_keep_start_position``).
 START_POSITION_FIELDS = ("deliver_policy", "opt_start_seq", "opt_start_time")
 
 
@@ -214,6 +218,14 @@ async def _consumer_info(js, stream: str, durable: str):
         return None
 
 
+def _keep_start_position(declared, actual):
+    """*declared* with the start position the live consumer was created with."""
+    config = copy.copy(declared)
+    for field in START_POSITION_FIELDS:
+        setattr(config, field, getattr(actual, field, None))
+    return config
+
+
 async def reconcile_durable(js, stream: str, durable: str, declared) -> str:
     """Make the live consumer *durable* match *declared* before binding.
 
@@ -252,7 +264,7 @@ async def reconcile_durable(js, stream: str, durable: str, declared) -> str:
     # in-place edit. Newer clients may expose update_consumer() — prefer it.
     update = getattr(js, "update_consumer", None) or js.add_consumer
     try:
-        await update(stream, config=declared)
+        await update(stream, config=_keep_start_position(declared, actual))
     except Exception as exc:  # server rejected the edit — never fall through
         raise _conflict(
             durable, declared, actual, drift,
@@ -442,6 +454,14 @@ class NatsJetStreamBus(BusBackend):
 
         from nats.js.api import ConsumerConfig
 
+        start = new_group_start()
+        position = {}
+        if start == LATEST:
+            from nats.js.api import DeliverPolicy
+
+            # Read by the server once, when the durable is created. Undeclared,
+            # nats-py sends "all": the oldest retained message.
+            position["deliver_policy"] = DeliverPolicy.NEW
         subjects = [NatsBusConfig.subject_for(t) for t in topics]
         durable = _durable_name(group)
         stream = NatsBusConfig.stream()
@@ -454,6 +474,7 @@ class NatsJetStreamBus(BusBackend):
             # default ack_wait, after which JetStream would redeliver
             # messages we are still processing.
             ack_wait=300,
+            **position,
         )
         # An existing durable ignores `config` on bind — reconcile first.
         outcome = await reconcile_durable(js, stream, durable, declared)
@@ -464,6 +485,14 @@ class NatsJetStreamBus(BusBackend):
             config=declared,
         )
         await assert_consumer_matches(js, stream, durable, declared)
+        if outcome == "absent":
+            info = await _consumer_info(js, stream, durable)
+            announce_new_group(
+                "NatsJetStreamBus", durable, subjects, start,
+                # Entries matching the filter that the consumer will deliver;
+                # with "latest" the skipped ones are not counted anywhere.
+                None if start == LATEST else getattr(info, "num_pending", None),
+            )
         logger.info(
             "NatsJetStreamBus consuming durable=%s (%s) subjects=%s",
             durable, outcome, subjects,

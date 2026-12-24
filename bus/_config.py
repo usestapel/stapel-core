@@ -45,10 +45,13 @@ class KafkaBusConfig:
 
     @classmethod
     def consumer_config(cls, group: str) -> dict:
+        from .new_group import new_group_start
+
         return {
             **cls._base(),
             "group.id": group,
-            "auto.offset.reset": "earliest",
+            # Applies to a partition without a committed offset.
+            "auto.offset.reset": new_group_start(),
             "enable.auto.commit": False,
         }
 

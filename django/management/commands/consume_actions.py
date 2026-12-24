@@ -14,6 +14,13 @@ backend so its retry/DLQ semantics apply — except an unprocessable payload,
 which is parked instead of retried (see
 :func:`stapel_core.comm.actions.deliver_to_subscribers`): redelivering a
 value no field can coerce blocks the partition behind it forever.
+
+The consumer group is ``<service>.actions``, where the service is
+``STAPEL_COMM["SERVICE"]``, else ``SERVICE_NAME``. A changed name is a new
+group, and a new group starts at the oldest entry the broker still holds: every
+retained event runs through the handlers again. Before renaming a service, pin
+the old group with ``STAPEL_COMM["SERVICE"]`` or ``--group``, or set
+``STAPEL_BUS_NEW_GROUP_START=latest`` for the first start.
 """
 from __future__ import annotations
 

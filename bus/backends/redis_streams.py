@@ -21,9 +21,9 @@ Delivery semantics mirror the Kafka/NATS backends:
 - handler failures retry 3x with backoff, then DLQ
 - undecodable (poison) messages go straight to the DLQ instead of wedging
   the consumer
-- a fresh consumer group starts at the beginning of the stream (``id="0"``),
-  matching Kafka's ``auto.offset.reset=earliest`` and JetStream's default
-  DeliverAll policy for a new durable
+- a fresh consumer group starts where ``STAPEL_BUS_NEW_GROUP_START`` says:
+  at the beginning of the stream (``id="0"``, the default) or after its last
+  entry (``id="$"``); see ``stapel_core.bus.new_group``
 - entries left pending by a consumer that died mid-handler (crash, kill -9,
   OOM) are reclaimed via ``XAUTOCLAIM`` once idle past
   ``STAPEL_REDIS_BUS_CLAIM_IDLE_MS`` and re-run through the same
@@ -46,6 +46,7 @@ from ...django.db import worker_db_lifecycle
 from ..base import DEFAULT_FLUSH_TIMEOUT, BusBackend
 from ..dlq import record_parked
 from ..event import Event
+from ..new_group import LATEST, announce_new_group, new_group_start
 
 logger = logging.getLogger(__name__)
 
@@ -131,8 +132,12 @@ class RedisStreamsBus(BusBackend):
         idle_ms = RedisStreamsBusConfig.claim_idle_ms()
         block_ms = max(int(poll_timeout * 1000), 1)
 
-        for topic in topics:
-            self._ensure_group(client, topic, group)
+        start = new_group_start()
+        created = [t for t in topics if self._ensure_group(client, t, group, start)]
+        if created:
+            announce_new_group(
+                "RedisStreamsBus", group, created, start, self._retained(client, created),
+            )
 
         running = threading.Event()
         running.set()
@@ -163,17 +168,30 @@ class RedisStreamsBus(BusBackend):
                 for msg_id, fields in messages:
                     self._handle(client, topic, group, msg_id, fields, handler)
 
-    def _ensure_group(self, client, topic: str, group: str) -> None:
-        """Create the consumer group, starting from the beginning of the
-        stream — idempotent (an already-existing group is left untouched,
-        including whatever offset it has advanced to)."""
+    def _ensure_group(
+        self, client, topic: str, group: str, start: str | None = None
+    ) -> bool:
+        """Create the consumer group; True when it did not exist. Idempotent:
+        an existing group is left untouched, including its position."""
         import redis
 
+        start_id = "$" if (start or new_group_start()) == LATEST else "0"
         try:
-            client.xgroup_create(name=topic, groupname=group, id="0", mkstream=True)
+            client.xgroup_create(
+                name=topic, groupname=group, id=start_id, mkstream=True
+            )
         except redis.ResponseError as exc:
             if "BUSYGROUP" not in str(exc):
                 raise
+            return False
+        return True
+
+    @staticmethod
+    def _retained(client, topics) -> int | None:
+        try:
+            return sum(client.xlen(topic) for topic in topics)
+        except Exception:  # noqa: BLE001 - only a number for a log line
+            return None
 
     def _reclaim_pending(self, client, topics, group, consumer_name, idle_ms, handler) -> None:
         """Claim (and process) pending entries abandoned by a dead consumer.
