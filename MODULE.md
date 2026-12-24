@@ -2367,7 +2367,7 @@ core primitive, not N bespoke tables). Facade API (root export
 | `BUFFER_SIZE` | `500` | replace | Flush when the write buffer reaches N rows |
 | `BUFFER_INTERVAL` | `5.0` | replace | Flush when the oldest buffered event is ≥ N seconds old |
 | `BUFFER_SYNC` | `False` | replace | Write-through every append (tests/low-volume); reads always flush first |
-| `RETENTION` | `{}` | replace | Per-stream raw retention in days, applied by `manage.py sweep_eventstore`. A stream not named here is kept for ever and reported by `stapel_eventstore.I004` (Info); `{"audit": None}` keeps it on purpose. `W005`: events more than two days past their limit exist, nothing runs the sweep (`get_eventstore_beat_schedule()` in `stapel_core.django.eventstore.beat`, or cron) |
+| `RETENTION` | `{}` | replace | Per-stream raw retention in days, applied by `manage.py sweep_eventstore`. A stream not named here is kept for ever and reported by `stapel_eventstore.I004` (Info); `{"audit": None}` keeps it on purpose. `stapel_eventstore.I005` (Info): events more than two days past their limit exist, nothing runs the sweep (`get_eventstore_beat_schedule()` in `stapel_core.django.eventstore.beat`, or cron) |
 | `RETENTION_ROLLUP` | `{}` | replace | Per-stream rollup retention in days (raw ≠ rollup) |
 | `PARTITION_PERIOD` | `"month"` | replace | PG time-partition granularity (`month`/`day`); structural only off PostgreSQL |
 | `AUDIT_STREAMS` | `[]` | replace | Streams `manage.py audit_trail <person>` reads for one person's cross-module history; empty = discover by the `audit`/`*.audit` naming convention (a deployment that ROUTES an audit stream to another backend lists it here — discovery cannot see across backends) |

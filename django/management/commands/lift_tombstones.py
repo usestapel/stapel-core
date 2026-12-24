@@ -59,7 +59,9 @@ from django.core.management.base import BaseCommand, CommandError
 class Command(BaseCommand):
     help = (
         "Lift deletion tombstones for uids the issuer still holds as active "
-        "(cleans up after the pre-0.60.1 shadow-row re-key defect)."
+        "(cleans up after the pre-0.60.1 shadow-row re-key defect). A "
+        "deactivation record of the same uid is separate and stays: save the "
+        "user active or call lift_deactivation(uid)."
     )
 
     def add_arguments(self, parser):

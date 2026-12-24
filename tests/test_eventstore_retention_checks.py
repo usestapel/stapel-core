@@ -3,7 +3,7 @@ from datetime import timedelta
 from io import StringIO
 
 import pytest
-from django.core.checks import run_checks
+from django.core.checks import INFO, run_checks
 from django.core.management import call_command
 from django.utils import timezone
 
@@ -22,7 +22,7 @@ def record(stream, days):
 def found():
     return {
         f.id: f.msg for f in run_checks(tags=["stapel_eventstore"])
-        if f.id in ("stapel_eventstore.I004", "stapel_eventstore.W005")
+        if f.id in ("stapel_eventstore.I004", "stapel_eventstore.I005")
     }
 
 
@@ -32,8 +32,6 @@ def test_a_stream_without_a_decision_is_named(settings):
     settings.STAPEL_EVENTSTORE = {"RETENTION": {"audit": None}}
     messages = found()
     assert list(messages) == ["stapel_eventstore.I004"]
-    from django.core.checks import INFO
-
     assert [f.level for f in run_checks(tags=["stapel_eventstore"])
             if f.id == "stapel_eventstore.I004"] == [INFO]
     assert messages["stapel_eventstore.I004"].endswith("for ever: delivery.")
@@ -45,7 +43,10 @@ def test_events_past_the_limit_are_reported_until_the_sweep_runs(settings):
     kept = record("delivery", 31)  # inside the grace of a daily sweep
     assert found() == {}
     record("delivery", 33)
-    assert "delivery" in found()["stapel_eventstore.W005"]
+    assert "delivery" in found()["stapel_eventstore.I005"]
+    # An upgrade alone must not fail ``check --fail-level WARNING``.
+    assert [f.level for f in run_checks(tags=["stapel_eventstore"])
+            if f.id == "stapel_eventstore.I005"] == [INFO]
     kept.delete()
     call_command("sweep_eventstore", stdout=StringIO())
     assert found() == {}

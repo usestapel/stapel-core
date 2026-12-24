@@ -98,3 +98,18 @@ def test_an_account_not_seen_yet_and_none_is_created():
     with override_settings(JWT_CREATE_USERS_FROM_TOKEN=False):
         assert status(pair) == (False, False)
     assert not get_user_model().objects.filter(pk=data["user_id"]).exists()
+
+
+def test_a_genuine_token_that_names_no_account(mode, user):
+    import jwt
+
+    config = jwt_provider.config
+    pair = [
+        jwt.encode(
+            {k: v for k, v in jwt.decode(token, options={"verify_signature": False}).items()
+             if k != "user_id"},
+            config.get_signing_key(), algorithm=config.algorithm,
+        )
+        for token in pair_of(user)
+    ]
+    assert status(pair) == (False, False)

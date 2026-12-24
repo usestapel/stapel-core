@@ -17,11 +17,12 @@ fault.
 | `stapel_outbox.W004` | Warning | rows wait for delivery longer than 15 minutes: no relay runs |
 | `stapel_outbox.I005` | Info | a prefix kept for ever matches no topic |
 | `stapel_eventstore.I004` | Info | streams that `STAPEL_EVENTSTORE["RETENTION"]` does not name |
-| `stapel_eventstore.W005` | Warning | events past a retention you did configure: the sweep does not run |
+| `stapel_eventstore.I005` | Info | events past a retention you did configure: the sweep does not run |
 | `stapel_core.bus.E002` | Error | `STAPEL_BUS_NEW_GROUP_START` is neither value |
 
-I001, I002 and the event store's I004 become Warnings in the next minor
-release. Any explicit choice, a number or `None`, silences them now and then.
+`stapel_outbox.I001` and `I002`, and `stapel_eventstore.I004` and `I005`, become
+Warnings in the next minor release. An explicit choice, a number or `None`,
+silences the first three now and then; the last ends when the sweep runs.
 
 New series: `stapel_dependency_up` and `stapel_dependency_probe_ok` with
 `dependency="outbox"`, and `bus_dlq_total` with `reason="outbox"`. An existing
@@ -55,6 +56,9 @@ wait too long make the status `degraded`, still with HTTP 200.
    connection. Without a genuine token the handshake fails without a code, as
    before, and so do 4401 and 4403. Clients keep re-checking the account after
    any failed open without a code.
+8. Creating a user no longer lifts a deactivation record of the same id. After
+   re-creating a deactivated id, save the user active once more or call
+   `lift_deactivation(uid)`; see Known limits.
 
 ### Added
 
@@ -68,7 +72,7 @@ wait too long make the status `degraded`, still with HTTP 200.
   `stapel_outbox.W004` and `checks.outbox` after `OUTBOX_STALLED_MINUTES` (15).
 - `stapel_eventstore.I004` names event-store streams that are kept for ever
   because `RETENTION` does not mention them; `{"stream": None}` states that it
-  is intended. `W005`: events past their limit exist, the sweep does not run.
+  is intended. `I005`: events past their limit exist, the sweep does not run.
   `get_eventstore_beat_schedule()`. The defaults are unchanged.
 - `STAPEL_BUS_NEW_GROUP_START`: `earliest` (default, as before) or `latest`,
   where a consumer group that does not exist yet starts. The creation of a
@@ -87,7 +91,7 @@ wait too long make the status `degraded`, still with HTTP 200.
   this fleet signed, expired or not. Before, the server answered the handshake
   with HTTP 403 and the code was lost. Everybody else still gets the 403.
 - `jwt/status/` reports a revoked token, and a token of a banned, deleted,
-  deactivated or unknown account, as not valid.
+  deactivated or unknown account, or one that names no account, as not valid.
 - Creating a user no longer touches the revocation store inside the sign-up
   transaction. An id that was deactivated and is created again stays refused
   until it is saved active once more or `lift_deactivation(uid)` is called.
@@ -110,10 +114,17 @@ the log line and the setting are.
   of a value with several lines. Values written by earlier versions stay until
   the row's next attempt. Tracebacks of handlers go to the log as before.
 - The sweep and `redrive_outbox --discard` send no `post_delete` signals.
-- `OUTBOX_RETENTION_DAYS` set to a number without a scheduled sweep is not
-  reported.
+- A host that set `OUTBOX_RETENTION_DAYS` to a number and never schedules the
+  sweep is told nothing in this release. A check comes in the next minor.
+- A re-created id stays refused by other services in two cases: its user was
+  deactivated and deleted, created again, and only the tombstone was lifted; or
+  the rows were removed without signals (raw SQL, a truncated table) and the
+  same id was created or loaded again. Ways out: save the user active, call
+  `stapel_core.django.jwt.deactivation.lift_deactivation(uid)`, or wait until
+  the record expires: `STAPEL_JWT_TOMBSTONE_TTL`, by default the longer of
+  `JWT_REFRESH_TOKEN_LIFETIME` (7 days) and `SESSION_COOKIE_AGE` (14 days).
 - The purge and the checks look at the default database, where the outbox lives.
-- `sweep_eventstore` deletes in one statement and has no dry run. I004 and W005
+- `sweep_eventstore` deletes in one statement and has no dry run. I004 and I005
   look at the default table and the first 50 streams.
 - With `latest`, Kafka and Redis Streams can skip the first events of a topic
   (on Kafka also a partition) added to a running service, and a Kafka group

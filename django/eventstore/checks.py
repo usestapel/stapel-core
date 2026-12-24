@@ -16,10 +16,10 @@
   this is intended, or that another module deletes them by its own setting,
   which this check cannot see. It informs and does not warn: the host has a
   decision to make, not a fault.
-- ``stapel_eventstore.W005`` — raw events past their stream's ``RETENTION``
+- ``stapel_eventstore.I005`` — raw events past their stream's ``RETENTION``
   (plus two days) exist: nothing runs ``sweep_eventstore``.
 
-I004 and W005 see only streams stored in the default table (not a stream
+I004 and I005 see only streams stored in the default table (not a stream
 ``ROUTES`` sends to another engine).
 """
 from datetime import timedelta
@@ -145,13 +145,13 @@ def check_raw_retention(app_configs, **kwargs):
             id="stapel_eventstore.I004",
         ))
     if late:
-        findings.append(checks.Warning(
+        findings.append(checks.Info(
             "The event store holds raw events past STAPEL_EVENTSTORE"
             f"['RETENTION'] in these streams: {_named(late)}. Nothing runs "
             "`manage.py sweep_eventstore`.",
             hint="Schedule `manage.py sweep_eventstore`: "
                  "get_eventstore_beat_schedule() from "
                  "stapel_core.django.eventstore.beat, or cron. Daily is enough.",
-            id="stapel_eventstore.W005",
+            id="stapel_eventstore.I005",
         ))
     return findings

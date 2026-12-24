@@ -16,7 +16,9 @@
 ``OUTBOX_RETENTION_STREAMS`` is a choice and silences I001 and I002. Until then
 they inform and do not warn: the host has a decision to make, not a fault.
 
-I002-I005 read rows the running system produces, so they never stop a start. Without a database (or before ``migrate``) they say nothing.
+The checks of rows (I002, W003, W004, I005) read what the running system
+produces, so they never stop a start. Without a database (or before
+``migrate``) they say nothing.
 """
 from __future__ import annotations
 

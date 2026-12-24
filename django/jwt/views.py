@@ -180,7 +180,7 @@ def _usable(token, token_type: str):
     """The payload of *token* when this service would honour it, else ``None``.
 
     Signature, expiry and type, and then what every verifier asks: is the token
-    revoked, may its account act (``guard.account_refusal``), and, where tokens
+    revoked, does it name an account, may that account act (``guard.account_refusal``), and, where tokens
     do not create users, is there an account at all.
     """
     from django.contrib.auth import get_user_model
@@ -195,6 +195,8 @@ def _usable(token, token_type: str):
     if payload is None or jwt_provider.is_blacklisted(token):
         return None
     uid = payload.get("user_id")
+    if not uid:
+        return None
     try:
         user = get_user_model()._base_manager.filter(pk=uid).first()
     except (ValidationError, ValueError, TypeError):
