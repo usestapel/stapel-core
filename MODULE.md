@@ -2676,6 +2676,16 @@ computed privilege does not publish the record either: call
 older than 0.107.5, a flushed or unshared store) a token is believed as before. An unreachable store follows
 `STAPEL_BLACKLIST_FAIL_OPEN`.
 
+**Upgrade order.** The issuer and the services with copies work together in
+either order; each protection starts when the services it needs run 0.107.5 or
+later. Prefer the services with copies first, or one deploy. Ending the
+sessions of a closed account needs only the service with the copy. Keeping a
+lowered privilege lowered needs both sides; until then an earlier token is
+believed as before. Start repairing guest flags (steps 2–4 of 0.107.5 in the
+CHANGELOG) only when the issuer and all services with copies run 0.107.5 or
+later. Services with copies that use stapel-auth need stapel-auth 0.57.3 or
+later: earlier releases' account events are applied under the token rule.
+
 `STAPEL_JWT_TOKEN_MAY_RAISE_PRIVILEGES = False` makes events the only source
 that raises privileges; a token then only lowers them, on a new copy too. It is
 for a service whose projection passes `source="event"`. The default is `True`,

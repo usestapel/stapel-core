@@ -1,5 +1,70 @@
 # Changelog
 
+## [0.107.6] - 2026-12-24
+
+### Changed
+
+Documentation only: no code, test, setting or migration changes. The upgrade
+notes of 0.107.4 and 0.107.5 are corrected in place, and MODULE.md states the
+upgrade order.
+
+### Upgrade
+
+**Upgrade order.** The issuer and the services with copies work together in
+either order (measured with 0.105.3 and 0.107.5 in all four pairings); each
+protection starts when the services it needs run 0.107.5 or later. Prefer the
+services with copies first, or one deploy. Ending the sessions of a closed
+account needs only the service with the copy. Keeping a lowered privilege
+lowered needs both sides; until then an earlier token is believed as before.
+Start repairing guest flags (steps 2–4 of 0.107.5) only when the issuer and all
+services with copies run 0.107.5 or later.
+
+**Services that keep copies and use stapel-auth:** on stapel-core 0.107.5 or
+later they need stapel-auth 0.57.3 or later. Earlier stapel-auth releases do not
+say that an account event is an event, so it is applied there under the token
+rule: it cannot turn a registered copy back into a guest, and where
+`STAPEL_JWT_TOKEN_MAY_RAISE_PRIVILEGES` is `False` it cannot raise privileges.
+
+### Coming from before 0.107.0
+
+Before the first service:
+
+1. Run the key check from 0.107.1 in every service. With `DEBUG` off and
+   outside the prototype stage of `STAPEL_POSTURE`, the app refuses to start on
+   an empty `SECRET_KEY` or a placeholder shipped by stapel-core or
+   stapel-tools, also in image-build commands. The shipped `change_me_…` and
+   `django-insecure-` JWT key values start, but tokens fail.
+2. Correct non-boolean values in boolean settings. `stapel_core.conf.E005`
+   (`E004` for a value from the environment) blocks `check` and `migrate`, and
+   the web worker where the boot gate is in `MIDDLEWARE`.
+3. Make sure all services share one reachable revocation store that survives a
+   restart: a store that loses recent writes on a crash loses recent
+   revocations. With the store unreachable, session-only requests are refused
+   too, unless `STAPEL_BLACKLIST_FAIL_OPEN = True`.
+4. If a secrets provider is selected (`STAPEL_SECRETS_PROVIDER` or
+   `STAPEL_SECRETS["PROVIDER"]`), it must hold the same `SECRET_KEY` and
+   `JWT_SECRET_KEY` values that are in use now. Otherwise deploy all services
+   together and expect users to sign in again; other data signed with the old
+   keys stops validating too (0.107.1, "Upgrade").
+5. Where the event store is installed, run `manage.py migrate
+   stapel_eventstore` (one migration, `0002_eventidclaim`, a new empty table;
+   "there is no migration" in 0.107.5 is about that release alone) and schedule
+   `manage.py sweep_eventstore`.
+
+Behaviour that changes without a setting: services with copies end the sessions
+of closed accounts (after reactivation the person signs in again); `"false"` in
+a boolean setting means `False`; `next` redirects stay on the same site unless
+the host is listed in `STAPEL_SITES` or `success_url_allowed_hosts`; deletion,
+deactivation and privilege records last 14 days by default.
+
+This list does not replace the upgrade notes of the releases in between. A host
+without the core app in `INSTALLED_APPS` should read 0.107.2 before upgrading.
+
+### Not covered
+
+Not measured: a Django admin session on a service after a privilege is lowered;
+closing open websockets when an account is deactivated.
+
 ## [0.107.5] - 2026-12-24
 
 ### Upgrade
@@ -13,9 +78,10 @@
   `get_or_create_user_from_jwt()` should pass `source="event"`.** Without it
   the token rule applies: the event still records a sign-up and still settles
   a copy whose status is not known, but cannot turn a registered copy back
-  into a guest. stapel-auth up to 0.57.2 does not pass it and works with this
-  release under that rule. An older core does not accept the argument, so a
-  release that passes it needs this one as its minimum.
+  into a guest. stapel-auth passes it from 0.57.3; services with copies that
+  use stapel-auth need 0.57.3 or later (corrected in 0.107.6). An older core
+  does not accept the argument, so a release that passes it needs this one as
+  its minimum.
 - **A copy created without a guest flag now has an empty `auth_type`**, not
   `"email"`, until the first token or event that states it. Code that reads
   `auth_type` in a service with copies has to accept the empty value; the admin
@@ -26,7 +92,8 @@
   `staff_roles` no longer restores them** in a service that holds copies. It
   needs this release at the issuer and in that service, and the revocation
   store they already share. The issuer records it on `save()` of the user;
-  stapel-auth 0.57.2 works unchanged for that. After a queryset `update()` call
+  at the issuer, stapel-auth 0.57.2 works unchanged for that (corrected in
+  0.107.6). After a queryset `update()` call
   `stapel_core.django.jwt.privileges.publish_privileges(uid)`.
 - **Cost of that.** In a request: one more cache read, only for a token that
   asserts a privilege. At the issuer: one query and one cache write after each
@@ -55,7 +122,8 @@
 - `STAPEL_JWT_TOKEN_MAY_RAISE_PRIVILEGES` (default `True`). `False`: only
   events raise privileges on a copy. Turn it on only where the event handler
   passes `source="event"`; stapel-auth 0.57.2 does not, and its promotions
-  would be ignored. With `False`, a copy lowered by an older token, or by one
+  would be ignored (0.57.3 does; corrected in 0.107.6). With `False`, a copy
+  lowered by an older token, or by one
   failed read of the privileges record, is not raised by a newer token: it
   stays lowered until the next event for the account. The setting suits only
   a deployment where account events reach the service reliably.
@@ -76,11 +144,14 @@
 
 In this order:
 
-1. Upgrade stapel-core at the issuer first, then in the services that hold
-   copies. Where code changes privileges with a queryset `update()`, add
-   `publish_privileges()`. Until the issuer runs this release, a repaired row can be changed
-   back by a token issued before the sign-up. The version of stapel-auth does
-   not matter for this step.
+1. Upgrade stapel-core at the issuer and in the services that hold copies.
+   Either order works; prefer the services with copies first, or one deploy
+   (corrected in 0.107.6, see "Upgrade order" under 0.107.6). Where code changes
+   privileges with a queryset `update()`, add `publish_privileges()`. Start
+   steps 2–4 only when the issuer and all services with copies run this release
+   or later: until the issuer does, a repaired row can be changed back by a
+   token issued before the sign-up. Services with copies that use stapel-auth
+   need stapel-auth 0.57.3 or later.
 2. At the issuer, count the accounts that are marked as guests and have
    evidence of a sign-up:
 
@@ -105,7 +176,7 @@ In this order:
    the answer in either direction. A copy that wrongly reads "registered" and
    is not recognised as unknown becomes a guest only through a handler that
    passes `source="event"`, so do this step after the stapel-auth release that
-   does.
+   does (0.57.3; corrected in 0.107.6).
 5. In every limit on money, quota or access, replace the test of
    `user.is_anonymous` with `guest_status(user) is not False`, background jobs
    and event handlers included.
@@ -145,8 +216,9 @@ In this order:
   `ttl` argument of `blacklist_user()` (2 hours by default), which
   `STAPEL_JWT_TOMBSTONE_TTL` does not extend.
 - A consumer now refuses a token that says the account is inactive, whatever
-  the cache holds, and a session in a consumer ends with the account. Where the
-  issuer deactivates accounts, upgrade the consumers first or together with it.
+  the cache holds, and a session in a consumer ends with the account. The
+  issuer and the consumers can be upgraded in either order; prefer the
+  consumers first, or one deploy (corrected in 0.107.6).
 - `get_or_create_user_from_jwt()` returns `None` for claims with
   `is_active: false`; code that calls it with something other than a token has
   to handle that.
