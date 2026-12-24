@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.108.0] - 2026-12-24
 
 Minor.
 
@@ -67,7 +67,10 @@ Minor.
 
 - Without `JWTAuthMiddleware` only views that authenticate with
   `JWTCookieAuthentication` check the header, and the capability is `false`.
-- Not checked: requests answered by an earlier middleware; the user that a view
+- Not checked: requests answered by an earlier middleware; the 401 for a token
+  that is not valid is made after every middleware's request step, so a later
+  middleware that answers by itself (a site-wide cache) comes first, though no
+  view runs; the user that a view
   or a host's own authenticator decides by itself (signed links, webhooks);
   sockets not behind `channels.JWTAuthMiddleware`, and an open socket after its
   handshake. On paths the JWT middleware skips (`/login/`, `/docs/` and the

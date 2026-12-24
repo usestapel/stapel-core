@@ -3007,7 +3007,9 @@ token of the named one is a mismatch. `JWTCookieAuthentication` raises
 applies the same rule on a host without the middleware.
 
 Not covered: a request answered by a middleware placed before
-`JWTAuthMiddleware`; a request whose user a view or a host's own authenticator
+`JWTAuthMiddleware`, or, when a token of the named account is not valid, by a
+later one that answers in its request step (a site-wide cache), since the 401
+is made in `process_view`; a request whose user a view or a host's own authenticator
 decides by itself (a signed link, a webhook signature: the header is compared
 with the cookie, bearer or session account); a plain Django view on a path the
 middleware skips (`/login/`, `/docs/`, …) when a valid token of one account and
