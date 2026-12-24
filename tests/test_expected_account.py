@@ -255,7 +255,7 @@ class TestTheCopyIsNotWritten:
     def test_no_query_no_session_no_store(self, path):
         mine, other = account(), account()
         client, _ = carrying("cookie", other)
-        with CaptureQueriesContext(connection, ) as queries, patch.object(
+        with CaptureQueriesContext(connection) as queries, patch.object(
             type(jwt_provider), "validate_token"
         ) as validate:
             response = send(client, path, mine.pk)

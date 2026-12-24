@@ -53,12 +53,13 @@ ENTRY_POINTS = {
     ("django/jwt/session.py", "EmailAuthBackend.get_user"): GUARD,
     ("django/jwt/backends.py", "JWTAuthBackend.get_user"): GUARD,
     ("django/jwt/middleware.py", "JWTAuthMiddleware.process_request"): GUARD,
+    ("django/jwt/expected_account.py", "request_identity_is"): GUARD,
     ("django/jwt/utils.py", "get_or_create_user_from_jwt"): VIA_RESOLVER,
     ("django/jwt/utils.py", "resolve_jwt_user"): VIA_RESOLVER,
     ("django/jwt/middleware.py", "JWTAuthMiddleware._authenticate"): VIA_RESOLVER,
     ("django/jwt/middleware.py", "JWTAuthMiddleware._do_refresh"): VIA_RESOLVER,
     ("django/jwt/middleware.py", "JWTAuthMiddleware._login_user"): VIA_RESOLVER,
-    ("django/jwt/authentication.py", "JWTCookieAuthentication.authenticate"): VIA_RESOLVER,
+    ("django/jwt/authentication.py", "JWTCookieAuthentication._authenticate"): VIA_RESOLVER,
     ("django/jwt/backends.py", "JWTAuthBackend.authenticate"): VIA_RESOLVER,
     ("django/jwt/channels.py", "_authenticate_token"): VIA_RESOLVER,
     ("django/jwt/channels.py", "_authenticate_cookie"): VIA_RESOLVER,
@@ -69,6 +70,11 @@ ENTRY_POINTS = {
     ("django/jwt/provider.py", "JWTProvider.validate_delegated_token"): NO_USER,
     # Reads the token type to route the request; the claims go no further.
     ("django/jwt/delegation.py", "is_delegated_token"): NO_USER,
+    # Compares the account a token claims with the one the request names; the
+    # answer can only refuse the request.
+    ("django/jwt/expected_account.py", "tokens_claim"): NO_USER,
+    # The same for a verified delegated token; DRF admits it through admit().
+    ("django/jwt/expected_account.py", "_delegated_identity_is"): NO_USER,
     # Revokes the presented token by its jti, whoever holds it.
     ("django/jwt/provider.py", "JWTProvider.blacklist_token"): NO_USER,
     # Reports the validity and expiry of the presented tokens. Its user and

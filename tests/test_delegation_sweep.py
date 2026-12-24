@@ -47,6 +47,7 @@ REFRESH_ONLY = "refresh only: TokenManager.validate_refresh_token refuses the ty
 TYPE_CHECKED = "verified decode, then the slot's own token_type is required"
 PRIMITIVE = "core primitive; its callers are classified"
 UNVERIFIED = "unverified read for routing, expiry or jti lookup; grants nothing"
+COMPARED = "verified only to compare its account with the one the request names; admission stays with admit"
 REVOCATION = "revocation: blacklisting a delegated token is allowed and grants nothing"
 
 #: (path, enclosing function, callee) -> (calls, classification)
@@ -65,9 +66,12 @@ CLASSIFIED = {
     ("django/jwt/provider.py", "JWTProvider.refresh_access_token", "validate_refresh_token"): (1, REFRESH_ONLY),
     ("django/jwt/provider.py", "JWTProvider.refresh_access_token", "decode_token"): (2, REFRESH_ONLY),
     ("django/jwt/provider.py", "JWTProvider.blacklist_token", "decode_token"): (1, REVOCATION),
-    ("django/jwt/authentication.py", "JWTCookieAuthentication.authenticate", "validate_token"): (1, ACCESS_ONLY),
+    ("django/jwt/authentication.py", "JWTCookieAuthentication._authenticate", "validate_token"): (1, ACCESS_ONLY),
     ("django/jwt/delegation.py", "admit", "validate_delegated_token"): (1, ADMITS),
     ("django/jwt/delegation.py", "is_delegated_token", "decode_token"): (1, UNVERIFIED),
+    ("django/jwt/expected_account.py", "tokens_claim", "decode_token"): (1, UNVERIFIED),
+    ("django/jwt/expected_account.py", "request_identity_is", "validate_token"): (1, ACCESS_ONLY),
+    ("django/jwt/expected_account.py", "_delegated_identity_is", "validate_delegated_token"): (1, COMPARED),
     ("django/jwt/middleware.py", "JWTAuthMiddleware._authenticate", "validate_token"): (2, ACCESS_ONLY),
     ("django/jwt/backends.py", "JWTAuthBackend.authenticate", "validate_token"): (1, ACCESS_ONLY),
     ("django/jwt/channels.py", "_authenticate_token", "validate_token"): (1, ACCESS_ONLY),
