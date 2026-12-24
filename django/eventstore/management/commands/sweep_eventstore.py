@@ -4,8 +4,8 @@
 
 Deletes raw events older than ``STAPEL_EVENTSTORE["RETENTION"][stream]`` days
 and rollup buckets older than ``STAPEL_EVENTSTORE["RETENTION_ROLLUP"][stream]``
-days (raw retention ≠ rollup retention). Streams absent from a map are kept
-forever. Also prunes event id claims older than
+days (raw retention ≠ rollup retention). Streams absent from a map, or mapped
+to ``None``, are kept forever. Also prunes event id claims older than
 ``STAPEL_EVENTSTORE["CLAIM_RETENTION_DAYS"]`` (write-time de-duplication). Deletion goes through the resolved backend, so a routed stream is
 purged in whatever engine holds it.
 """
@@ -30,6 +30,8 @@ class Command(BaseCommand):
 
         total_raw = 0
         for stream, days in raw.items():
+            if days is None:
+                continue
             cutoff = now - timedelta(days=float(days))
             backend = eventstore.resolve_backend(stream)
             count = backend.purge(stream, older_than=cutoff)
@@ -38,6 +40,8 @@ class Command(BaseCommand):
 
         total_rollup = 0
         for stream, days in rollup.items():
+            if days is None:
+                continue
             cutoff = now - timedelta(days=float(days))
             backend = eventstore.resolve_backend(stream)
             count = backend.purge_rollup(stream, older_than=cutoff)

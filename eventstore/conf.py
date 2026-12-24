@@ -23,8 +23,9 @@ eventstore_settings = AppSettings(
         # than batching. (Reads always flush first regardless.)
         "BUFFER_SYNC": False,
         # Per-stream raw retention in days: {"delivery": 30, "analytics": 90}.
-        # A stream absent here is kept forever. Applied by `manage.py
-        # sweep_eventstore`.
+        # A stream absent here is kept forever and reported by check
+        # stapel_eventstore.W004; {"audit": None} keeps it on purpose. Applied
+        # by `manage.py sweep_eventstore`.
         "RETENTION": {},
         # Per-stream rollup retention in days (raw retention ≠ rollup
         # retention: rollups are small and usually kept much longer).

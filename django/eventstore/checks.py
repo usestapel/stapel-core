@@ -11,7 +11,17 @@
   ``CLAIM_RETENTION_DAYS`` exist: nothing runs ``sweep_eventstore`` and the
   claim table grows without bound. One ``EXISTS`` query on the
   ``claimed_at`` index; skipped when the table is not there yet.
+- ``stapel_eventstore.W004`` — streams whose raw events are kept for ever
+  because ``RETENTION`` does not name them. ``{"stream": None}`` states that
+  this is intended.
+- ``stapel_eventstore.W005`` — raw events past their stream's ``RETENTION``
+  (plus two days) exist: nothing runs ``sweep_eventstore``.
+
+W004 and W005 see only streams stored in the default table (not a stream
+``ROUTES`` sends to another engine).
 """
+from datetime import timedelta
+
 from django.core import checks
 
 
@@ -80,3 +90,64 @@ def check_claims_pruned(app_configs, **kwargs):
              "daily is enough.",
         id="stapel_eventstore.W003",
     )]
+
+
+#: A daily sweep leaves rows up to a day past the limit; that is not a fault.
+GRACE = timedelta(days=2)
+#: Streams looked at per start (one index seek each).
+MAX_STREAMS = 50
+#: Streams named in a message.
+NAMED = 10
+
+
+def _named(streams) -> str:
+    more = len(streams) - NAMED
+    return ", ".join(streams[:NAMED]) + (f" and {more} more" if more > 0 else "")
+
+
+@checks.register("stapel_eventstore")
+def check_raw_retention(app_configs, **kwargs):
+    from django.utils import timezone
+
+    from stapel_core import eventstore
+    from stapel_core.django.db import indexed_distinct
+    from stapel_core.django.eventstore.models import EventRecord
+    from stapel_core.eventstore.backends.postgres import PostgresEventStore
+    from stapel_core.eventstore.conf import eventstore_settings
+
+    undecided, late = [], []
+    try:
+        retention = eventstore_settings.RETENTION or {}
+        now = timezone.now()
+        for stream in indexed_distinct(EventRecord.objects.all(), "stream", MAX_STREAMS):
+            if not isinstance(eventstore.resolve_backend(stream), PostgresEventStore):
+                continue
+            if stream not in retention:
+                undecided.append(stream)
+            elif retention[stream] is not None:
+                horizon = now - timedelta(days=float(retention[stream])) - GRACE
+                if EventRecord.objects.filter(stream=stream, ts__lt=horizon).exists():
+                    late.append(stream)
+    except Exception:  # noqa: BLE001 - before migrate, no database, broken config
+        return []
+    findings = []
+    if undecided:
+        findings.append(checks.Warning(
+            "The event store keeps the raw events of these streams, with their "
+            f"payload, for ever: {_named(undecided)}.",
+            hint="Decide per stream in STAPEL_EVENTSTORE['RETENTION']: days "
+                 '({"delivery": 30}), or None where the stream is a record that '
+                 'must stay ({"audit": None}).',
+            id="stapel_eventstore.W004",
+        ))
+    if late:
+        findings.append(checks.Warning(
+            "The event store holds raw events past STAPEL_EVENTSTORE"
+            f"['RETENTION'] in these streams: {_named(late)}. Nothing runs "
+            "`manage.py sweep_eventstore`.",
+            hint="Schedule `manage.py sweep_eventstore`: "
+                 "get_eventstore_beat_schedule() from "
+                 "stapel_core.django.eventstore.beat, or cron. Daily is enough.",
+            id="stapel_eventstore.W005",
+        ))
+    return findings
