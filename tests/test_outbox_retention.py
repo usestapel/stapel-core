@@ -25,8 +25,14 @@ def row(topic="profile.changed", *, dispatched_days=None, **fields):
 
 
 def run(*args, **options):
+    """The output; a count that found rows ends with exit code 3."""
     out = StringIO()
-    call_command("sweep_outbox", *args, stdout=out, **options)
+    try:
+        call_command("sweep_outbox", *args, stdout=out, **options)
+    except CommandError as exc:
+        if exc.returncode != 3:
+            raise
+        assert "DRY RUN" in out.getvalue()
     return out.getvalue()
 
 
@@ -109,6 +115,70 @@ def test_unreadable_streams_are_refused(settings, streams):
         retention_policy()
 
 
+def test_the_count_exits_non_zero_while_rows_are_due():
+    row(dispatched_days=13)
+    call_command("sweep_outbox", stdout=StringIO())
+    row(dispatched_days=15)
+    with pytest.raises(CommandError, match="1 row") as refused:
+        call_command("sweep_outbox", stdout=StringIO())
+    assert refused.value.returncode == 3
+
+
+def test_rows_without_a_topic_follow_the_default_limit():
+    row("", dispatched_days=15)
+    fresh = row("", dispatched_days=13)
+    assert "expired '' rows=1" in run()
+    assert "deleted=1 remaining=0" in run(apply=True)
+    assert left() == {fresh.pk}
+
+
+def test_a_prefix_that_matches_no_topic_is_named(settings):
+    settings.STAPEL_COMM = {
+        "OUTBOX_RETENTION_STREAMS": {"audti.": None, "chat.": 2, "audit.": None},
+    }
+    assert "NO TOPIC" not in run()  # an empty table proves nothing
+    assert ids() == []
+    row("audit.login", dispatched_days=1)
+    out = run()
+    assert "NO TOPIC starts with 'audti.'" in out and "NO TOPIC starts with 'chat.'" in out
+    assert "starts with 'audit.'" not in out
+    assert ids() == ["stapel_outbox.I005"]
+
+
+@pytest.fixture
+def any_sender_receiver():
+    """With one connected, ``queryset.delete()`` reads first, deletes by pk."""
+    from django.db.models.signals import post_delete
+
+    seen = []
+
+    def receiver(sender, instance, **kwargs):
+        seen.append(instance.pk)
+
+    post_delete.connect(receiver)
+    yield seen
+    post_delete.disconnect(receiver)
+
+
+def test_the_delete_itself_states_every_condition(any_sender_receiver):
+    row(dispatched_days=20)
+    with CaptureQueriesContext(connection) as queries:
+        run(apply=True)
+    [delete] = [q["sql"] for q in queries.captured_queries if q["sql"].startswith("DELETE")]
+    for part in ('"topic"', '"dispatched_at" <', '"parked_at" IS NULL', '"id"'):
+        assert part in delete
+    assert any_sender_receiver == [] and left() == set()
+
+
+def test_a_discard_states_every_condition(any_sender_receiver):
+    parked = row(parked_at=timezone.now())
+    with CaptureQueriesContext(connection) as queries:
+        call_command("redrive_outbox", str(parked.pk), discard=True, stdout=StringIO())
+    [delete] = [q["sql"] for q in queries.captured_queries if q["sql"].startswith("DELETE")]
+    assert '"parked_at" IS NOT NULL' in delete
+    assert left() == set()
+
+
 def test_deletes_go_in_batches():
     same_moment = timezone.now() - timedelta(days=20)
     for _ in range(7):
@@ -171,11 +241,11 @@ def test_the_beat_entry_applies_retention():
 # -- checks ------------------------------------------------------------------
 
 
-def ids():
+def findings():
     from stapel_core.django.outbox import checks
 
     return [
-        finding.id
+        finding
         for check in (
             checks.check_outbox_settings,
             checks.check_sweep_is_scheduled,
@@ -183,6 +253,10 @@ def ids():
         )
         for finding in check()
     ]
+
+
+def ids():
+    return [finding.id for finding in findings()]
 
 
 def test_a_quiet_outbox_reports_nothing():
@@ -193,8 +267,25 @@ def test_a_quiet_outbox_reports_nothing():
 
 def test_rows_past_the_limit_are_reported(settings):
     row(dispatched_days=17)
-    assert ids() == ["stapel_outbox.W002"]
+    assert ids() == ["stapel_outbox.I002"]
     settings.STAPEL_COMM = {"OUTBOX_RETENTION_STREAMS": {"profile.": None}}
+    assert ids() == []
+
+
+@pytest.mark.parametrize("comm", [
+    {"OUTBOX_RETENTION_DAYS": 14},
+    {"OUTBOX_RETENTION_DAYS": None},
+    {"OUTBOX_RETENTION_STREAMS": {"profile.": 3}},
+])
+def test_an_undecided_host_is_informed_and_a_decision_ends_it(settings, comm):
+    """An upgrade alone must not fail ``check --fail-level WARNING``."""
+    from django.core.checks import INFO
+
+    settings.CELERY_BEAT_SCHEDULE = {"other": {"task": "x", "schedule": 60.0}}
+    row(dispatched_days=17)
+    assert ids() == ["stapel_outbox.I001", "stapel_outbox.I002"]
+    assert {f.level for f in findings()} == {INFO}
+    settings.STAPEL_COMM = comm
     assert ids() == []
 
 
@@ -203,7 +294,7 @@ def test_a_beat_without_the_sweep_is_reported(settings):
 
     other = {"other": {"task": "x", "schedule": 60.0}}
     settings.CELERY_BEAT_SCHEDULE = other
-    assert ids() == ["stapel_outbox.W001"]
+    assert ids() == ["stapel_outbox.I001"]
     settings.STAPEL_COMM = {"OUTBOX_RETENTION_DAYS": None}
     assert ids() == []
     settings.STAPEL_COMM = {}
@@ -228,7 +319,7 @@ def test_the_checks_are_registered():
     from django.core.checks import run_checks
 
     row(dispatched_days=17)
-    assert "stapel_outbox.W002" in [f.id for f in run_checks(tags=["stapel_outbox"])]
+    assert "stapel_outbox.I002" in [f.id for f in run_checks(tags=["stapel_outbox"])]
 
 
 def test_the_checks_say_nothing_without_the_table(monkeypatch):

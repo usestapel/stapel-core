@@ -7,11 +7,18 @@ Deletes DISPATCHED rows older than ``STAPEL_COMM["OUTBOX_RETENTION_DAYS"]``
 (per stream: ``OUTBOX_RETENTION_STREAMS``). Rows that were not delivered, and
 parked ones, are never deleted here; the report counts them, because they
 still hold their payload.
+
+Exit code: 0 when no row is past its retention, 3 when counting found some,
+1 when ``--apply`` left some or a setting cannot be read.
 """
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import BaseCommand, CommandError
 
 from stapel_core.django.outbox.retention import DEFAULT_BATCH, sweep
+
+
+#: Exit code of a count that found rows to delete.
+EXIT_ROWS_DUE = 3
 
 
 def _days(keep) -> str:
@@ -43,6 +50,12 @@ class Command(BaseCommand):
                     f"sweep_outbox: {title} {stream.topic!r} rows={stream.rows} "
                     f"oldest={stream.oldest:%Y-%m-%dT%H:%M:%S%z} keep={_days(stream.keep)}"
                 )
+        for prefix, keep in report.unmatched:
+            self.stdout.write(
+                f"sweep_outbox: NO TOPIC starts with {prefix!r} "
+                f"(OUTBOX_RETENTION_STREAMS, keep={_days(keep)}): a typo, or a "
+                "stream without rows"
+            )
         self.stdout.write(
             f"sweep_outbox: not covered by retention: undelivered={report.undelivered} "
             f"parked={report.parked}"
@@ -52,6 +65,11 @@ class Command(BaseCommand):
                 f"sweep_outbox: DRY RUN, nothing deleted; --apply would delete "
                 f"{report.remaining} row(s)"
             )
+            if report.remaining:
+                raise CommandError(
+                    f"sweep_outbox: {report.remaining} row(s) past their retention",
+                    returncode=EXIT_ROWS_DUE,
+                )
             return
         summary = f"deleted={report.deleted} remaining={report.remaining}"
         if report.remaining:

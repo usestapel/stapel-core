@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from django.core.exceptions import ImproperlyConfigured
+from django.db import router
 from django.db.models import Count, Min, Q
 from django.utils import timezone
 
@@ -77,6 +78,14 @@ def retention_policy() -> RetentionPolicy:
     )
 
 
+def retention_is_decided() -> bool:
+    """Did the host choose a retention, any, or does it run on the default?"""
+    from django.conf import settings
+
+    comm = getattr(settings, "STAPEL_COMM", None) or {}
+    return "OUTBOX_RETENTION_DAYS" in comm or bool(comm.get("OUTBOX_RETENTION_STREAMS"))
+
+
 def parking_policy() -> tuple[timedelta | None, int]:
     """``(time since the first failure or None, fewest attempts)``."""
     after = _days(comm_setting("OUTBOX_PARK_AFTER_DAYS"), "OUTBOX_PARK_AFTER_DAYS")
@@ -110,18 +119,37 @@ class SweepReport:
     deleted: int = 0
     #: Expired rows still there after the run, counted again.
     remaining: int = 0
+    #: ``(prefix, keep)`` of the overrides that match no topic in the table.
+    unmatched: list[tuple[str, timedelta | None]] = field(default_factory=list)
     #: Rows retention does not cover: they still hold their payload.
     undelivered: int = 0
     parked: int = 0
 
 
-def _by_duration(policy: RetentionPolicy) -> dict[timedelta | None, list[str]]:
+def _topics() -> list[str]:
+    """Every topic in the table, the empty one included."""
     from stapel_core.django.db import indexed_distinct
 
     from .models import OutboxEvent
 
+    rows = OutboxEvent.objects.all()
+    topics = indexed_distinct(rows, "topic")
+    return [""] + topics if rows.filter(topic="").exists() else topics
+
+
+def unmatched_prefixes(policy: RetentionPolicy) -> list[tuple[str, timedelta | None]]:
+    """Overrides that match no topic: a typo, or a stream without rows. An
+    empty table says nothing about either."""
+    topics = _topics()
+    return [
+        (prefix, keep) for prefix, keep in sorted(policy.streams)
+        if topics and not any(topic.startswith(prefix) for topic in topics)
+    ]
+
+
+def _by_duration(policy: RetentionPolicy) -> dict[timedelta | None, list[str]]:
     groups: dict[timedelta | None, list[str]] = {}
-    for topic in indexed_distinct(OutboxEvent.objects.all(), "topic"):
+    for topic in _topics():
         groups.setdefault(policy.for_topic(topic), []).append(topic)
     return groups
 
@@ -151,6 +179,17 @@ def _counts(queryset, keep) -> list[StreamCount]:
     ]
 
 
+def delete_rows(queryset) -> int:
+    """One ``DELETE ... WHERE`` with every condition of *queryset* in it.
+
+    Not ``queryset.delete()``: as soon as any ``post_delete`` receiver without
+    a sender is connected, Django reads the rows first and then deletes them by
+    primary key alone, a row that was put back for delivery in between
+    included. No model signals are sent.
+    """
+    return queryset._raw_delete(router.db_for_write(queryset.model))
+
+
 def _delete(queryset, batch: int, progress) -> int:
     """Delete *queryset* oldest first, *batch* rows per transaction.
 
@@ -172,9 +211,11 @@ def _delete(queryset, batch: int, progress) -> int:
         if not rows:
             return deleted
         position = rows[-1]
-        # The predicate again: a row put back for delivery since it was read
-        # is not deleted.
-        deleted += queryset.filter(pk__in=[pk for _, pk in rows]).delete()[0]
+        # Every condition again, in the statement that deletes: a row put back
+        # for delivery since it was read is not deleted.
+        deleted += delete_rows(
+            queryset.filter(pk__in=[pk for _, pk in rows], parked_at__isnull=True)
+        )
         if progress is not None:
             progress(deleted)
 
@@ -203,6 +244,7 @@ def sweep(
         report.remaining = sum(queryset.count() for queryset, _ in groups)
     else:
         report.remaining = sum(stream.rows for stream in report.expired)
+    report.unmatched = unmatched_prefixes(policy)
     waiting = OutboxEvent.objects.filter(dispatched_at__isnull=True)
     report.parked = waiting.filter(parked_at__isnull=False).count()
     report.undelivered = waiting.filter(parked_at__isnull=True).count()
@@ -214,9 +256,12 @@ __all__ = [
     "RetentionPolicy",
     "StreamCount",
     "SweepReport",
+    "delete_rows",
     "expired_groups",
     "parking_policy",
+    "retention_is_decided",
     "retention_policy",
     "stalled_after",
     "sweep",
+    "unmatched_prefixes",
 ]

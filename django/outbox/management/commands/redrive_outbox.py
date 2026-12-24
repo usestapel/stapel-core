@@ -12,6 +12,7 @@ pass. Only parked rows are touched, so repeating a command is harmless.
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
+from stapel_core.django.outbox.retention import delete_rows
 from stapel_core.django.outbox.status import parked_rows
 
 
@@ -51,7 +52,7 @@ class Command(BaseCommand):
             rows = rows.filter(topic=topic)
 
         if options["discard"]:
-            deleted = rows.delete()[0]
+            deleted = delete_rows(rows)
             self.stdout.write(f"redrive_outbox: discarded={deleted}")
             return
         count = rows.update(
