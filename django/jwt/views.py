@@ -176,6 +176,36 @@ def _typed(payload, token_type: str):
     return None
 
 
+def _usable(token, token_type: str):
+    """The payload of *token* when this service would honour it, else ``None``.
+
+    Signature, expiry and type, and then what every verifier asks: is the token
+    revoked, may its account act (``guard.account_refusal``), and, where tokens
+    do not create users, is there an account at all.
+    """
+    from django.contrib.auth import get_user_model
+    from django.core.exceptions import ValidationError
+
+    from .guard import account_refusal
+    from .utils import _create_users_from_token
+
+    if not token:
+        return None
+    payload = _typed(jwt_provider.handler.decode_token(token, verify=True), token_type)
+    if payload is None or jwt_provider.is_blacklisted(token):
+        return None
+    uid = payload.get("user_id")
+    try:
+        user = get_user_model()._base_manager.filter(pk=uid).first()
+    except (ValidationError, ValueError, TypeError):
+        return None
+    if user is None and not _create_users_from_token():
+        return None
+    if account_refusal(uid, claims=payload, user=user, minting=token_type == "refresh"):
+        return None
+    return payload
+
+
 class JWTStatusView(APIView):
     """
     Check JWT token status.
@@ -270,34 +300,18 @@ class JWTStatusView(APIView):
                     'message': 'No tokens found'
                 })
 
-            handler = jwt_provider.handler
-
-            # A slot is valid only for its own token type: a validly signed
-            # refresh or delegated token in the access slot is not a valid
-            # access token, and reporting it as one tells the client it is
-            # signed in when every verifier refuses it.
-            access_valid = False
-            access_payload = None
-            if access_token:
-                access_payload = _typed(
-                    handler.decode_token(access_token, verify=True), "access"
-                )
-                access_valid = access_payload is not None
-
-            refresh_valid = False
-            refresh_payload = None
-            if refresh_token:
-                refresh_payload = _typed(
-                    handler.decode_token(refresh_token, verify=True), "refresh"
-                )
-                refresh_valid = refresh_payload is not None
+            # A slot is valid only for its own token type, and only while the
+            # account behind it may act: "valid" next to "not authenticated"
+            # sends the client into a loop of retries with a dead token.
+            access_payload = _usable(access_token, "access")
+            refresh_payload = _usable(refresh_token, "refresh")
 
             return JsonResponse({
                 'authenticated': request.user.is_authenticated,
                 'profile': self._presented_profile(request.user),
                 'tokens': {
-                    'access_token_valid': access_valid,
-                    'refresh_token_valid': refresh_valid,
+                    'access_token_valid': access_payload is not None,
+                    'refresh_token_valid': refresh_payload is not None,
                     'access_token_exp': access_payload.get('exp') if access_payload else None,
                     'refresh_token_exp': refresh_payload.get('exp') if refresh_payload else None,
                 }

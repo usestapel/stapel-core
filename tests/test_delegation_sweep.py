@@ -76,7 +76,7 @@ CLASSIFIED = {
     ("django/jwt/backends.py", "JWTAuthBackend.authenticate", "validate_token"): (1, ACCESS_ONLY),
     ("django/jwt/channels.py", "_authenticate_token", "validate_token"): (1, ACCESS_ONLY),
     ("django/jwt/claims.py", "_verified_claims", "validate_token"): (1, ACCESS_ONLY),
-    ("django/jwt/views.py", "JWTStatusView.get", "decode_token"): (2, TYPE_CHECKED),
+    ("django/jwt/views.py", "_usable", "decode_token"): (1, TYPE_CHECKED),
 }
 
 

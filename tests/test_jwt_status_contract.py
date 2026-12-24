@@ -17,6 +17,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+from django.contrib.auth import get_user_model
 from django.test import RequestFactory
 
 from stapel_core.django.jwt.views import JWTStatusView
@@ -66,14 +68,17 @@ class TestTheWireDidNotMove:
         assert resp.status_code == 200
         assert _body(resp) == {"authenticated": False, "message": "No tokens found"}
 
+    @pytest.mark.django_db
     def test_valid_tokens_report_the_middleware_user(self):
         """The user this endpoint reports is the one the JWT middleware put on
         the request — the view authenticates nobody itself."""
+        user = get_user_model().objects.create(username="status-user")
         with patch(PROVIDER) as provider:
             provider.handler.decode_token.side_effect = [
-                {"exp": 111, "token_type": "access"},
-                {"exp": 222, "token_type": "refresh"},
+                {"exp": 111, "token_type": "access", "user_id": user.pk},
+                {"exp": 222, "token_type": "refresh", "user_id": user.pk},
             ]
+            provider.is_blacklisted.return_value = False
             with patch.object(
                 JWTStatusView, "_presented_profile", staticmethod(lambda user: {"id": "u1"})
             ):

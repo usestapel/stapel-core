@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.contrib.auth.views import LoginView
 from django.http import HttpResponse
 from django.test import RequestFactory, override_settings
@@ -164,12 +165,15 @@ class TestJWTStatusView:
         assert body["authenticated"] is False
         assert body["message"] == "No tokens found"
 
+    @pytest.mark.django_db
     def test_valid_tokens_for_authenticated_user(self):
+        user = get_user_model().objects.create(username="status-user")
         with patch(PROVIDER) as provider:
             provider.handler.decode_token.side_effect = [
-                {"exp": 111, "token_type": "access"},
-                {"exp": 222, "token_type": "refresh"},
+                {"exp": 111, "token_type": "access", "user_id": user.pk},
+                {"exp": 222, "token_type": "refresh", "user_id": user.pk},
             ]
+            provider.is_blacklisted.return_value = False
             req = _request(
                 "get",
                 cookies={"stapel_jwt": "acc.tok", "stapel_refresh_jwt": "ref.tok"},
