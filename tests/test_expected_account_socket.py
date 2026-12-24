@@ -52,7 +52,7 @@ def outcome(query="", **options):
                 async with connect(url + query, open_timeout=5, **options) as ws:
                     with pytest.raises(ConnectionClosed):
                         await asyncio.wait_for(ws.recv(), 5)
-                    return ws.close_code, ws.subprotocol
+                    return ws.protocol.close_code, ws.subprotocol
             except InvalidStatus as refused:
                 return refused.response.status_code, None
 
