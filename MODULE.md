@@ -2976,14 +2976,15 @@ dashed and the 32-hex form of the id; a moved row keeps its form.
 ### A request conditional on the account — `X-Stapel-Expected-Account` (`django/jwt/expected_account.py`)
 
 A client may name the account it believes it is acting as. A request that is
-another account's, or verifiably nobody's, is refused before any view code; for
-the named account the header changes nothing. Always on, no setting.
+another account's, or verifiably nobody's, is refused before any view code. A
+view runs only for a currently valid identity of the named account. Always on,
+no setting.
 
 | | |
 |---|---|
 | Value | the `user_id` as the server gave it (the token's claim, `str(pk)` at the issuer). Comparison ignores case and surrounding space; a user model whose key is case-sensitive text keeps its case. A copy is looked up by that claim, so its primary key is the same id in every service |
 | `409 error.409.account_mismatch` | the credential or the resolved user is another account's (a guest is an account of its own), or there is no verifiable identity: no token, a bad signature, an unreadable token, a service key alone. One body for every reason |
-| Same account, token expired, revoked or refused | the answer without the header: 401, or anonymous where the view admits anonymous callers; at the issuer the usual exchange of the refresh token |
+| Same account, token expired, revoked or refused | what a view that requires authentication answers without the header (401 `error.401.unauthorized`, the usual cookie cleanup), on every view, one open to anonymous callers included; at the issuer the usual exchange of the refresh token comes first |
 | `400 error.400.expected_account_invalid` | empty, over 255 characters, more than one value, or not an id of the user model (a UUID without dashes, a leading zero) |
 | WebSocket | the header or the `expected_account` query parameter; close `4409` where HTTP answers 409, `4400` where it answers 400, `4401` for a refused token of the same account; after the origin gate (`4403`). As with `4401`, the close precedes accept, so a browser may report only a failed connection |
 | Capability | `capabilities.expected_account` in `GET <prefix>api/version/`, per service: `true` when `JWTAuthMiddleware` is installed. In code: `expected_account_enforced()` |
@@ -2993,14 +2994,14 @@ the named account the header changes nothing. Always on, no setting.
 `authentication_classes = []` alike. It first compares the account the
 presented tokens claim, before validating, exchanging or syncing anything: a
 request for another account reads no store and creates or updates no copy. Then
-it compares the user the usual steps resolved; when they resolved nobody, a
-signed token of the named account, expired or revoked, lets the usual answer
-through. A session of another account beside such a token is a mismatch.
-`JWTCookieAuthentication` applies the same rule on a host without the
-middleware.
-
-A view open to anonymous callers therefore runs, as anonymous, for an expired
-token of the named account, exactly as without the header.
+it compares the user the usual steps resolved. When they resolved nobody and
+the request carries a signed token of the named account, expired or revoked, a
+DRF view that authenticates with `JWTCookieAuthentication` answers for itself
+(the class raises `NotAuthenticated` where it would let the view go on without
+a user), and `process_view` answers for every other view. A subclass of the
+middleware that overrides `process_view` calls `super()`. A session of another
+account beside such a token is a mismatch. `JWTCookieAuthentication` applies
+the same rule on a host without the middleware.
 
 Not covered: a request answered by a middleware placed before
 `JWTAuthMiddleware`; a request whose user a view or a host's own authenticator

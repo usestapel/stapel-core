@@ -6,7 +6,7 @@ from django.contrib.auth.models import Group
 from django.http import JsonResponse
 from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
-from rest_framework.authentication import SessionAuthentication
+from rest_framework.authentication import BaseAuthentication, SessionAuthentication
 from rest_framework.permissions import AllowAny, BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import BaseThrottle
@@ -65,6 +65,44 @@ class WithSession(Write):
     authentication_classes = [JWTCookieAuthentication, SessionAuthentication]
 
 
+class OpenWithSession(WithSession):
+    permission_classes = [AllowAny]
+
+
+class SessionFirst(Open):
+    authentication_classes = [SessionAuthentication, JWTCookieAuthentication]
+
+
+class AuthenticatesLate(Open):
+    """Runs without having asked who the user is."""
+
+    def perform_authentication(self, request):
+        pass
+
+
+class ChoosesAuthenticators(Open):
+    def get_authenticators(self):
+        return []
+
+
+class Lenient(JWTCookieAuthentication):
+    def authenticate(self, request):
+        return None
+
+
+class OpenLenient(Open):
+    authentication_classes = [Lenient]
+
+
+class HostAuthentication(BaseAuthentication):
+    def authenticate(self, request):
+        return None
+
+
+class HostFirst(Open):
+    authentication_classes = [HostAuthentication, JWTCookieAuthentication]
+
+
 @csrf_exempt
 def plain(request):
     return JsonResponse(_act("view", request.user))
@@ -76,6 +114,13 @@ urlpatterns = [
     path("api/spied", Spied.as_view()),
     path("api/no-authentication", NoAuthentication.as_view()),
     path("api/with-session", WithSession.as_view()),
+    path("api/open-with-session", OpenWithSession.as_view()),
+    path("api/session-first", SessionFirst.as_view()),
+    path("api/late", AuthenticatesLate.as_view()),
+    path("api/chooses", ChoosesAuthenticators.as_view()),
+    path("api/lenient", OpenLenient.as_view()),
+    path("api/host-first", HostFirst.as_view()),
+    path("api/set-in-the-route", Open.as_view(authentication_classes=[])),
     path("api/plain", plain),
     path("admin/plain", plain),
     # Paths the JWT middleware leaves to the view.

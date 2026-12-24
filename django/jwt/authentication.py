@@ -314,7 +314,7 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
         return self._authenticate_expected(request, expected)
 
     def _authenticate_expected(self, request, expected: str):
-        from rest_framework.exceptions import AuthenticationFailed
+        from rest_framework.exceptions import AuthenticationFailed, NotAuthenticated
 
         from . import expected_account as rule
 
@@ -326,16 +326,20 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
         try:
             result = self._authenticate(request)
         except AuthenticationFailed:
-            if confirmed or rule.request_is_of(http, expected):
-                raise
-            raise rule.account_mismatch()
-        if result is None:
-            same = confirmed or rule.request_is_of(http, expected)
-        else:
-            same = rule.is_account(result[0], expected)
-        if not same:
-            raise rule.account_mismatch()
-        return result
+            if not confirmed:
+                rule.is_current(http, expected)  # raises for another account
+            raise
+        if result is not None:
+            if not rule.is_account(result[0], expected):
+                raise rule.account_mismatch()
+            return result
+        if not confirmed:
+            rule.is_current(http, expected)
+        if rule.session_answers(request, self, expected):
+            return None
+        # What the permission of a protected view raises; an open view would
+        # run without a user.
+        raise NotAuthenticated()
 
     def _authenticate(self, request):
         """

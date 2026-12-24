@@ -53,7 +53,7 @@ ENTRY_POINTS = {
     ("django/jwt/session.py", "EmailAuthBackend.get_user"): GUARD,
     ("django/jwt/backends.py", "JWTAuthBackend.get_user"): GUARD,
     ("django/jwt/middleware.py", "JWTAuthMiddleware.process_request"): GUARD,
-    ("django/jwt/expected_account.py", "request_is_of"): GUARD,
+    ("django/jwt/expected_account.py", "_token_is_current"): GUARD,
     ("django/jwt/utils.py", "get_or_create_user_from_jwt"): VIA_RESOLVER,
     ("django/jwt/utils.py", "resolve_jwt_user"): VIA_RESOLVER,
     ("django/jwt/middleware.py", "JWTAuthMiddleware._authenticate"): VIA_RESOLVER,

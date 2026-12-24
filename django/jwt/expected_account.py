@@ -3,9 +3,10 @@
 The client names that account in ``X-Stapel-Expected-Account``. The request is
 refused with 409 ``error.409.account_mismatch`` before any view code runs when
 it would be served as another account, or when nothing it carries verifiably
-names an account. When it carries a token or a session of the named account,
-the header changes nothing: an expired, revoked or refused token gets the
-answer it gets without the header. Without the header nothing here applies.
+names an account. A view runs only for a currently valid identity of the named
+account: when the token is that account's but is expired, revoked or refused,
+every view, one open to anonymous callers included, gives the answer of a view
+that requires authentication. Without the header nothing here applies.
 
 The value is the ``user_id`` as the server gave it: the token's claim, which is
 ``str(pk)`` of the user at the issuer. A service with copies looks its row up by
@@ -20,15 +21,20 @@ Where it is decided:
   request, DRF or not. The tokens a request carries are compared first by the
   account they claim, before they are validated, exchanged or synced to a user
   row: a request for another account reads no store and writes nothing. What
-  the usual authentication then resolved is compared again.
-* :class:`~stapel_core.django.jwt.authentication.JWTCookieAuthentication`, for
-  a host without that middleware.
+  the usual authentication then resolved is compared again. When it resolved
+  nobody, ``process_view`` answers for every view that does not authenticate
+  with the class below.
+* :class:`~stapel_core.django.jwt.authentication.JWTCookieAuthentication`: a
+  DRF view that would go on without a user is answered 401 from here, so a view
+  that requires authentication answers as it always does. On a host without the
+  middleware it also compares the account.
 * :class:`~stapel_core.django.jwt.channels.JWTAuthMiddleware`, for a WebSocket
   handshake (the header, or the ``expected_account`` query parameter).
 """
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Optional
 
 from rest_framework.exceptions import APIException
@@ -51,6 +57,9 @@ EXPECTED_ACCOUNT_CAPABILITY = "expected_account"
 
 #: Set on the Django request once the middleware has let it through.
 _CONFIRMED_ATTR = "_stapel_expected_account"
+
+#: Set beside it when the credential is that account's but admits nobody.
+_NOT_CURRENT_ATTR = "_stapel_expected_account_not_current"
 
 #: Visible ASCII without a comma: repeated headers arrive joined by commas.
 _WELL_FORMED = re.compile(r"[!-+\--~]{1,255}")
@@ -161,34 +170,53 @@ def is_account(user, expected: str) -> bool:
     return bool(getattr(user, "is_authenticated", False)) and str(user.pk) == expected
 
 
-def request_is_of(request, expected: str, *, tokens_processed: bool = True) -> bool:
-    """Is *request*, once authenticated in the usual way, one of *expected*?
+def _token_is_current(token: str, expected: str) -> bool:
+    """Would *token* authenticate *expected* now? For the paths where nobody
+    has asked yet; reads the user row and does not write it."""
+    from django.contrib.auth import get_user_model
 
-    The user it resolved decides. When it resolved nobody, a signed token of
-    the account is enough, and the request gets the usual answer.
+    from .guard import account_refusal
+    from .provider import jwt_provider
+    from .utils import _create_users_from_token
+
+    claims = jwt_provider.validate_token(token)
+    if not claims or _account_id(claims.get("user_id")) != expected:
+        return False
+    row = get_user_model()._base_manager.filter(pk=expected).first()
+    if row is None and not _create_users_from_token():
+        return False
+    return account_refusal(claims=claims, user=row) is None
+
+
+def is_current(request, expected: str, *, tokens_processed: bool = True) -> bool:
+    """Is *request*, once authenticated in the usual way, made by *expected*
+    with a currently valid identity?
+
+    ``False`` when it resolved nobody but carries a signed token of the
+    account; raises the mismatch when it is another account's or nobody's.
     ``tokens_processed`` is false on the paths the JWT middleware leaves to
     the view: there a valid token names the account, before the session does.
     """
     from django.utils.functional import SimpleLazyObject
 
-    from .guard import _session_uid, account_refusal
-    from .provider import jwt_provider
+    from .guard import _session_uid
 
     access, refresh = _presented_tokens(request)
-    if not tokens_processed and access:
-        claims = jwt_provider.validate_token(access)
-        if claims and account_refusal(claims=claims) is None:
-            return _account_id(claims.get("user_id")) == expected
+    if not tokens_processed and access and _token_is_current(access, expected):
+        return True
 
     user = getattr(request, "user", None)
     if type(user) is SimpleLazyObject:
         # Another account's session is not resolved: no row is read for it.
         uid = _session_uid(request)
         if uid is not None and str(uid) != expected:
-            return False
+            raise account_mismatch()
     if getattr(user, "is_authenticated", False):
-        return is_account(user, expected)
-    return tokens_were_issued_to(expected, access, refresh)
+        if is_account(user, expected):
+            return True
+    elif tokens_were_issued_to(expected, access, refresh):
+        return False
+    raise account_mismatch()
 
 
 def confirm(request, expected: str) -> None:
@@ -197,6 +225,96 @@ def confirm(request, expected: str) -> None:
 
 def is_confirmed(request, expected: str) -> bool:
     return getattr(request, _CONFIRMED_ATTR, None) == expected
+
+
+def mark_not_current(request) -> None:
+    setattr(request, _NOT_CURRENT_ATTR, True)
+
+
+def is_marked_not_current(request) -> bool:
+    return getattr(request, _NOT_CURRENT_ATTR, False)
+
+
+def _reads_the_session(authenticator_class) -> bool:
+    from rest_framework.authentication import SessionAuthentication
+
+    return (
+        isinstance(authenticator_class, type)
+        and issubclass(authenticator_class, SessionAuthentication)
+        and authenticator_class.authenticate is SessionAuthentication.authenticate
+    )
+
+
+def session_answers(request, authenticator, expected: str) -> bool:
+    """Will an authenticator after *authenticator* on this DRF request admit
+    *expected* by the Django session?"""
+    chain = list(getattr(request, "authenticators", None) or ())
+    later = chain[chain.index(authenticator) + 1:] if authenticator in chain else []
+    user = getattr(getattr(request, "_request", request), "user", None)
+    return (
+        any(_reads_the_session(type(other)) for other in later)
+        and is_account(user, expected)
+        and user.is_active
+    )
+
+
+def authenticator_answers(view_func) -> bool:
+    """Is *view_func* a DRF view on which ``JWTCookieAuthentication`` is sure
+    to be asked before the view runs? Any doubt is a no."""
+    from rest_framework.views import APIView
+
+    from .authentication import JWTCookieAuthentication
+
+    view = getattr(view_func, "cls", None)
+    if not (isinstance(view, type) and issubclass(view, APIView)):
+        return False
+    if (
+        view.get_authenticators is not APIView.get_authenticators
+        or view.perform_authentication is not APIView.perform_authentication
+    ):
+        return False
+    initkwargs = getattr(view_func, "initkwargs", None) or {}
+    for entry in initkwargs.get("authentication_classes", view.authentication_classes):
+        if isinstance(entry, type) and issubclass(entry, JWTCookieAuthentication):
+            return entry.authenticate is JWTCookieAuthentication.authenticate
+        if not _reads_the_session(entry):
+            return False
+    return False
+
+
+@lru_cache(maxsize=None)
+def _protected_view():
+    from rest_framework.exceptions import NotAuthenticated
+    from rest_framework.permissions import IsAuthenticated
+    from rest_framework.views import APIView
+
+    from .authentication import JWTCookieAuthentication
+
+    class Protected(APIView):
+        authentication_classes = [JWTCookieAuthentication]
+        permission_classes = [IsAuthenticated]
+        throttle_classes = []
+        schema = None
+
+        def initial(self, request, *args, **kwargs):
+            super().initial(request, *args, **kwargs)
+            raise NotAuthenticated()
+
+        @property
+        def default_response_headers(self):
+            # The methods of the view that was asked for are not known here.
+            headers = super().default_response_headers
+            headers.pop("Allow", None)
+            return headers
+
+    return Protected.as_view()
+
+
+def protected_view_response(request):
+    """What a view requiring authentication answers to *request*, made by such
+    a view, so that the key, the body and the host's exception handler are the
+    usual ones."""
+    return _protected_view()(request)
 
 
 def without_cookie_cleanup(request) -> None:

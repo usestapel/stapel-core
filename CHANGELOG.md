@@ -12,8 +12,10 @@ Minor.
   account's credential, or no verifiable one, is refused with 409
   `error.409.account_mismatch` before any view code, permission or throttle
   runs, and no user copy is created or updated. The answer is the same for
-  every reason. For the named account the header changes nothing: an expired,
-  revoked or refused token gets the answer it gets without the header. An empty
+  every reason. A view runs only for a currently valid identity of the named
+  account: for its expired, revoked or refused token every view, one open to
+  anonymous callers included, gives the answer of a view that requires
+  authentication (401 `error.401.unauthorized`). An empty
   value, more than one, or one that is not an account id is 400
   `error.400.expected_account_invalid`. All methods, DRF and plain Django
   views. Without the header nothing changes. The check has no setting.
@@ -43,7 +45,8 @@ Minor.
   that reports `capabilities.expected_account`. Not on sign-in, token refresh
   or "who am I" calls. The value is the `user_id` as the server gave it.
 - **401** means what it always did: refresh the token and repeat the request
-  with the same header.
+  with the same header. With the header it also comes from views open to
+  anonymous callers.
 - **409 `error.409.account_mismatch`:** ask who is signed in, without the
   header (refreshing the token if that call answers 401). Repeat the request
   only if it is the same account; otherwise drop the queued write or hand it to
@@ -69,8 +72,14 @@ Minor.
   handshake. On paths the JWT middleware skips (`/login/`, `/docs/` and the
   like) a plain Django view reads the session user, while a token, if present,
   is what is compared.
-- A view open to anonymous callers runs as anonymous for an expired token of
-  the named account, as it does without the header.
+- The 401 made for a view that does not authenticate with
+  `JWTCookieAuthentication` is the standard one: it has no `Allow` header and
+  does not use that view's own renderers or status (a view with
+  `SessionAuthentication` alone answers 403 without the header).
+- A service that exchanges the refresh cookie in passing answers the first
+  request to a `JWTCookieAuthentication` view with 401 and the new access
+  cookie, as without the header; the repeated request is served. Other views
+  are served at once.
 - An expired token of the named account beside a Django session of another one
   is 409, also for a view that would not read the session.
 - The header and its two answers are not in the OpenAPI schema.

@@ -109,7 +109,7 @@ class JWTAuthMiddleware(MiddlewareMixin):
         5. If invalid, try refresh (if allowed)
 
         A request with ``X-Stapel-Expected-Account`` is refused when it is
-        another account's or nobody's.
+        another account's or nobody's; see also :meth:`process_view`.
         """
         guard_session_user(request)
 
@@ -126,7 +126,9 @@ class JWTAuthMiddleware(MiddlewareMixin):
 
     def _process_expected(self, request, expected: str):
         """:meth:`_process_tokens` for a request that names its account
-        (see :mod:`.expected_account`). Raises when it is not that account's."""
+        (see :mod:`.expected_account`). Raises when it is not that account's;
+        a credential that is, but admits nobody, is left to
+        :meth:`process_view`."""
         from . import expected_account as rule
 
         use_tokens = not self._session_admin_path(request.path)
@@ -138,14 +140,28 @@ class JWTAuthMiddleware(MiddlewareMixin):
         if response is not None:
             return response
 
-        if not rule.request_is_of(
-            request, expected,
-            tokens_processed=not (use_tokens and self._should_skip(request.path)),
-        ):
+        try:
+            current = rule.is_current(
+                request, expected,
+                tokens_processed=not (use_tokens and self._should_skip(request.path)),
+            )
+        except rule.ExpectedAccountRefused:
             rule.without_cookie_cleanup(request)
-            raise rule.account_mismatch()
+            raise
         rule.confirm(request, expected)
+        if not current:
+            rule.mark_not_current(request)
         return None
+
+    def process_view(self, request, view_func, view_args, view_kwargs):
+        """A request that names its account and resolved nobody does not reach
+        a view that would run without a user. A DRF view that authenticates
+        with ``JWTCookieAuthentication`` gives its own answer."""
+        from . import expected_account as rule
+
+        if not rule.is_marked_not_current(request) or rule.authenticator_answers(view_func):
+            return None
+        return rule.protected_view_response(request)
 
     def _process_tokens(self, request):
         """Steps 1-5 of :meth:`process_request`."""

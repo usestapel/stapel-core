@@ -70,7 +70,7 @@ CLASSIFIED = {
     ("django/jwt/delegation.py", "admit", "validate_delegated_token"): (1, ADMITS),
     ("django/jwt/delegation.py", "is_delegated_token", "decode_token"): (1, UNVERIFIED),
     ("django/jwt/expected_account.py", "tokens_claim", "decode_token"): (1, UNVERIFIED),
-    ("django/jwt/expected_account.py", "request_is_of", "validate_token"): (1, ACCESS_ONLY),
+    ("django/jwt/expected_account.py", "_token_is_current", "validate_token"): (1, ACCESS_ONLY),
     ("django/jwt/expected_account.py", "tokens_were_issued_to", "decode_token"): (1, COMPARED),
     ("django/jwt/middleware.py", "JWTAuthMiddleware._authenticate", "validate_token"): (2, ACCESS_ONLY),
     ("django/jwt/backends.py", "JWTAuthBackend.authenticate", "validate_token"): (1, ACCESS_ONLY),
