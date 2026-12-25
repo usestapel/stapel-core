@@ -5,7 +5,7 @@ import pytest
 from django.db import connection, transaction
 from django.utils import timezone
 
-from stapel_core.bus.base import BusBackend
+from stapel_core.bus.base import BrokerUnavailable, BusBackend
 from stapel_core.bus.event import Event
 from stapel_core.django.outbox import relay
 from stapel_core.django.outbox.models import OutboxEvent
@@ -17,6 +17,8 @@ class Broker(BusBackend):
     def __init__(self, *, down: bool = False, refuses=()) -> None:
         self.down = down
         self.refuses = set(refuses)
+        self.error = BrokerUnavailable
+        self.silent: set[str] = set()
         self.sent: list[str] = []
         self.tried = 0
         self.savepoints: list[int] = []
@@ -25,6 +27,8 @@ class Broker(BusBackend):
         self.tried += 1
         self.savepoints.append(len(connection.savepoint_ids))
         if self.down:
+            raise self.error("no answer")
+        if topic in self.silent:
             raise TimeoutError("no answer")
         if topic in self.refuses:
             raise ValueError("message refused")
@@ -34,7 +38,7 @@ class Broker(BusBackend):
         raise NotImplementedError
 
     def broker_unavailable(self, exc):
-        return isinstance(exc, TimeoutError)
+        return isinstance(exc, (TimeoutError, BrokerUnavailable))
 
 
 @pytest.fixture
@@ -206,12 +210,15 @@ def numbered(broker, monkeypatch):
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("error,tried", [(BrokerUnavailable, 1), (TimeoutError, 2)])
 @pytest.mark.parametrize("first_chance", [True, False])
-def test_one_relay_keeps_the_order_through_an_outage(broker, numbered, first_chance):
+def test_one_relay_keeps_the_order_through_an_outage(
+    broker, numbered, first_chance, error, tried
+):
     """Whether or not each event was tried once right after its commit."""
     from datetime import timedelta
 
-    broker.down = True
+    broker.down, broker.error = True, error
     for n in range(8):
         row = OutboxEvent.objects.create(topic="t", event_json=Event(
             event_type="t", service="s", payload={"n": n}, key="k").to_json())
@@ -220,10 +227,54 @@ def test_one_relay_keeps_the_order_through_an_outage(broker, numbered, first_cha
     # The backoff of the first attempts is over; the outage is not.
     OutboxEvent.objects.update(next_attempt_at=timezone.now() - timedelta(seconds=1))
     for _ in range(4):
-        assert relay.dispatch_pending() == (0, 1)
+        assert relay.dispatch_pending() == (0, tried)
+    assert _attempts() == [4 * (n < tried) + first_chance for n in range(8)]
     broker.down = False
     assert relay.dispatch_pending() == (8, 0)
     assert numbered == list(range(8))
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("limit", [100, 1])
+def test_an_event_that_alone_times_out_holds_nothing_back(broker, limit):
+    from datetime import timedelta
+
+    broker.silent = {"bad"}
+    bad, *_ = _rows("bad", *["good"] * 5)
+    delivered, failed = relay.dispatch_pending(limit=limit)
+    assert (delivered, failed) == ((5, 1) if limit == 100 else (1, 1))
+    bad.refresh_from_db()
+    assert bad.attempts == 1 and bad.next_attempt_at > timezone.now() + timedelta(seconds=1)
+    for _ in range(4):
+        relay.dispatch_pending(limit=limit)
+    assert broker.sent == ["good"] * 5
+
+    # Alone, it keeps backing off, and parks by the ordinary rule.
+    OutboxEvent.objects.filter(pk=bad.pk).update(
+        attempts=18, first_failed_at=timezone.now() - timedelta(days=8),
+        next_attempt_at=timezone.now(),
+    )
+    assert relay.dispatch_pending() == (0, 1)
+    assert relay.dispatch_pending() == (0, 0)
+    OutboxEvent.objects.filter(pk=bad.pk).update(next_attempt_at=timezone.now())
+    assert relay.dispatch_pending() == (0, 1)
+    bad.refresh_from_db()
+    assert bad.parked_at and bad.attempts == 20
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_row_tried_as_evidence_is_tried_once_per_pass(broker):
+    broker.silent, broker.refuses = {"bad"}, {"refused"}
+    _rows("bad", "refused", "good", "bad", "good")
+    assert relay.dispatch_pending() == (2, 3)
+    assert _attempts() == [1, 1, 0, 1, 0]
+    assert broker.tried == 5
+
+    OutboxEvent.objects.all().delete()
+    broker.tried = 0
+    _rows("bad", "bad", "good")
+    assert relay.dispatch_pending() == (0, 2)
+    assert _attempts() == [1, 1, 0] and broker.tried == 2
 
 
 @pytest.mark.django_db(transaction=True)

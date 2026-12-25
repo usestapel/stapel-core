@@ -17,7 +17,11 @@ DEFAULT_FLUSH_TIMEOUT = 5.0
 
 
 class BrokerUnavailable(ConnectionError):
-    """Refused without asking the broker: a connect has just failed."""
+    """There is no connection to the broker: this says nothing about the event."""
+
+
+class BrokerConnectTimeout(BrokerUnavailable, TimeoutError):
+    """The connection was not established in time."""
 
 
 class BusBackend(ABC):
@@ -70,6 +74,15 @@ class BusBackend(ABC):
         The default, ``False``, makes the relay try every row.
         """
         return False
+
+    def certainly_unavailable(self, exc: BaseException) -> bool:
+        """Is that answer beyond doubt, or can it be about this event alone?
+
+        Asked only after :meth:`broker_unavailable` said ``True``. A timeout on
+        a working connection is in doubt, and the relay then tries one more
+        event of this backend before it believes in an outage.
+        """
+        return isinstance(exc, BrokerUnavailable)
 
     def confirm(self, event_id: str, report: "DeliveryReport", timeout: float) -> int:
         """Wait up to *timeout* seconds for what happened to one event.

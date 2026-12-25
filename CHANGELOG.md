@@ -52,6 +52,12 @@ name. No migration, no new required setting.
   reached counts the attempt and stays due instead of backing off, so one relay
   keeps the order through an outage. Parking is unchanged. A refused message
   backs off as before.
+- A timeout on a working NATS or Redis connection can be the broker's fault or
+  the event's own. The pass then tries the next due row of the same broker: if
+  that one is taken, the first backs off as before and the pass goes on; if it
+  fails too, both stay due and the rest wait. During an outage this costs at most
+  one more timeout per broker and pass. `BusBackend.certainly_unavailable(exc)`
+  tells a backend's certain answers (no connection; Kafka asks the cluster).
 - The relay waits for the confirmation of every row, not once per batch. NATS and
   Redis Streams acknowledge inside the publish and pay nothing for it. On Kafka
   one relay sends fewer rows per second, on a mock broker with a round trip of
@@ -85,8 +91,8 @@ name. No migration, no new required setting.
 - Redis Streams and Kafka do not read the new settings. Kafka is bounded by
   `STAPEL_BUS_FLUSH_TIMEOUT`; for Redis put `socket_connect_timeout` and
   `socket_timeout` into the query of `STAPEL_REDIS_BUS_URL`.
-- NATS and Redis: an event that alone keeps timing out counts as an unreachable
-  broker, and holds back the later events of that broker until it is parked.
+- NATS and Redis: two events next to each other that both keep timing out look
+  like an outage and hold back the later events of that broker.
 - While a broker is away, a backlog can hold rows that no pass has reached yet;
   after `OUTBOX_STALLED_MINUTES` they are reported by `stapel_outbox.W004` and
   `checks.outbox` although a relay runs.

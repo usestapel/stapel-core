@@ -18,6 +18,8 @@ MAX_BACKOFF_SECONDS = 300
 #: Once a backend has let a row wait the whole flush timeout in a pass, its
 #: later rows wait this share of it.
 LATER_WAIT = 0.1
+#: Rows looked at to find one that shows whether a broker answers.
+PROBE_CANDIDATES = 10
 
 
 def _backoff(attempts: int) -> timedelta:
@@ -174,10 +176,12 @@ def dispatch_one(pk) -> bool:
     return False
 
 
+def _undelivered():
+    return OutboxEvent.objects.filter(dispatched_at__isnull=True, parked_at__isnull=True)
+
+
 def _due(now):
-    return OutboxEvent.objects.filter(
-        dispatched_at__isnull=True, parked_at__isnull=True, next_attempt_at__lte=now
-    ).order_by("created_at", "pk")
+    return _undelivered().filter(next_attempt_at__lte=now).order_by("created_at", "pk")
 
 
 def _lock_due(pk, now) -> OutboxEvent | None:
@@ -257,6 +261,45 @@ def _unreachable_carrier(topic: str, failure: Exception):
     return None
 
 
+def _of_carrier(rows, carrier):
+    topics = rows.order_by().values_list("topic", flat=True).distinct()
+    return rows.filter(topic__in=[t for t in topics if _carrier(t) is carrier])
+
+
+def _back_off(pk) -> None:
+    """Give a failed row that stayed due the backoff of its attempts."""
+    row = _undelivered().filter(pk=pk).first()
+    if row is not None:
+        _undelivered().filter(pk=pk, attempts=row.attempts).update(
+            next_attempt_at=timezone.now() + _backoff(row.attempts)
+        )
+
+
+def _probe(pk, carrier, now) -> tuple[bool, int, int]:
+    """After a failure in doubt: is *carrier*'s broker away, or is it row *pk*?
+
+    Sends the next due row of the same backend. If the broker takes it, the
+    fault is the first row's own and that row backs off; if it fails the same
+    way, both stay due in their order. Returns ``(away, delivered, failed)``.
+    """
+    failed = 0
+    others = _of_carrier(_due(now), carrier).values_list("pk", flat=True)
+    for other in list(others[:PROBE_CANDIDATES]):
+        attempt = _dispatch_due(other, now)
+        if attempt is None:
+            continue
+        if attempt.failure is None:
+            _back_off(pk)
+            return False, 1, failed
+        failed += 1
+        if attempt.unreachable is not None:
+            return True, 0, failed
+        # Refused for a reason of its own, which shows nothing: the next one.
+    if not _of_carrier(_undelivered().exclude(pk=pk), carrier).exists():
+        _back_off(pk)  # nothing waits behind it, so there is no order to keep
+    return True, 0, failed
+
+
 def dispatch_pending(limit: int = 100) -> tuple[int, int]:
     """Try up to *limit* due undispatched rows. Returns (delivered, failed).
 
@@ -264,7 +307,9 @@ def dispatch_pending(limit: int = 100) -> tuple[int, int]:
     broker holds one row and not the batch. When a row fails because its broker
     cannot be reached, the other rows of that broker are left untouched for the
     next pass, which begins with the failed row again: the order is kept. Rows
-    carried by another broker, or in-process, are still sent.
+    carried by another broker, or in-process, are still sent. A failure that can
+    also be the event's own is checked with the next row of the same broker,
+    which may be one more than *limit*.
     """
     from stapel_core.bus.router import flush_timeout
 
@@ -276,6 +321,8 @@ def dispatch_pending(limit: int = 100) -> tuple[int, int]:
         batch = _due(now).exclude(topic__in=left).values_list("pk", "topic")
         unreachable = None
         for pk, topic in list(batch[: limit - delivered - failed]):
+            if delivered + failed >= limit:
+                break
             carrier = _carrier(topic)
             short = any(carrier is backend for backend in waited)
             attempt = _dispatch_due(pk, now, flush_timeout() * LATER_WAIT if short else None)
@@ -287,7 +334,13 @@ def dispatch_pending(limit: int = 100) -> tuple[int, int]:
             failed += 1
             unreachable = attempt.unreachable
             if unreachable is not None:
-                break
+                if unreachable.certainly_unavailable(attempt.failure):
+                    break
+                away, sent, refused = _probe(pk, unreachable, now)
+                delivered, failed = delivered + sent, failed + refused
+                if away:
+                    break
+                unreachable = None
             if isinstance(attempt.failure, DeliveryNotConfirmed) and not short:
                 waited.append(carrier)
         if unreachable is None:

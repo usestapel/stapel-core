@@ -159,6 +159,10 @@ class KafkaBus(BusBackend):
             )
         return self._cluster_silent
 
+    def certainly_unavailable(self, exc: BaseException) -> bool:
+        """The cluster itself has been asked."""
+        return True
+
     def confirm(self, event_id: str, report, timeout: float) -> int:
         """Wait for this event's delivery report, not for the whole queue.
 

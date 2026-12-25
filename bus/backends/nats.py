@@ -46,7 +46,12 @@ import threading
 import time
 from typing import Callable
 
-from ..base import DEFAULT_FLUSH_TIMEOUT, BrokerUnavailable, BusBackend
+from ..base import (
+    DEFAULT_FLUSH_TIMEOUT,
+    BrokerConnectTimeout,
+    BrokerUnavailable,
+    BusBackend,
+)
 from ...net.nats_log import ConnectionLog, is_transient
 from ..event import Event
 from ..liveness import ConsumerLiveness
@@ -409,7 +414,9 @@ class NatsJetStreamBus(BusBackend):
             try:
                 self._run(_open(), timeout + CALL_GRACE)
             except TimeoutError as exc:
-                raise TimeoutError(f"no NATS connection within {timeout:g}s") from exc
+                raise BrokerConnectTimeout(
+                    f"no NATS connection within {timeout:g}s"
+                ) from exc
         except Exception as exc:
             window = NatsBusConfig.connect_retry_seconds()
             self._retry_at = time.monotonic() + window if window else None
