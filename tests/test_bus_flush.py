@@ -225,9 +225,8 @@ def test_row_is_marked_dispatched_once_the_broker_acks(queueing_bus):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_dispatch_pending_confirms_the_whole_batch_before_marking_it(queueing_bus):
-    """One flush per sweep, not one per row — and nothing is marked until it
-    comes back clean."""
+def test_dispatch_pending_confirms_every_row_before_marking_it(queueing_bus):
+    """One flush per row, inside the transaction that marks it."""
     for i in range(3):
         OutboxEvent.objects.create(
             topic="user.created",
@@ -238,7 +237,7 @@ def test_dispatch_pending_confirms_the_whole_batch_before_marking_it(queueing_bu
 
     delivered, failed = relay.dispatch_pending()
     assert (delivered, failed) == (3, 0)
-    assert len(queueing_bus.flushes) == 1
+    assert len(queueing_bus.flushes) == 3
     assert OutboxEvent.objects.filter(dispatched_at__isnull=True).count() == 0
 
 

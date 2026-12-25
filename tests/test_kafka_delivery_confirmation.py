@@ -61,12 +61,16 @@ class FakeProducer:
         self.queue: list[tuple[_Msg, object]] = []
         self.reports: list[tuple[str, str | None]] = []
         self.flushes = 0
+        self.reachable = True
 
     def produce(self, topic, key=None, value=None, callback=None):
         self.queue.append((_Msg(topic, key), callback))
 
     def poll(self, timeout=0):
         return 0
+
+    def list_topics(self, timeout=None):
+        return types.SimpleNamespace(brokers={1: "b"} if self.reachable else {})
 
     def _error_for(self, key: str):
         if self.fail_times is not None:
@@ -185,6 +189,20 @@ def test_batch_confirms_only_the_delivered_event(kafka_bus):
     bad_row.refresh_from_db()
     assert good_row.dispatched_at is not None
     assert bad_row.dispatched_at is None and bad_row.attempts == 1
+
+
+@pytest.mark.django_db
+def test_a_silent_partition_does_not_stop_the_pass_a_silent_cluster_does(kafka_bus):
+    events = [_event("review.stuck"), _event("review.stuck"), _event("review.good")]
+    rows = [_row(event) for event in events]
+    kafka_bus._producer = FakeProducer({e.event_id: "hold" for e in events})
+    kafka_bus._producer.reachable = False
+    assert relay.dispatch_pending() == (0, 1)
+
+    kafka_bus._producer = FakeProducer({e.event_id: "hold" for e in events[:2]})
+    OutboxEvent.objects.update(next_attempt_at=rows[0].created_at)
+    assert relay.dispatch_pending() == (1, 2)
+    assert [r.attempts for r in OutboxEvent.objects.order_by("pk")] == [2, 1, 0]
 
 
 @pytest.mark.django_db

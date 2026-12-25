@@ -377,6 +377,20 @@ def _park_unprocessable(event, handler, exc, *, reason: str = "unprocessable") -
     record_parked(event.event_type, event, reason=reason)
 
 
+def _task_goes_by_bus(event_type: str) -> bool:
+    return (
+        event_type.startswith("task.")
+        and comm_setting("TASK_DISPATCH", "action") == "bus"
+    )
+
+
+def goes_by_bus(event_type: str) -> bool:
+    """Whether :func:`deliver` hands *event_type* to :mod:`stapel_core.bus`."""
+    return _task_goes_by_bus(event_type) or comm_setting(
+        "ACTION_TRANSPORT", "inprocess"
+    ) in ("bus", "memory")
+
+
 def deliver(event: Event) -> None:
     """Deliver *event* over the configured transport. Raises on failure so
     the outbox can retry.
@@ -388,10 +402,7 @@ def deliver(event: Event) -> None:
     first-chance on_commit dispatch and the outbox relay funnel through
     here, so the routing holds on retries too.
     """
-    if (
-        event.event_type.startswith("task.")
-        and comm_setting("TASK_DISPATCH", "action") == "bus"
-    ):
+    if _task_goes_by_bus(event.event_type):
         from ..bus import publish
 
         publish(event.event_type, event)
