@@ -1,5 +1,66 @@
 # Changelog
 
+## [Unreleased] - 0.109.3
+
+### Upgrade
+
+No migration, no new required setting. **With `STAPEL_JWT_COOKIE_CSRF` off (the
+default) only points 1 and 4 concern you; every response stays the same.**
+
+1. New check `stapel_core.jwt.W005` (Warning): this service accepts or issues
+   JWT cookies and `STAPEL_JWT_COOKIE_CSRF` is off. Set it to `True` after
+   reading points 2 and 3, or keep it off on purpose with
+   `SILENCED_SYSTEM_CHECKS = ["stapel_core.jwt.W005"]`. It never stops a
+   process; `manage.py check --fail-level WARNING` does fail on it.
+2. With the check on, a request authenticated by way of the refresh cookie
+   follows the same origin rule as one authenticated by the access cookie: a
+   method other than GET, HEAD, OPTIONS or TRACE needs
+   `X-Requested-With: XMLHttpRequest`, or an `Origin` (or `Referer`) of this
+   host or of `CSRF_TRUSTED_ORIGINS`, else the answer is 403. Browsers send
+   `Origin` by themselves. HTTP clients in tests that write with cookies and
+   without `Origin` (request contexts of browser automation tools) get 403 and
+   must send `Origin` or `X-Requested-With`; so must server-side code that
+   forwards a user's cookies. A view that authenticates with
+   `JWTCookieAuthentication` alone answered such a request 401, or served it
+   without a user where it is open to anonymous callers; it answers 403 now.
+3. With the check on, a client that sends both a bearer header and a JWT access
+   cookie is authenticated by the cookie, also when the two name different
+   users, and without `Origin`, `Referer` or `X-Requested-With` its writes get
+   403. This is unchanged. Send one of the headers, or no cookie. A bearer
+   header alone, or a valid one next to only a refresh cookie, needs no proof.
+4. An empty or whitespace-only environment variable named like a list, tuple,
+   set or dict setting (`DATA_OWNERS=`) counts as unset. Before, it was
+   `stapel_core.conf.E002` and reading the key raised `ImproperlyConfigured`. A
+   non-empty one is refused as before, and a value in the settings module wins
+   as before. Other keys are read as before: blank is the default for a boolean
+   or a number, and the empty string for a text key.
+
+### Added
+
+- `stapel_core.jwt.W005`, see Upgrade.
+- `enforce_cookie_origin(request)` in `stapel_core.django.jwt.authentication`:
+  the origin rule for every HTTP method, for an endpoint that changes state on
+  `GET`. `cookie_origin_proof_ok(request)` is the predicate without the
+  exception. `enforce_cookie_csrf(request)` still lets safe methods pass.
+- `withhold_token_cookies(request)` in `stapel_core.django.jwt.utils`: the
+  response carries no renewed access cookie. It is the public name of the
+  request attribute `_jwt_skip_cookie_update`, which keeps working.
+
+### Changed
+
+- With `STAPEL_JWT_COOKIE_CSRF` on, `JWTCookieAuthentication` applies the origin
+  rule to a user the JWT middleware signed in from the refresh cookie, and
+  `CsrfExemptAPIMiddleware` exempts a request with only that cookie from
+  Django's CSRF check only when it proves its origin.
+- With `STAPEL_JWT_COOKIE_CSRF` on, a 403 to a request that did not prove its
+  origin carries no renewed access cookie. The token is still minted, and
+  recorded by the session authority, before the view is known.
+
+### Fixed
+
+- An empty environment variable no longer fails `manage.py check` for a
+  container-shaped setting (`stapel_core.conf.E002`).
+
 ## [0.109.2] - 2026-12-25
 
 0.109.1 was tagged but never published; 0.109.2 is the same change.

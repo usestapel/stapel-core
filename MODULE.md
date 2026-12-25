@@ -2596,6 +2596,40 @@ DRF's `SessionAuthentication` accepts on its own — was blanket-exempted from
 CSRF on every mutating endpoint. It now counts both; a request with no cookie
 at all stays exempt, because there is nothing to forge.
 
+**The origin rule for cookie sessions** (`django/jwt/authentication.py`,
+switch `STAPEL_JWT_COOKIE_CSRF`, default off). A request authenticated by a JWT
+cookie proves its origin with `X-Requested-With: XMLHttpRequest`, or with an
+`Origin` (absent one, a `Referer`) of the request's own host or of
+`CSRF_TRUSTED_ORIGINS`; otherwise it is answered 403.
+
+| Function | Methods | Use |
+|---|---|---|
+| `enforce_cookie_csrf(request)` | all but GET, HEAD, OPTIONS, TRACE | raises DRF's `PermissionDenied`; for a host's own cookie authenticator |
+| `enforce_cookie_origin(request)` | every method | the same for an endpoint that changes state on `GET` (0.109.3) |
+| `cookie_csrf_proof_ok(request)`, `cookie_origin_proof_ok(request)` | as above | the predicates; a plain Django view asks them and answers 403 itself |
+
+None of the four is gated by the switch, and none looks at the credential:
+call them for a request authenticated by a cookie. The switch makes core apply
+the rule by itself (0.109.3: to both cookies):
+
+| The request is authenticated by | Where the rule applies |
+|---|---|
+| the access cookie | `JWTCookieAuthentication`; in front of a Django view or `SessionAuthentication` it is Django's own CSRF check, which `X-Requested-With` satisfies under `/api/` |
+| the refresh cookie (`JWT_REFRESH_ALLOWED`, no valid access token) | `JWTCookieAuthentication`; `CsrfExemptAPIMiddleware` exempts an `/api/` request with that cookie alone only when it proves its origin |
+| a cookie of a WebSocket handshake | the origin allowlist (`django/jwt/ws_origin.py`), whatever the switch says |
+| a bearer header | nowhere, unless an access cookie comes with it: the cookie is read first, so it is the credential |
+
+A request refused by the rule gets no renewed access cookie. The middleware has
+minted the token by then, because the view is not known yet when it
+authenticates; the token is dropped. A view of your own whose answer must not
+carry a renewed cookie calls `withhold_token_cookies(request)`
+(`django/jwt/utils.py`), the public name of the request attribute
+`_jwt_skip_cookie_update`; setting the attribute keeps working.
+
+`stapel_core.jwt.W005` (Warning, tag `stapel_jwt_cookie`) reports a service that
+accepts or issues JWT cookies while the switch is off. To keep it off on
+purpose, list the id in `SILENCED_SYSTEM_CHECKS`.
+
 **Minting from credentials happens in exactly one view.**
 `JWTCookieLoginView` (`django/jwt/login_views.py`) is the admin login form —
 its template is `admin/login.html` — and it is **staff-only, not
@@ -4726,7 +4760,9 @@ public. `"*"` is not a host name and is not classified here; a caller reading
   read as a string iterates character by character into a dozen owners named
   `a`, `u`, `t`, `h`, `,` — each of them a `str`, so every downstream type
   check passes and GDPR erasure gets certified against nonsense. The value's
-  home is the `STAPEL_<MOD>` dict in the settings module.
+  home is the `STAPEL_<MOD>` dict in the settings module. An empty or
+  whitespace-only variable (`DATA_OWNERS=`) is unset: the default applies and
+  nothing is reported.
 - **Do not read `getattr(settings, ...)` ad hoc in a stapel package** — expose
   an `AppSettings` namespace so keys, defaults and dotted-path seams stay
   discoverable.
