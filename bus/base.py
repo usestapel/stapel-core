@@ -13,6 +13,10 @@ from .event import Event
 DEFAULT_FLUSH_TIMEOUT = 5.0
 
 
+class BrokerUnavailable(ConnectionError):
+    """Refused without asking the broker: a connect has just failed."""
+
+
 class BusBackend(ABC):
     """
     Transport-agnostic message bus.
@@ -53,6 +57,16 @@ class BusBackend(ABC):
         transport that actually carries it.
         """
         return self
+
+    def broker_unavailable(self, exc: BaseException) -> bool:
+        """Does *exc*, from a publish, mean the broker cannot be reached?
+
+        ``True`` for a refused or lost connection and a timeout, ``False`` for
+        a refusal of this one message. The outbox relay then leaves the other
+        events of this backend for its next pass instead of waiting for each.
+        The default, ``False``, makes the relay try every row.
+        """
+        return False
 
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Wait up to *timeout* seconds for queued messages to be delivered.

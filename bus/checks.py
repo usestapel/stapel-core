@@ -17,6 +17,7 @@ from django.core import checks
 
 E001_MISSING_TRANSPORT_LIBRARY = "stapel_core.bus.E001"
 E002_UNKNOWN_GROUP_START = "stapel_core.bus.E002"
+W003_UNUSABLE_TIMEOUT = "stapel_core.bus.W003"
 
 #: Backend shorthand -> (module to probe for importability, pip extra name).
 #: ``memory`` and ``routing`` need no extra third-party client and are
@@ -86,9 +87,30 @@ def check_new_group_start(app_configs=None, **kwargs):
     return []
 
 
+@checks.register("stapel_bus")
+def check_timeouts(app_configs=None, **kwargs):
+    """W003 — a bus timeout that is not a usable number of seconds.
+
+    A Warning: the default is in use, and the bus works with it.
+    """
+    from ._config import SECONDS_SETTINGS, rejected_seconds
+
+    return [
+        checks.Warning(
+            f"{name}={raw!r} is not usable, {default:g} is in use.",
+            hint="Seconds as a number above 0"
+                 + (", or 0 to turn it off." if SECONDS_SETTINGS[name][1] else "."),
+            id=W003_UNUSABLE_TIMEOUT,
+        )
+        for name, raw, default in rejected_seconds()
+    ]
+
+
 __all__ = [
     "E001_MISSING_TRANSPORT_LIBRARY",
     "E002_UNKNOWN_GROUP_START",
+    "W003_UNUSABLE_TIMEOUT",
     "check_bus_backend_library",
     "check_new_group_start",
+    "check_timeouts",
 ]

@@ -133,6 +133,11 @@ class KafkaBus(BusBackend):
             return 0
         return producer.flush(timeout)
 
+    def broker_unavailable(self, exc: BaseException) -> bool:
+        """Asks the cluster: a missing or failed delivery report can also be
+        about one partition while the others accept messages."""
+        return self._producer is not None and not self._brokers_reachable(self._producer)
+
     @staticmethod
     def _delivery_callback(err, msg):
         if err:
@@ -460,14 +465,14 @@ class KafkaBus(BusBackend):
             return None
 
     @staticmethod
-    def _brokers_reachable(consumer) -> bool:
+    def _brokers_reachable(client) -> bool:
         """Is the cluster answering? A real metadata request, not a guess.
 
         This is what separates "we fell out of the group" (a restart fixes
         it) from "the brokers are gone" (a restart is pointless churn).
         """
         try:
-            metadata = consumer.list_topics(timeout=BROKER_PROBE_TIMEOUT)
+            metadata = client.list_topics(timeout=BROKER_PROBE_TIMEOUT)
             return bool(getattr(metadata, "brokers", None))
         except Exception:
             return False
