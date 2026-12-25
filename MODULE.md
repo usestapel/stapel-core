@@ -2621,6 +2621,8 @@ the rule by itself (0.109.3: to both cookies):
 A bearer header needs no proof, unless an access cookie comes with it: the
 cookie is read first, so it is the credential. A view that reads the refresh
 token itself, from the body or from the cookie, decides about it itself.
+Core's own `JWTRefreshView` and `JWTLogoutView` follow the rule when the refresh
+token comes from the cookie, the logout view on `GET` too, and answer 403.
 
 A view whose answer must not carry a renewed cookie calls
 `withhold_token_cookies(request)`

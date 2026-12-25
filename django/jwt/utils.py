@@ -1550,7 +1550,9 @@ def get_admin_logout_urlpattern(
         def _do_logout_and_redirect(self, request):
             """Perform logout and return redirect with cleared cookies."""
             request._jwt_skip_cookie_update = True
-            super().post(request)
+            answer = super().post(request)
+            if answer.status_code == 403:  # no origin proof: nothing changed
+                return answer
 
             redirect_response = redirect(
                 f"{get_script_prefix()}{auth_service_prefix}/admin/login/"

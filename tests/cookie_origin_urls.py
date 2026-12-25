@@ -8,6 +8,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from stapel_core.django.jwt.authentication import JWTCookieAuthentication
+from stapel_core.django.jwt.utils import get_admin_logout_urlpattern
+from stapel_core.django.jwt.views import JWTLogoutView, JWTRefreshView
 
 #: The users the views ran for, in order.
 RAN = []
@@ -73,5 +75,10 @@ urlpatterns = [
     path("api/changes-on-get", ChangesOnGet.as_view()),
     path("api/reads-on-get", ReadsOnGet.as_view()),
     path("api/plain", plain),
+    get_admin_logout_urlpattern(),
+    path("api/refresh/", JWTRefreshView.as_view()),
+    path("page/refresh/", JWTRefreshView.as_view()),
+    path("api/logout/", JWTLogoutView.as_view()),
+    path("page/end-session/", JWTLogoutView.as_view()),
     path("page/with-session", WithSession.as_view()),
 ]

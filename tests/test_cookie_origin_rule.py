@@ -204,6 +204,77 @@ class TestNoRenewalWithoutAProof:
         assert http._jwt_skip_cookie_update is True
 
 
+class TestTheRefreshAndLogoutViews:
+    LOGOUT = [("/api/logout/", "post"), ("/api/logout/", "get"), ("/page/end-session/", "get")]
+
+    @unproven
+    def test_refresh_without_a_proof_issues_nothing(self, user, minted, proof):
+        response = send("/api/refresh/", refresh=tokens(user)[1], **proof)
+        assert response.status_code == 403
+        assert minted == []
+        assert ACCESS not in response.cookies
+
+    @proven
+    def test_refresh_with_a_proof_issues_a_token(self, user, proof):
+        response = send("/api/refresh/", refresh=tokens(user)[1], **proof)
+        assert response.status_code == 200
+        assert response.json()["access_token"]
+        assert response.cookies[ACCESS].value
+
+    @unproven
+    @pytest.mark.parametrize("path, method", LOGOUT)
+    def test_logout_without_a_proof_changes_nothing(self, user, path, method, proof):
+        refresh = tokens(user)[1]
+        response = send(path, method=method, refresh=refresh, **proof)
+        assert response.status_code == 403
+        assert ACCESS not in response.cookies and REFRESH not in response.cookies
+        assert not jwt_provider.is_blacklisted(refresh)
+
+    @proven
+    @pytest.mark.parametrize("path, method", LOGOUT)
+    def test_logout_with_a_proof_signs_out(self, user, path, method, proof):
+        refresh = tokens(user)[1]
+        response = send(path, method=method, refresh=refresh, **proof)
+        assert response.status_code == 200
+        assert response.cookies[REFRESH].value == ""
+        assert jwt_provider.is_blacklisted(refresh)
+
+    @unproven
+    def test_the_admin_logout_changes_nothing_either(self, user, proof):
+        refresh = tokens(user)[1]
+        response = send("/admin/logout/", method="get", refresh=refresh, **proof)
+        assert response.status_code == 403
+        assert REFRESH not in response.cookies
+        assert not jwt_provider.is_blacklisted(refresh)
+
+    @proven
+    def test_the_admin_logout_with_a_proof(self, user, proof):
+        refresh = tokens(user)[1]
+        response = send("/admin/logout/", method="get", refresh=refresh, **proof)
+        assert response.status_code == 302
+        assert response.cookies[REFRESH].value == ""
+        assert jwt_provider.is_blacklisted(refresh)
+
+    def test_logout_by_a_bearer_alone_needs_no_proof(self, user):
+        access = tokens(user)[0]
+        response = send("/api/logout/", HTTP_AUTHORIZATION=f"Bearer {access}")
+        assert response.status_code == 200
+        assert jwt_provider.is_blacklisted(access)
+
+    def test_a_token_in_the_body_is_not_read(self, user):
+        response = send("/api/refresh/", data={"refresh": tokens(user)[1]})
+        assert response.status_code == 400
+
+    @unproven
+    def test_with_the_setting_off_no_proof_is_asked(self, user, proof):
+        with override_settings(STAPEL_JWT_COOKIE_CSRF=False):
+            assert send("/api/refresh/", refresh=tokens(user)[1], **proof).status_code == 200
+            for path, method in self.LOGOUT:
+                refresh = tokens(user)[1]
+                assert send(path, method=method, refresh=refresh, **proof).status_code == 200
+                assert jwt_provider.is_blacklisted(refresh)
+
+
 class TestTheRuleOnAnyMethod:
     @unproven
     def test_a_get_without_a_proof_is_refused(self, user, renewing, proof):
