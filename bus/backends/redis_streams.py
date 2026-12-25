@@ -109,11 +109,6 @@ class RedisStreamsBus(BusBackend):
         client.xadd(topic, {"data": event.to_bytes()}, **kwargs)
         logger.debug("RedisStreamsBus published topic=%s id=%s", topic, event.event_id)
 
-    def broker_unavailable(self, exc: BaseException) -> bool:
-        import redis
-
-        return isinstance(exc, (redis.ConnectionError, redis.TimeoutError))
-
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Always 0 — ``XADD`` is a synchronous round-trip to the server."""
         return 0

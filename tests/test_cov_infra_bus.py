@@ -46,7 +46,7 @@ class FakeJS:
             raise self.add_stream_error
         self.streams.append((name, subjects))
 
-    async def publish(self, subject, payload, headers=None, timeout=None):
+    async def publish(self, subject, payload, headers=None):
         if self.fail_next_publish:
             self.fail_next_publish = False
             raise RuntimeError("dlq write failed")
@@ -114,12 +114,6 @@ def _install_fake_nats(monkeypatch, js):
         return nc
 
     fake_nats.connect = connect
-
-    async def connect_client(url, **kwargs):
-        connect_calls.append(url)
-
-    nc.connect = connect_client
-    fake_nats.NATS = lambda: nc
     monkeypatch.setitem(sys.modules, "nats", fake_nats)
     monkeypatch.setitem(sys.modules, "nats.errors", fake_errors)
     monkeypatch.setitem(sys.modules, "nats.js", fake_js_mod)

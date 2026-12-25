@@ -8,11 +8,7 @@ tests keep configuring Django settings.
 """
 from __future__ import annotations
 
-import logging
-import math
 import os
-
-logger = logging.getLogger(__name__)
 
 
 def _get(name: str, default: str = "") -> str:
@@ -25,67 +21,6 @@ def _get(name: str, default: str = "") -> str:
         return getattr(settings, name, default) or default
     except Exception:  # settings not configured (plain scripts)
         return default
-
-
-#: Settings in seconds: name -> (default, is 0 a value). See ``seconds()``.
-SECONDS_SETTINGS = {
-    "STAPEL_BUS_CONNECT_TIMEOUT": (3.0, False),
-    "STAPEL_BUS_PUBLISH_TIMEOUT": (3.0, False),
-    "STAPEL_BUS_CONNECT_RETRY_SECONDS": (5.0, True),
-}
-#: Longest value accepted; a longer one is a typo (milliseconds).
-MAX_SECONDS = 86_400.0
-
-_reported: set[tuple[str, str]] = set()
-
-
-def _raw(name: str):
-    """Like ``_get``, but a Django setting of ``0`` is a value, not "unset"."""
-    value = os.environ.get(name)
-    if value:
-        return value
-    try:
-        from django.conf import settings
-
-        value = getattr(settings, name, None)
-    except Exception:  # settings not configured (plain scripts)
-        return None
-    return None if value == "" else value
-
-
-def _parse_seconds(name: str) -> tuple[float, object]:
-    """``(value, rejected)``; *rejected* is the raw value the default replaces."""
-    default, zero_allowed = SECONDS_SETTINGS[name]
-    raw = _raw(name)
-    if raw is None:
-        return default, None
-    try:
-        value = math.nan if isinstance(raw, bool) else float(raw)
-    except (TypeError, ValueError):
-        value = math.nan
-    if 0 < value <= MAX_SECONDS or (value == 0 and zero_allowed):
-        return value, None
-    return default, raw
-
-
-def seconds(name: str) -> float:
-    """The value of a ``SECONDS_SETTINGS`` entry. An unusable one is replaced
-    by the default and reported once (``stapel_core.bus.W003`` at start)."""
-    value, rejected = _parse_seconds(name)
-    if rejected is not None and (name, repr(rejected)) not in _reported:
-        _reported.add((name, repr(rejected)))
-        logger.warning("%s=%r is not usable, using %gs", name, rejected, value)
-    return value
-
-
-def rejected_seconds() -> list[tuple[str, object, float]]:
-    """``(name, raw value, default in use)`` of every unusable setting."""
-    found = []
-    for name in SECONDS_SETTINGS:
-        value, rejected = _parse_seconds(name)
-        if rejected is not None:
-            found.append((name, rejected, value))
-    return found
 
 
 class KafkaBusConfig:
@@ -152,12 +87,6 @@ class NatsBusConfig:
     STAPEL_NATS_STREAM       JetStream stream name (stapel-events)
     STAPEL_NATS_EVENT_PREFIX subject prefix        (stapel.evt)
 
-    STAPEL_BUS_CONNECT_TIMEOUT        seconds a publisher waits for its first
-                                      connection (3)
-    STAPEL_BUS_PUBLISH_TIMEOUT        seconds a publish waits for the ack (3)
-    STAPEL_BUS_CONNECT_RETRY_SECONDS  after a failed connect, publishes fail
-                                      at once for this long (5; 0: never)
-
     Every bus topic maps to the subject ``<prefix>.<topic>``; the stream
     captures ``<prefix>.>`` so new topics need no broker-side changes.
     """
@@ -177,18 +106,6 @@ class NatsBusConfig:
     @classmethod
     def subject_for(cls, topic: str) -> str:
         return f"{cls.subject_prefix()}.{topic}"
-
-    @staticmethod
-    def connect_timeout() -> float:
-        return seconds("STAPEL_BUS_CONNECT_TIMEOUT")
-
-    @staticmethod
-    def publish_timeout() -> float:
-        return seconds("STAPEL_BUS_PUBLISH_TIMEOUT")
-
-    @staticmethod
-    def connect_retry_seconds() -> float:
-        return seconds("STAPEL_BUS_CONNECT_RETRY_SECONDS")
 
 
 class RedisStreamsBusConfig:

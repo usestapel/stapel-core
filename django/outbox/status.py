@@ -2,8 +2,8 @@
 
 A failing row under a running relay is attempted at least every five minutes
 (the backoff ceiling), so a row that has been DUE for longer than
-``OUTBOX_STALLED_MINUTES`` was not tried at all: no relay runs, it does not
-keep up, or its passes end early because the broker cannot be reached.
+``OUTBOX_STALLED_MINUTES`` was not tried at all: no relay runs, or it does not
+keep up.
 """
 from __future__ import annotations
 

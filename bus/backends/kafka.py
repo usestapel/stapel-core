@@ -12,8 +12,8 @@ import threading
 import time
 from typing import Callable
 
-from ..base import DEFAULT_FLUSH_TIMEOUT, BrokerUnavailable, BusBackend
-from ..delivery import DELIVERED, PENDING, UNTRACKED, expect_delivery, track_delivery
+from ..base import DEFAULT_FLUSH_TIMEOUT, BusBackend
+from ..delivery import DELIVERED, UNTRACKED, expect_delivery, track_delivery
 from ..dlq import record_parked
 from ..event import Event
 from ..liveness import ConsumerLiveness
@@ -30,13 +30,6 @@ MAX_POLL_TIMEOUT = 1.0
 
 #: Bound on the metadata request that answers "are the brokers reachable?".
 BROKER_PROBE_TIMEOUT = 5.0
-
-#: The same question after a publish that already waited for its report.
-PUBLISH_PROBE_TIMEOUT = 2.0
-
-#: First and longest slice of the wait for one event's report. A flush ends by
-#: itself only when the whole queue is empty.
-CONFIRM_SLICES = (0.01, 0.1)
 
 #: Partitions whose retained entries are counted for the new-group log line;
 #: each one is a request to the broker.
@@ -61,11 +54,6 @@ class KafkaBus(BusBackend):
     def __init__(self) -> None:
         self._producer = None
         self._producer_lock = threading.Lock()
-        #: Set by broker_unavailable(): ask the cluster before queueing more.
-        self._cluster_silent = False
-        #: ``(topic, event_id)`` -> copies the producer still has to deliver.
-        self._queued: dict[tuple[str, str], int] = {}
-        self._queued_lock = threading.Lock()
         self._unknown_topics_seen: set[str] = set()
         #: Offsets the handler gave up on whose DLQ copy is not confirmed yet,
         #: with the number of failed parking attempts.
@@ -98,47 +86,31 @@ class KafkaBus(BusBackend):
 
     def publish(self, topic: str, event: Event) -> None:
         producer = self._get_producer()
-        copy = (topic, event.event_id)
-        if self._cluster_silent and copy in self._queued:
-            # The queue delivers what it holds once the cluster is back;
-            # another copy of an event would only be a duplicate. Any other
-            # message is queued: a caller may not retry one that is refused.
-            if not self._brokers_reachable(producer, PUBLISH_PROBE_TIMEOUT):
-                raise BrokerUnavailable("the Kafka cluster does not answer")
-            self._cluster_silent = False
         key_bytes = (event.key or event.event_id).encode("utf-8")
         # Registered in the caller's track_delivery() scope, if any: the
         # callback below is the only place that knows whether THIS message
         # reached the broker (stapel_core.bus.delivery).
         resolve = expect_delivery(event.event_id)
-        with self._queued_lock:  # first: the report can come on another thread
-            self._queued[copy] = self._queued.get(copy, 0) + 1
         try:
             producer.produce(
                 topic,
                 key=key_bytes,
                 value=event.to_bytes(),
-                callback=self._callback_for(copy, resolve),
+                callback=self._callback_for(resolve),
             )
         except Exception as exc:
-            self._left_the_queue(copy)
             if resolve is not None:
                 resolve(repr(exc))
             raise
         producer.poll(0)
 
-    def _left_the_queue(self, copy: tuple[str, str]) -> None:
-        with self._queued_lock:
-            left = self._queued.pop(copy, 0) - 1
-            if left > 0:
-                self._queued[copy] = left
+    def _callback_for(self, resolve):
+        if resolve is None:
+            return self._delivery_callback
 
-    def _callback_for(self, copy, resolve):
         def callback(err, msg):
-            self._left_the_queue(copy)
             self._delivery_callback(err, msg)
-            if resolve is not None:
-                resolve(str(err) if err else None)
+            resolve(str(err) if err else None)
 
         return callback
 
@@ -160,36 +132,6 @@ class KafkaBus(BusBackend):
         if producer is None:
             return 0
         return producer.flush(timeout)
-
-    def broker_unavailable(self, exc: BaseException) -> bool:
-        """Asks the cluster: a missing or failed delivery report can also be
-        about one partition while the others accept messages."""
-        if self._producer is None:
-            return False
-        if not isinstance(exc, BrokerUnavailable):
-            self._cluster_silent = not self._brokers_reachable(
-                self._producer, PUBLISH_PROBE_TIMEOUT
-            )
-        return self._cluster_silent
-
-    def certainly_unavailable(self, exc: BaseException) -> bool:
-        """The cluster itself has been asked."""
-        return True
-
-    def confirm(self, event_id: str, report, timeout: float) -> int:
-        """Wait for this event's delivery report, not for the whole queue.
-
-        A message to a partition without a leader stays in the queue for
-        minutes; the events after it are confirmed meanwhile.
-        """
-        deadline = time.monotonic() + timeout
-        step, longest = CONFIRM_SLICES
-        while True:
-            left = max(deadline - time.monotonic(), 0)
-            remaining = self.flush(min(step, left))
-            if not remaining or left <= step or report.outcome(event_id)[0] != PENDING:
-                return remaining
-            step = min(step * 2, longest)
 
     @staticmethod
     def _delivery_callback(err, msg):
@@ -518,14 +460,14 @@ class KafkaBus(BusBackend):
             return None
 
     @staticmethod
-    def _brokers_reachable(client, timeout: float = BROKER_PROBE_TIMEOUT) -> bool:
+    def _brokers_reachable(consumer) -> bool:
         """Is the cluster answering? A real metadata request, not a guess.
 
         This is what separates "we fell out of the group" (a restart fixes
         it) from "the brokers are gone" (a restart is pointless churn).
         """
         try:
-            metadata = client.list_topics(timeout=timeout)
+            metadata = consumer.list_topics(timeout=BROKER_PROBE_TIMEOUT)
             return bool(getattr(metadata, "brokers", None))
         except Exception:
             return False

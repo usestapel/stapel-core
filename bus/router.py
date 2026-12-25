@@ -136,12 +136,6 @@ def flush(timeout: float | None = None) -> int:
     return remaining
 
 
-def unacknowledged(timeout: float) -> int:
-    """``BusBackend.unacknowledged()`` of the bus; 0 if none was created yet."""
-    bus = _bus
-    return 0 if bus is None else bus.unacknowledged(timeout)
-
-
 def _flush_at_exit() -> None:
     """atexit hook — the backstop for every short-lived process.
 

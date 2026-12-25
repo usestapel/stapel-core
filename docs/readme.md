@@ -272,14 +272,6 @@ production picks one of `stapel_core.bus.backends.kafka.KafkaBus`,
 `pip install 'stapel-core[kafka]'` / `[nats]` / `[redis-bus]` respectively —
 see `MODULE.md` for connection settings and delivery semantics).
 
-A NATS publish gives up after `STAPEL_BUS_CONNECT_TIMEOUT` (3 s, first
-connection) or `STAPEL_BUS_PUBLISH_TIMEOUT` (3 s, ack), and for
-`STAPEL_BUS_CONNECT_RETRY_SECONDS` (5 s) after a failed connect it does not wait
-at all. With the outbox, `emit()` loses nothing by it: the row stays and
-`manage.py dispatch_outbox` sends it. Several relays can run at once: with
-`SKIP LOCKED` (PostgreSQL) no two send the same row at the same time, on SQLite
-they can. Delivery is at least once either way.
-
 ---
 
 ### `stapel_core.notifications` — Push notifications
