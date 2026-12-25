@@ -7,22 +7,29 @@
 No migration, no new required setting. **With `STAPEL_JWT_COOKIE_CSRF` off (the
 default) only points 1 and 4 concern you; every response stays the same.**
 
-1. New check `stapel_core.jwt.W005` (Warning): this service accepts or issues
-   JWT cookies and `STAPEL_JWT_COOKIE_CSRF` is off. Set it to `True` after
-   reading points 2 and 3, or keep it off on purpose with
-   `SILENCED_SYSTEM_CHECKS = ["stapel_core.jwt.W005"]`. It never stops a
-   process; `manage.py check --fail-level WARNING` does fail on it.
-2. With the check on, a request authenticated by way of the refresh cookie
-   follows the same origin rule as one authenticated by the access cookie: a
-   method other than GET, HEAD, OPTIONS or TRACE needs
-   `X-Requested-With: XMLHttpRequest`, or an `Origin` (or `Referer`) of this
-   host or of `CSRF_TRUSTED_ORIGINS`, else the answer is 403. Browsers send
-   `Origin` by themselves. HTTP clients in tests that write with cookies and
-   without `Origin` (request contexts of browser automation tools) get 403 and
-   must send `Origin` or `X-Requested-With`; so must server-side code that
-   forwards a user's cookies. A view that authenticates with
-   `JWTCookieAuthentication` alone answered such a request 401, or served it
-   without a user where it is open to anonymous callers; it answers 403 now.
+1. New check `stapel_core.jwt.W005` (Warning): this service accepts JWT cookies
+   and `STAPEL_JWT_COOKIE_CSRF` is off. Set it to `True` after reading points 2
+   and 3, or keep it off on purpose with
+   `SILENCED_SYSTEM_CHECKS = ["stapel_core.jwt.W005"]` and the reason written
+   next to it. It never stops a process; `manage.py check --fail-level WARNING`
+   does fail on it.
+2. With the check on, a write that does not prove its origin is no longer signed
+   in from the refresh cookie; it is handled as a request without that cookie
+   (401 where a user is required). It gets no renewed access cookie either. A
+   write is any method but GET, HEAD, OPTIONS and TRACE; the proof is
+   `X-Requested-With: XMLHttpRequest`, or an `Origin` (absent one, a `Referer`)
+   of this host or of `CSRF_TRUSTED_ORIGINS`. Browsers send `Origin` by
+   themselves. Test clients that write with cookies and no `Origin` (request
+   contexts of browser automation tools) and server-side callers that forward a
+   user's cookies must send one of the headers. Behind a proxy that terminates
+   TLS, the host's own `https` origin counts only when Django knows that the
+   request is https (`SECURE_PROXY_SSL_HEADER`) or the origin is in
+   `CSRF_TRUSTED_ORIGINS`. A refresh token sent in the body is not affected.
+
+   The existing rules for a request authenticated by the access cookie are
+   unchanged in this release: on `/api/`, a request that carries an
+   `Authorization` or `X-API-Key` header, or a valid Django CSRF token, is
+   handled as before. They are revisited in 0.110.0.
 3. With the check on, a client that sends both a bearer header and a JWT access
    cookie is authenticated by the cookie, also when the two name different
    users; without `Origin`, `Referer` or `X-Requested-With` its writes get 403
@@ -33,8 +40,8 @@ default) only points 1 and 4 concern you; every response stays the same.**
    set or dict setting (`DATA_OWNERS=`) counts as unset. Before, it was
    `stapel_core.conf.E002` and reading the key raised `ImproperlyConfigured`. A
    non-empty one is refused as before, and a value in the settings module wins
-   as before. Other keys are read as before: blank is the default for a boolean
-   or a number, and the empty string for a text key.
+   as before. This is the rule for container keys only; all other keys are read
+   as before.
 
 ### Added
 
@@ -49,13 +56,10 @@ default) only points 1 and 4 concern you; every response stays the same.**
 
 ### Changed
 
-- With `STAPEL_JWT_COOKIE_CSRF` on, `JWTCookieAuthentication` applies the origin
-  rule to a user the JWT middleware signed in from the refresh cookie, and
-  `CsrfExemptAPIMiddleware` exempts a request with only that cookie from
-  Django's CSRF check only when it proves its origin.
-- With `STAPEL_JWT_COOKIE_CSRF` on, a 403 to a request that did not prove its
-  origin carries no renewed access cookie. The token is still minted, and
-  recorded by the session authority, before the view is known.
+- With `STAPEL_JWT_COOKIE_CSRF` on, `JWTAuthMiddleware` leaves the refresh cookie
+  of a write that does not prove its origin unused: no sign-in from it, no
+  access token minted, no renewed access cookie. Reads, and writes that prove
+  their origin, are signed in and renewed as before.
 
 ### Fixed
 

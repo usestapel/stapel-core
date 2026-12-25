@@ -2612,23 +2612,26 @@ None of the four is gated by the switch, and none looks at the credential:
 call them for a request authenticated by a cookie. The switch makes core apply
 the rule by itself (0.109.3: to both cookies):
 
-| The request is authenticated by | Where the rule applies |
+| Cookie | What the rule does |
 |---|---|
-| the access cookie | `JWTCookieAuthentication`; in front of a Django view or `SessionAuthentication` it is Django's own CSRF check, which under `/api/` lets a request with `X-Requested-With`, `Authorization` or `X-API-Key` pass |
-| the refresh cookie (`JWT_REFRESH_ALLOWED`, no valid access token) | `JWTCookieAuthentication`; `CsrfExemptAPIMiddleware` exempts an `/api/` request with that cookie alone only when it proves its origin |
+| the access cookie | `JWTCookieAuthentication` answers a write without the proof 403 |
+| the refresh cookie (`JWT_REFRESH_ALLOWED`) | a write without the proof is handled by `JWTAuthMiddleware` as a request without that cookie: nobody is signed in from it, no access token is minted or renewed. Nothing is refused on its account; a view that requires a user answers 401 |
 | a cookie of a WebSocket handshake | the origin allowlist (`django/jwt/ws_origin.py`), whatever the switch says |
-| a bearer header | nowhere, unless an access cookie comes with it: the cookie is read first, so it is the credential |
 
-A request refused by the rule gets no renewed access cookie. The middleware has
-minted the token by then, because the view is not known yet when it
-authenticates; the token is dropped. A view of your own whose answer must not
-carry a renewed cookie calls `withhold_token_cookies(request)`
+A bearer header needs no proof, unless an access cookie comes with it: the
+cookie is read first, so it is the credential. A view that reads the refresh
+token itself, from the body or from the cookie, decides about it itself.
+
+A view whose answer must not carry a renewed cookie calls
+`withhold_token_cookies(request)`
 (`django/jwt/utils.py`), the public name of the request attribute
 `_jwt_skip_cookie_update`; setting the attribute keeps working.
 
 `stapel_core.jwt.W005` (Warning, tag `stapel_jwt_cookie`) reports a service that
-accepts or issues JWT cookies while the switch is off. To keep it off on
-purpose, list the id in `SILENCED_SYSTEM_CHECKS`.
+accepts JWT cookies while the switch is off: a cookie name is set, and
+`MIDDLEWARE` or DRF's default authentication classes contain core's JWT class or
+a subclass. To keep it off on purpose, list the id in `SILENCED_SYSTEM_CHECKS`
+with the reason written next to it.
 
 **Minting from credentials happens in exactly one view.**
 `JWTCookieLoginView` (`django/jwt/login_views.py`) is the admin login form —
