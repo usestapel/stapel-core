@@ -1,5 +1,70 @@
 # Changelog
 
+## [Unreleased]
+
+### Upgrade
+
+**A NATS publish now waits 3 s for a first connection (was 30 s) and 3 s for
+the ack (was 5 s); `STAPEL_BUS_CONNECT_TIMEOUT=30`,
+`STAPEL_BUS_PUBLISH_TIMEOUT=5` and `STAPEL_BUS_CONNECT_RETRY_SECONDS=0` restore
+the previous waiting.** Environment variables or Django settings of the same
+name. No migration, no new required setting.
+
+1. If acks of your JetStream regularly take longer than 3 s, raise
+   `STAPEL_BUS_PUBLISH_TIMEOUT` before the upgrade. A publish that is cut off
+   may have been stored all the same. Its row stays unsent and the relay sends
+   the event again with the same `Nats-Msg-Id`; JetStream drops the copy within
+   the duplicate window of the stream (2 minutes unless configured), and
+   outside it subscribers receive the event twice. An ack that never arrives
+   in time never marks the row.
+2. Restart `dispatch_outbox` with the new code. Old and new relays can run next
+   to each other.
+3. New check `stapel_core.bus.W003` (Warning): one of the three settings is not
+   a usable number of seconds. The default is used; nothing refuses to start.
+
+### Added
+
+- `STAPEL_BUS_CONNECT_TIMEOUT` (3), `STAPEL_BUS_PUBLISH_TIMEOUT` (3) and
+  `STAPEL_BUS_CONNECT_RETRY_SECONDS` (5) for publishing over NATS. After a
+  failed connect, publishes of that process fail at once with
+  `BrokerUnavailable` (a `ConnectionError`) for the last of them; then one
+  publish tries again while the others keep failing at once.
+- `BusBackend.broker_unavailable(exc)`: whether a failed publish means that the
+  broker cannot be reached. NATS, Redis Streams and Kafka answer it; the default
+  of a custom backend is `False`.
+
+### Changed
+
+- A relay pass locks, publishes and marks each row in a transaction of its own.
+  Before, one transaction held every row of the batch until the last was sent.
+- After a failure that means the broker cannot be reached, the pass leaves the
+  other rows of that broker untouched for the next pass. Rows that go to another
+  broker of a `RoutingBus`, or to in-process subscribers, are still sent. A
+  message the broker refuses fails alone, as before.
+- `bus.flush()` runs once per row instead of once per batch. On Kafka this adds
+  the wait for one delivery report to every row a relay sends.
+- `failed` in the relay's output counts the rows that were tried, not those left
+  for the next pass.
+
+### Fixed
+
+- A row whose transaction is lost (on PostgreSQL, a subscriber that leaves it
+  aborted) counts the attempt and backs off, and no longer takes the marks of
+  the other rows with it.
+- An unfinished first connect to NATS closes its socket when it is given up.
+
+### Known limits
+
+- A process that had a connection and lost it waits the publish timeout on every
+  publish until nats-py has reconnected; the retry window covers failed first
+  connects only.
+- Redis Streams and Kafka do not read the new settings. Kafka is bounded by
+  `STAPEL_BUS_FLUSH_TIMEOUT`; for Redis put `socket_connect_timeout` and
+  `socket_timeout` into the query of `STAPEL_REDIS_BUS_URL`.
+- While a broker is away, a backlog can hold rows that no pass has reached yet;
+  after `OUTBOX_STALLED_MINUTES` they are reported by `stapel_outbox.W004` and
+  `checks.outbox` although a relay runs.
+
 ## [0.109.0] - 2026-12-24
 
 ### Upgrade

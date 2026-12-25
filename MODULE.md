@@ -442,7 +442,7 @@ Mechanical guards behind it (they also protect plain `emit()`):
   returning or of a drained queue (a message whose delivery failed for good
   leaves librdkafka's queue too). The first-chance dispatch after commit and
   the relay sweep both wait; a failed or missing report leaves the row unsent
-  and it is re-sent, and a batch confirms only its delivered rows;
+  and it is re-sent;
 - `mutate_and_emit(using=...)` accepts only the default database: the outbox
   lives there, so any other alias raises `MultiDatabaseEmitError` before
   anything is written;
@@ -478,6 +478,20 @@ event. What happens to them:
   counted in `bus_dlq_total{reason="outbox"}`. `manage.py redrive_outbox` lists
   them; with ids, `--topic` or `--all` it puts them back in the queue;
   `--discard <ids>` deletes them.
+- **A relay pass** (`dispatch_pending`) locks, publishes and marks each row in
+  a transaction of its own. When a row fails because its broker cannot be
+  reached (`BusBackend.broker_unavailable(exc)`), the other rows of that broker
+  stay untouched for the next pass; rows of other brokers and in-process rows
+  are still sent. During a long outage rows that no pass has reached yet count
+  as due (`W004`, `checks.outbox`).
+- **Several relays at once.** Where the database has `SKIP LOCKED` (PostgreSQL,
+  MySQL 8.0.1+, MariaDB 10.6+, Oracle) a relay passes over a row another relay
+  is sending, so two relays never send the same row at the same time and share
+  the work. On older MySQL and MariaDB the second one waits for the row and then
+  finds it marked. SQLite has no row locks: two relays can send the same row, so
+  run one. Nowhere is this "exactly once": the first attempt right after commit
+  takes no lock, and a row whose confirmation was lost is sent again.
+  Subscribers must be idempotent.
 - **`last_error`** holds the exception class and the first line of its message,
   with values of the event replaced by `<payload>`; at most 300 characters.
   Short, reformatted or partial values are not recognised and can remain.
@@ -715,12 +729,33 @@ env-first then Django setting): `STAPEL_BUS_NEW_GROUP_START` (`earliest` | `late
 (`stapel.evt`); `STAPEL_REDIS_BUS_URL` (falls back to `REDIS_URL`),
 `STAPEL_REDIS_BUS_CLAIM_IDLE_MS` (`60000` — XAUTOCLAIM staleness threshold),
 `STAPEL_REDIS_BUS_STREAM_MAXLEN` (`100000`, approximate XADD trim; `0`
-disables); `STAPEL_BUS_FLUSH_TIMEOUT` (`5`, seconds — see `flush()` below). `redis_streams` maps one topic to one Redis stream (XADD), one
+disables); `STAPEL_BUS_FLUSH_TIMEOUT` (`5`, seconds — see `flush()` below);
+the NATS publish timeouts (next paragraph). `redis_streams` maps one topic to one Redis stream (XADD), one
 consumer group per subscriber (XREADGROUP+XACK, group name = the `group`
 passed to `consume()` — same convention as Kafka's `group.id` / NATS's
 durable name), and reclaims entries abandoned by a dead consumer via
 XAUTOCLAIM once idle past the claim threshold. Consumers subclass
 `BaseBusConsumerCommand`.
+
+**A NATS publish waits a bounded time.** `publish()` runs in the process that
+made the change, so its waiting is short, and the outbox relay does the rest:
+
+| Setting (env, then Django setting) | Default | Meaning |
+|---|---|---|
+| `STAPEL_BUS_CONNECT_TIMEOUT` | `3` | seconds a publish waits for the process's first connection |
+| `STAPEL_BUS_PUBLISH_TIMEOUT` | `3` | seconds a publish waits for the JetStream ack |
+| `STAPEL_BUS_CONNECT_RETRY_SECONDS` | `5` | after a failed connect, publishes fail at once (`BrokerUnavailable`) for this long, then one tries again; `0` makes every publish try |
+
+A value that is not a usable number of seconds is replaced by the default and
+reported as `stapel_core.bus.W003` (Warning). Once connected, nats-py reconnects
+by itself. A publish that timed out may have reached the stream: sending the
+same event again is safe within the stream's duplicate window
+(`Nats-Msg-Id: event_id`), and outside it the subscriber sees it twice. Redis
+Streams and Kafka have no such suppression, so there a repeated publish is a
+second entry with the same `event_id`. Consumers wait for the broker without a
+limit. The Redis client takes its timeouts from the query of
+`STAPEL_REDIS_BUS_URL` (`?socket_connect_timeout=3&socket_timeout=3`; keep the
+latter above the consumer's `poll_timeout`).
 
 **A consumer group is an identity.** `consume_actions` reads as
 `<service>.actions`, the service being `STAPEL_COMM["SERVICE"]`, else
