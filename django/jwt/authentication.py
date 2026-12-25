@@ -175,6 +175,9 @@ COOKIE_CSRF_SETTING = "STAPEL_JWT_COOKIE_CSRF"
 def cookie_csrf_enforced() -> bool:
     """Does :class:`JWTCookieAuthentication` run the guard by itself?
 
+    With it on, :class:`~stapel_core.django.jwt.middleware.JWTAuthMiddleware`
+    also leaves the refresh cookie of a write without the proof unused.
+
     ``STAPEL_JWT_COOKIE_CSRF``, **default False**, and the default is the
     honest one rather than the brave one: requiring a same-origin proof is a
     change to what every existing client must send, and a client that sends
@@ -195,14 +198,6 @@ def cookie_csrf_enforced() -> bool:
     from django.conf import settings
 
     return bool(getattr(settings, COOKIE_CSRF_SETTING, False))
-
-
-def authenticated_by_refresh_cookie(request) -> bool:
-    """Did :class:`~stapel_core.django.jwt.middleware.JWTAuthMiddleware` sign
-    the user of this request in from the refresh cookie, for want of a valid
-    access token?"""
-    http = getattr(request, "_request", request)
-    return getattr(http, "_jwt_refresh_cookie_login", False)
 
 
 def cookie_csrf_proof_ok(request) -> bool:
@@ -257,16 +252,11 @@ def enforce_cookie_csrf(request) -> None:
     and asking a service-to-service client for a browser proof would refuse
     every legitimate one.
 
-    With ``STAPEL_JWT_COOKIE_CSRF`` on, the refused response carries no renewed
-    token cookie (:func:`~stapel_core.django.jwt.utils.withhold_token_cookies`).
-
     Safe methods pass. For an endpoint that changes state on ``GET`` call
     :func:`enforce_cookie_origin`.
     """
     if cookie_csrf_proof_ok(request):
         return
-    if cookie_csrf_enforced():
-        withhold_token_cookies(request)
     _refuse_cookie_request(request)
 
 
@@ -408,12 +398,6 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
 
         # Extract JWT from cookies
         access_token, _ = extract_jwt_from_request(request)
-
-        # The middleware authenticated the request by its refresh cookie, which
-        # is as ambient as the access cookie: the same proof is asked, whichever
-        # authenticator of the view would admit the user.
-        if cookie_csrf_enforced() and authenticated_by_refresh_cookie(request):
-            enforce_cookie_csrf(request)
 
         if not access_token:
             return None

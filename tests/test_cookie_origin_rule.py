@@ -13,7 +13,11 @@ from django.test import Client, RequestFactory, override_settings
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.request import Request
 
-from stapel_core.django.jwt.provider import jwt_provider
+from stapel_core.django.jwt.provider import (
+    jwt_provider,
+    register_access_observer,
+    unregister_access_observer,
+)
 from tests.cookie_origin_urls import RAN
 from tests.test_guest_flag_sync import serving
 
@@ -42,6 +46,13 @@ OTHER_REFERER = {"HTTP_REFERER": "https://other.example.net/page"}
 EVERY_PATH = [
     "/api/with-session", "/api/session-first", "/api/session-only",
     "/api/token", "/api/open", "/api/plain", "/page/with-session"]
+
+#: What each view answers to a write that carries no user.
+WITHOUT_A_USER = [
+    ("/api/with-session", 401, []), ("/api/session-first", 403, []),
+    ("/api/session-only", 403, []), ("/api/token", 401, []),
+    ("/api/open", 200, [None]), ("/api/plain", 200, [None]),
+    ("/page/with-session", 401, [])]
 
 proven = pytest.mark.parametrize(
     "proof", [OWN, TRUSTED, OWN_REFERER, XHR],
@@ -82,8 +93,23 @@ def renewing():
     config.refresh_threshold = before
 
 
+@pytest.fixture
+def minted():
+    """The access tokens minted from a refresh token."""
+    seen = []
+
+    def observer(payload, token):
+        seen.append(token)
+
+    register_access_observer(observer)
+    yield seen
+    unregister_access_observer(observer)
+
+
 def send(path, method="post", access=None, refresh=None, **headers):
     client = Client(enforce_csrf_checks=True, HTTP_HOST=HOST)
+    if "HTTP_X_CSRFTOKEN" in headers:
+        client.cookies["csrftoken"] = headers["HTTP_X_CSRFTOKEN"]
     for name, token in ((ACCESS, access), (REFRESH, refresh)):
         if token:
             client.cookies[name] = token
@@ -94,71 +120,77 @@ def tokens(user):
     return jwt_provider.create_tokens(user)
 
 
-class TestTheRefreshCookieFollowsTheRule:
+class TestTheRefreshCookieOfAWrite:
+    """Without a proof the write is handled as if the cookie were not there."""
+
     @unproven
-    @pytest.mark.parametrize("path", EVERY_PATH)
-    def test_without_a_proof_the_view_does_not_run(self, user, path, proof):
-        response = send(path, refresh=tokens(user)[1], **proof)
-        assert response.status_code == 403
-        assert RAN == []
+    @pytest.mark.parametrize("extra", [
+        {}, {"HTTP_AUTHORIZATION": "Bearer not-a-token"}, {"HTTP_X_API_KEY": "not-a-key"},
+        {"HTTP_X_CSRFTOKEN": "a" * 32},
+    ], ids=["alone", "authorization", "api-key", "csrf-token"])
+    @pytest.mark.parametrize("path, status, ran", WITHOUT_A_USER)
+    def test_without_a_proof_nobody_is_signed_in(
+            self, user, minted, path, status, ran, extra, proof):
+        response = send(path, refresh=tokens(user)[1], **extra, **proof)
+        assert (response.status_code, RAN) == (status, ran)
+        assert minted == []
+        assert ACCESS not in response.cookies
+        assert "sessionid" not in response.cookies
+
+    @unproven
+    @pytest.mark.parametrize("path, status, ran", WITHOUT_A_USER)
+    def test_the_answer_is_the_one_without_the_cookie(self, user, path, status, ran, proof):
+        with_cookie = send(path, refresh=tokens(user)[1], **proof)
+        without = send(path, **proof)
+        assert (with_cookie.status_code, with_cookie.content) == (
+            without.status_code, without.content)
 
     @proven
     @pytest.mark.parametrize("path", [
         "/api/with-session", "/api/session-first", "/api/session-only", "/api/plain"])
-    def test_with_a_proof_it_authenticates(self, user, path, proof):
+    def test_with_a_proof_it_signs_in(self, user, minted, path, proof):
         response = send(path, refresh=tokens(user)[1], **proof)
         assert response.status_code == 200
         assert RAN == [str(user.pk)]
-        assert response.cookies[ACCESS].value
+        assert minted == [response.cookies[ACCESS].value]
 
-    @pytest.mark.parametrize("path", ["/api/with-session", "/api/session-first"])
-    def test_a_safe_method_needs_no_proof(self, user, path):
-        response = send(path, method="get", refresh=tokens(user)[1], **OTHER)
-        assert response.status_code == 200
+    @unproven
+    @pytest.mark.parametrize("path", ["/api/with-session", "/api/session-first", "/api/plain"])
+    def test_a_read_needs_no_proof(self, user, path, proof):
+        response = send(path, method="get", refresh=tokens(user)[1], **proof)
+        assert (response.status_code, RAN) == (200, [str(user.pk)])
         assert response.cookies[ACCESS].value
 
     @pytest.mark.parametrize("method", ["put", "patch", "delete"])
-    def test_every_unsafe_method_is_asked(self, user, method):
+    def test_every_unsafe_method_is_a_write(self, user, method):
         response = send("/api/with-session", method=method, refresh=tokens(user)[1], **OTHER)
-        assert response.status_code == 403
+        assert (response.status_code, RAN) == (401, [])
 
-    def test_beside_an_authorization_header_that_admits_nobody(self, user):
-        response = send("/api/with-session", refresh=tokens(user)[1],
-                        HTTP_AUTHORIZATION="Bearer not-a-token", **OTHER)
-        assert response.status_code == 403
-        assert RAN == []
-
-    def test_a_valid_bearer_beside_it_needs_no_proof(self, user):
+    def test_a_valid_bearer_beside_it_authenticates(self, user):
         access, refresh = tokens(user)
         response = send("/api/with-session", refresh=refresh,
                         HTTP_AUTHORIZATION=f"Bearer {access}")
-        assert response.status_code == 200
+        assert (response.status_code, RAN) == (200, [str(user.pk)])
 
-    def test_a_refresh_cookie_this_service_does_not_exchange_is_no_credential(self, user):
-        with override_settings(JWT_REFRESH_ALLOWED=False):
-            assert send("/api/plain", refresh=tokens(user)[1], **OTHER).status_code == 200
-        assert RAN == [None]
+    def test_an_access_cookie_that_admits_nobody_beside_it(self, user):
+        refresh = tokens(user)[1]
+        assert send("/api/with-session", access="x.y.z", refresh=refresh,
+                    **OTHER).status_code == 403
+        assert send("/api/session-first", access="x.y.z", refresh=refresh,
+                    **OTHER).status_code == 403
+        assert RAN == []
 
-    @unproven
-    def test_the_access_cookie_answers_the_same(self, user, proof):
-        assert send("/api/with-session", access=tokens(user)[0], **proof).status_code == 403
 
-
-class TestARefusedResponseCarriesNoRenewedCookie:
+class TestNoRenewalWithoutAProof:
     @pytest.mark.parametrize("path", EVERY_PATH)
-    def test_refused_by_the_access_cookie(self, user, renewing, path):
+    def test_a_refused_write_mints_nothing(self, user, renewing, minted, path):
         access, refresh = tokens(user)
         response = send(path, access=access, refresh=refresh, **OTHER)
         assert response.status_code == 403
         assert ACCESS not in response.cookies
+        assert minted == []
 
-    @pytest.mark.parametrize("path", EVERY_PATH)
-    def test_refused_by_the_refresh_cookie(self, user, path):
-        response = send(path, refresh=tokens(user)[1], **OTHER)
-        assert response.status_code == 403
-        assert ACCESS not in response.cookies
-
-    def test_an_accepted_one_does(self, user, renewing):
+    def test_a_write_with_a_proof_is_renewed(self, user, renewing):
         access, refresh = tokens(user)
         response = send("/api/with-session", access=access, refresh=refresh, **OWN)
         assert response.status_code == 200
@@ -226,14 +258,6 @@ class TestWithTheSettingOff:
         response = send(path, refresh=tokens(user)[1], **proof)
         assert response.status_code == 200
         assert response.cookies[ACCESS].value
-
-    def test_a_host_that_calls_the_guard_itself_keeps_the_renewed_cookie(self, user, renewing):
-        from stapel_core.django.jwt.authentication import enforce_cookie_csrf
-
-        request = RequestFactory().post("/", HTTP_HOST=HOST, **OTHER)
-        with pytest.raises(PermissionDenied):
-            enforce_cookie_csrf(request)
-        assert not hasattr(request, "_jwt_skip_cookie_update")
 
 
 class TestBearerAndCookieTogether:
