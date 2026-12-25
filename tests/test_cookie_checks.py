@@ -3,7 +3,9 @@ import pytest
 from django.core.checks import WARNING, registry
 from django.test import override_settings
 
+from stapel_core.django.jwt.authentication import JWTCookieAuthentication
 from stapel_core.django.jwt.cookie_checks import W005_COOKIE_CSRF_OFF, check_cookie_csrf
+from stapel_core.django.jwt.middleware import JWTAuthMiddleware
 
 MIDDLEWARE = ["stapel_core.django.jwt.middleware.JWTAuthMiddleware"]
 COOKIE_CLASS = {"DEFAULT_AUTHENTICATION_CLASSES": [
@@ -12,11 +14,22 @@ SESSION_CLASS = {"DEFAULT_AUTHENTICATION_CLASSES": [
     "rest_framework.authentication.SessionAuthentication"]}
 NO_COOKIES = {"MIDDLEWARE": [], "REST_FRAMEWORK": SESSION_CLASS, "JWT_REFRESH_ALLOWED": False}
 
+
+class HostMiddleware(JWTAuthMiddleware):
+    pass
+
+
+class HostAuthentication(JWTCookieAuthentication):
+    pass
+
+
 in_cookies = pytest.mark.parametrize("transport", [
     {"MIDDLEWARE": MIDDLEWARE},
+    {"MIDDLEWARE": ["no.such.Middleware", f"{__name__}.HostMiddleware"]},
     {"REST_FRAMEWORK": COOKIE_CLASS},
-    {"JWT_REFRESH_ALLOWED": True},
-], ids=["middleware", "authentication-class", "issues-them"])
+    {"REST_FRAMEWORK": {"DEFAULT_AUTHENTICATION_CLASSES": [HostAuthentication]}},
+    {"MIDDLEWARE": MIDDLEWARE, "JWT_COOKIE_NAME": "", "JWT_REFRESH_ALLOWED": True},
+], ids=["middleware", "middleware-subclass", "class", "class-subclass", "refresh-cookie-only"])
 
 
 def found(**settings):
@@ -38,13 +51,20 @@ def test_not_raised_with_the_check_on(transport):
     assert found(**transport, STAPEL_JWT_COOKIE_CSRF=True) == []
 
 
-@pytest.mark.parametrize("switch", [True, False])
-def test_not_raised_without_cookies(switch):
-    assert found(STAPEL_JWT_COOKIE_CSRF=switch) == []
+@pytest.mark.parametrize("settings", [
+    {},
+    {"JWT_REFRESH_ALLOWED": True},
+    {"MIDDLEWARE": ["no.such.Middleware", None], "REST_FRAMEWORK": None},
+    {"MIDDLEWARE": MIDDLEWARE, "JWT_COOKIE_NAME": "", "JWT_REFRESH_COOKIE_NAME": "",
+     "JWT_REFRESH_ALLOWED": True},
+    {"MIDDLEWARE": MIDDLEWARE, "JWT_COOKIE_NAME": ""},
+], ids=["no-jwt-class", "refresh-allowed-alone", "unresolvable", "no-names", "refresh-not-allowed"])
+def test_not_raised_where_no_cookie_is_read(settings):
+    assert found(**settings, STAPEL_JWT_COOKIE_CSRF=False) == []
 
 
 def test_the_ordinary_setting_silences_it():
-    (finding,) = found(JWT_REFRESH_ALLOWED=True, STAPEL_JWT_COOKIE_CSRF=False)
+    (finding,) = found(MIDDLEWARE=MIDDLEWARE, STAPEL_JWT_COOKIE_CSRF=False)
     with override_settings(SILENCED_SYSTEM_CHECKS=["stapel_core.jwt.W005"]):
         assert finding.is_silenced()
 
