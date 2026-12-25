@@ -5,11 +5,14 @@ nothing listens on, a listener that never answers, and a small server.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import shutil
 import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import CancelledError
 
 import pytest
 
@@ -45,7 +48,16 @@ def bus(settings):
     settings.STAPEL_BUS_CONNECT_TIMEOUT = CONNECT
     settings.STAPEL_BUS_PUBLISH_TIMEOUT = PUBLISH
     settings.STAPEL_BUS_CONNECT_RETRY_SECONDS = RETRY
-    return NatsJetStreamBus()
+    bus = NatsJetStreamBus()
+    yield bus
+    # The backend has no public close; a client left open keeps reconnecting.
+    if bus._nc is not None:
+        # close() of a client that is reconnecting can end in CancelledError.
+        with contextlib.suppress(CancelledError):
+            asyncio.run_coroutine_threadsafe(bus._nc.close(), bus._loop).result(5)
+        assert bus._nc.is_closed
+    if bus._loop is not None:
+        bus._loop.call_soon_threadsafe(bus._loop.stop)
 
 
 def _event(**payload) -> Event:
