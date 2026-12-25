@@ -1394,6 +1394,22 @@ def extract_jwt_from_request(request) -> tuple[Optional[str], Optional[str]]:
     return access_token, refresh_token
 
 
+def withhold_token_cookies(request) -> None:
+    """Send no renewed access cookie with the response to *request*.
+
+    :class:`~stapel_core.django.jwt.middleware.JWTAuthMiddleware` may renew the
+    access token while it authenticates a request and attaches the new cookie to
+    the response. A view whose answer must not carry it (a refusal, a logout)
+    calls this. Cookies the view sets itself, and the middleware's removal of
+    cookies that admit nobody, are not affected.
+
+    Takes a Django or a DRF request. The flag behind it is the attribute
+    ``_jwt_skip_cookie_update`` of the Django request; code that sets the
+    attribute directly keeps working.
+    """
+    getattr(request, "_request", request)._jwt_skip_cookie_update = True
+
+
 def set_jwt_cookies(response, access_token: str, refresh_token: Optional[str] = None):
     """
     Set JWT tokens as HTTP-only cookies on response.

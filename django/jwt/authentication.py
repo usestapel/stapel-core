@@ -11,6 +11,8 @@ from rest_framework import authentication
 from stapel_core.core.drop import DropReport, drop_cache_key
 from stapel_core.core.revocation_store import revocation_cache, revocation_namespace
 
+from .utils import withhold_token_cookies
+
 logger = logging.getLogger(__name__)
 
 # User-level blacklist key, written inside the SHARED revocation namespace
@@ -195,6 +197,14 @@ def cookie_csrf_enforced() -> bool:
     return bool(getattr(settings, COOKIE_CSRF_SETTING, False))
 
 
+def authenticated_by_refresh_cookie(request) -> bool:
+    """Did :class:`~stapel_core.django.jwt.middleware.JWTAuthMiddleware` sign
+    the user of this request in from the refresh cookie, for want of a valid
+    access token?"""
+    http = getattr(request, "_request", request)
+    return getattr(http, "_jwt_refresh_cookie_login", False)
+
+
 def cookie_csrf_proof_ok(request) -> bool:
     """Has this cookie-authenticated request proved it is not cross-site?
 
@@ -211,10 +221,14 @@ def cookie_csrf_proof_ok(request) -> bool:
       sends neither the custom header nor an origin is the shape a cross-site
       form POST has.
 
-    Safe methods always pass: the guard is about side effects.
+    Safe methods always pass: the guard is about side effects. An endpoint that
+    changes state on ``GET`` asks :func:`cookie_origin_proof_ok` instead.
     """
-    if request.method in _SAFE_METHODS:
-        return True
+    return request.method in _SAFE_METHODS or cookie_origin_proof_ok(request)
+
+
+def cookie_origin_proof_ok(request) -> bool:
+    """The two proofs of :func:`cookie_csrf_proof_ok`, whatever the method."""
     if request.META.get(CSRF_PROOF_HEADER) == CSRF_PROOF_HEADER_VALUE:
         return True
     origin = request.META.get("HTTP_ORIGIN")
@@ -242,9 +256,43 @@ def enforce_cookie_csrf(request) -> None:
     gets here: a bearer is not ambient, an attacker's page cannot produce one,
     and asking a service-to-service client for a browser proof would refuse
     every legitimate one.
+
+    With ``STAPEL_JWT_COOKIE_CSRF`` on, the refused response carries no renewed
+    token cookie (:func:`~stapel_core.django.jwt.utils.withhold_token_cookies`).
+
+    Safe methods pass. For an endpoint that changes state on ``GET`` call
+    :func:`enforce_cookie_origin`.
     """
     if cookie_csrf_proof_ok(request):
         return
+    if cookie_csrf_enforced():
+        withhold_token_cookies(request)
+    _refuse_cookie_request(request)
+
+
+def enforce_cookie_origin(request) -> None:
+    """:func:`enforce_cookie_csrf` for every HTTP method, ``GET`` included.
+
+    For an endpoint that changes state on a safe method. The proofs, the 403
+    and the message are the same; the refused response carries no renewed token
+    cookie. Like :func:`enforce_cookie_csrf` it is not gated by
+    ``STAPEL_JWT_COOKIE_CSRF`` and does not look at the credential: call it for
+    a request that is authenticated by a cookie, not by a bearer header.
+
+    A browser sends no ``Origin`` when it follows a link; the ``Referer`` of
+    the linking page decides then, and a request with neither (a typed address,
+    a link in a mail client) is refused.
+
+    The exception is DRF's. A plain Django view asks
+    :func:`cookie_origin_proof_ok` and answers 403 itself.
+    """
+    if cookie_origin_proof_ok(request):
+        return
+    withhold_token_cookies(request)
+    _refuse_cookie_request(request)
+
+
+def _refuse_cookie_request(request):
     from rest_framework import exceptions
 
     logger.warning(
@@ -360,6 +408,12 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
 
         # Extract JWT from cookies
         access_token, _ = extract_jwt_from_request(request)
+
+        # The middleware authenticated the request by its refresh cookie, which
+        # is as ambient as the access cookie: the same proof is asked, whichever
+        # authenticator of the view would admit the user.
+        if cookie_csrf_enforced() and authenticated_by_refresh_cookie(request):
+            enforce_cookie_csrf(request)
 
         if not access_token:
             return None

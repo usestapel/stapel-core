@@ -255,6 +255,7 @@ class JWTAuthMiddleware(MiddlewareMixin):
                         return None
                     if self._login_user(request, user_data) is False:
                         return None
+                    request._jwt_refresh_cookie_login = True
                     request._jwt_refreshed = True
                     request._new_access_token = new_access_token
                     # The id, never the e-mail: addresses do not go in logs.
@@ -354,20 +355,33 @@ class JWTAuthMiddleware(MiddlewareMixin):
             response.delete_cookie(config.refresh_cookie_name, path=jwt_refresh_cookie_path(), domain=config.cookie_domain, samesite=config.cookie_samesite)
             return response
 
-        # Check if logout requested skipping cookie updates
+        # Set by utils.withhold_token_cookies(): a logout, a refused request
         if getattr(request, '_jwt_skip_cookie_update', False):
-            logger.debug("Skipping JWT cookie update (logout in progress)")
+            logger.debug("Skipping JWT cookie update")
             return response
 
         # Check if token was refreshed during request processing
         if hasattr(request, '_jwt_refreshed') and request._jwt_refreshed:
             new_access_token = getattr(request, '_new_access_token', None)
-            if new_access_token:
+            if new_access_token and not self._refused_without_proof(request, response):
                 # Set new access token as cookie
                 set_jwt_cookies(response, new_access_token)
                 logger.debug("Set refreshed JWT token in response cookies")
 
         return response
+
+    @staticmethod
+    def _refused_without_proof(request, response) -> bool:
+        """With ``STAPEL_JWT_COOKIE_CSRF`` on: a 403 to a request that has not
+        proved its origin, whoever refused it (the authenticator says so itself;
+        Django's CSRF check does not)."""
+        from .authentication import cookie_csrf_enforced, cookie_csrf_proof_ok
+
+        return (
+            response.status_code == 403
+            and cookie_csrf_enforced()
+            and not cookie_csrf_proof_ok(request)
+        )
 
 
 class CsrfExemptAPIMiddleware(MiddlewareMixin):
@@ -390,6 +404,11 @@ class CsrfExemptAPIMiddleware(MiddlewareMixin):
     That is not a hypothetical pairing: the JWT middleware calls ``login()``,
     so a browser that ever authenticated holds a session cookie, and DRF's
     ``SessionAuthentication`` accepts it on its own.
+
+    With ``STAPEL_JWT_COOKIE_CSRF`` on, a refresh cookie this service exchanges
+    (``JWT_REFRESH_ALLOWED``) is a credential too. A request that carries it
+    alone stays exempt when it proves its origin
+    (:func:`~stapel_core.django.jwt.authentication.cookie_csrf_proof_ok`).
     """
 
     def process_request(self, request):
@@ -412,8 +431,23 @@ class CsrfExemptAPIMiddleware(MiddlewareMixin):
             if request.META.get('HTTP_X_REQUESTED_WITH') == 'XMLHttpRequest':
                 setattr(request, '_dont_enforce_csrf_checks', True)
             return None
+        if not has_header_credential and self._refresh_cookie_unproven(request):
+            return None
         setattr(request, '_dont_enforce_csrf_checks', True)
         return None
+
+    @staticmethod
+    def _refresh_cookie_unproven(request) -> bool:
+        """Can the refresh cookie authenticate *request*, without the proof the
+        access cookie would need?"""
+        from .authentication import cookie_csrf_enforced, cookie_csrf_proof_ok
+
+        return bool(
+            cookie_csrf_enforced()
+            and getattr(settings, 'JWT_REFRESH_ALLOWED', False)
+            and request.COOKIES.get(jwt_cookie_names()[1])
+            and not cookie_csrf_proof_ok(request)
+        )
 
     def process_response(self, request, response):
         """Remove CSRF/session cookies from API responses to avoid interfering with admin sessions."""
