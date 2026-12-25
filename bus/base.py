@@ -4,9 +4,12 @@ Abstract bus backend.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from .event import Event
+
+if TYPE_CHECKING:
+    from .delivery import DeliveryReport
 
 #: Seconds ``flush()`` waits by default; ``STAPEL_BUS_FLUSH_TIMEOUT`` (env or
 #: Django setting) overrides it for the process-wide entry points.
@@ -67,6 +70,17 @@ class BusBackend(ABC):
         The default, ``False``, makes the relay try every row.
         """
         return False
+
+    def confirm(self, event_id: str, report: "DeliveryReport", timeout: float) -> int:
+        """Wait up to *timeout* seconds for what happened to one event.
+
+        The event was published inside ``track_delivery()``, whose *report*
+        holds the outcome afterwards. Returns what :meth:`flush` returns: a
+        backend that registers nothing in the report is believed when it is 0.
+        An asynchronous backend overrides this to stop waiting as soon as this
+        event is resolved, whatever else is still queued.
+        """
+        return self.flush(timeout)
 
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Wait up to *timeout* seconds for queued messages to be delivered.

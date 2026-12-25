@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 import types
 
 import pytest
 
+from stapel_core.bus.base import BusBackend
 from stapel_core.bus.delivery import (
     DELIVERED,
     FAILED,
@@ -106,6 +108,7 @@ def kafka_bus(settings, monkeypatch):
     bus = KafkaBus()
     monkeypatch.setattr(router, "_bus", bus)
     settings.STAPEL_COMM = {"ACTION_TRANSPORT": "bus"}
+    settings.STAPEL_BUS_FLUSH_TIMEOUT = 0.3
     return bus
 
 
@@ -160,8 +163,9 @@ def test_failed_report_with_an_empty_queue_leaves_the_row_unsent(kafka_bus, erro
 
 
 @pytest.mark.django_db
-def test_real_producer_timeout_leaves_the_row_unsent(kafka_bus):
+def test_real_producer_timeout_leaves_the_row_unsent(kafka_bus, settings):
     """librdkafka itself, against an address nothing listens on."""
+    settings.STAPEL_BUS_FLUSH_TIMEOUT = 5  # longer than the message timeout
     confluent_kafka = pytest.importorskip("confluent_kafka")
     kafka_bus._producer = confluent_kafka.Producer({
         "bootstrap.servers": "127.0.0.1:1",
@@ -191,18 +195,115 @@ def test_batch_confirms_only_the_delivered_event(kafka_bus):
     assert bad_row.dispatched_at is None and bad_row.attempts == 1
 
 
+class WaitingProducer(FakeProducer):
+    """flush() takes its whole timeout while a message is held, as librdkafka's."""
+
+    def flush(self, timeout=None):
+        started = time.monotonic()
+        held = super().flush(timeout)
+        if held:
+            time.sleep(max(0, timeout - (time.monotonic() - started)))
+        return held
+
+
 @pytest.mark.django_db
-def test_a_silent_partition_does_not_stop_the_pass_a_silent_cluster_does(kafka_bus):
-    events = [_event("review.stuck"), _event("review.stuck"), _event("review.good")]
-    rows = [_row(event) for event in events]
-    kafka_bus._producer = FakeProducer({e.event_id: "hold" for e in events})
-    kafka_bus._producer.reachable = False
+def test_a_silent_partition_costs_one_wait_per_pass(kafka_bus, settings):
+    settings.STAPEL_BUS_FLUSH_TIMEOUT = 1
+    stuck = [_event("review.stuck") for _ in range(3)]
+    good = [_event("review.good") for _ in range(6)]
+    for event in (stuck[0], *good[:3], stuck[1], *good[3:], stuck[2]):
+        _row(event)
+    kafka_bus._producer = WaitingProducer({e.event_id: "hold" for e in stuck})
+
+    started = time.monotonic()
+    assert relay.dispatch_pending() == (6, 3)
+    # One full wait, two of a tenth, and six rows that wait for nobody else.
+    assert time.monotonic() - started < 1.9
+    assert set(
+        OutboxEvent.objects.filter(dispatched_at=None).values_list("topic", flat=True)
+    ) == {"review.stuck"}
+
+
+@pytest.mark.django_db
+def test_a_silent_cluster_ends_the_pass_and_queues_no_more_copies(kafka_bus):
+    events = [_event("review.a"), _event("review.b")]
+    for event in events:
+        _row(event)
+    producer = kafka_bus._producer = FakeProducer({e.event_id: "hold" for e in events})
+    producer.reachable = False
+    for _ in range(3):
+        assert relay.dispatch_pending() == (0, 1)
+    assert [r.attempts for r in OutboxEvent.objects.order_by("pk")] == [3, 0]
+    assert len(producer.queue) == 1
+
+    producer.reachable = True
+    producer.script.clear()
+    assert relay.dispatch_pending() == (2, 0)
+
+
+@pytest.fixture
+def closed_kafka(monkeypatch):
+    """A real librdkafka producer; nothing listens at its address."""
+    pytest.importorskip("confluent_kafka")
+    from .nats_wire import free_port
+
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", f"127.0.0.1:{free_port()}")
+    from stapel_core.bus.backends.kafka import KafkaBus
+
+    return KafkaBus()
+
+
+class _Accepting(BusBackend):
+    def __init__(self):
+        self.sent = []
+
+    def publish(self, topic, event):
+        self.sent.append(topic)
+
+    def consume(self, *args, **kwargs):
+        raise NotImplementedError
+
+
+@pytest.mark.django_db
+def test_rows_of_another_broker_do_not_wait_for_a_closed_kafka(
+    closed_kafka, settings, monkeypatch
+):
+    from stapel_core.bus import router
+    from stapel_core.bus.backends.routing import RoutingBus
+
+    settings.STAPEL_COMM = {"ACTION_TRANSPORT": "bus"}
+    settings.STAPEL_BUS_FLUSH_TIMEOUT = 1
+    settings.STAPEL_BUS_ROUTES = {"task.": "x.Kafka", "": "x.Other"}
+    bus, other = RoutingBus(), _Accepting()
+    bus._backends = {"x.Kafka": closed_kafka, "x.Other": other}
+    monkeypatch.setattr(router, "_bus", bus)
+    _row(_event("task.a"))
+    for _ in range(4):
+        _row(_event("n.x"))
+
+    started = time.monotonic()
+    assert relay.dispatch_pending() == (4, 1)
+    # The wait for the report and the question to the cluster, once each.
+    assert time.monotonic() - started < 1 + 2 + 0.9
+    assert other.sent == ["n.x"] * 4
     assert relay.dispatch_pending() == (0, 1)
 
-    kafka_bus._producer = FakeProducer({e.event_id: "hold" for e in events[:2]})
-    OutboxEvent.objects.update(next_attempt_at=rows[0].created_at)
-    assert relay.dispatch_pending() == (1, 2)
-    assert [r.attempts for r in OutboxEvent.objects.order_by("pk")] == [2, 1, 0]
+
+@pytest.mark.django_db
+def test_in_process_rows_do_not_wait_for_a_closed_task_broker(
+    closed_kafka, settings, monkeypatch
+):
+    from stapel_core.bus import router
+
+    settings.STAPEL_COMM = {"ACTION_TRANSPORT": "inprocess", "TASK_DISPATCH": "bus"}
+    settings.STAPEL_BUS_FLUSH_TIMEOUT = 1
+    monkeypatch.setattr(router, "_bus", closed_kafka)
+    _row(_event("task.a"))
+    for _ in range(3):
+        _row(_event("listing.saved"))
+    started = time.monotonic()
+    assert relay.dispatch_pending() == (3, 1)
+    assert time.monotonic() - started < 1 + 2 + 0.9
 
 
 @pytest.mark.django_db

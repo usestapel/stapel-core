@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 from django.db import connection, transaction
+from django.utils import timezone
 
 from stapel_core.bus.base import BusBackend
 from stapel_core.bus.event import Event
@@ -72,13 +73,13 @@ def test_an_unreachable_broker_costs_one_attempt_per_pass(broker):
     assert _attempts() == [1] + [0] * 11
     after = list(OutboxEvent.objects.order_by("pk"))
     assert [r.next_attempt_at for r in after][1:] == before[1:]  # still due
-    assert after[0].next_attempt_at > before[0] and after[0].first_failed_at
+    assert after[0].first_failed_at and after[0].next_attempt_at <= timezone.now()
 
-    # The next pass goes on with the next row, and nothing is skipped for ever.
+    # The next pass begins with the same row, and after the outage all are sent.
     assert relay.dispatch_pending() == (0, 1)
-    assert _attempts()[:3] == [1, 1, 0]
+    assert _attempts()[:3] == [2, 0, 0]
     broker.down = False
-    assert relay.dispatch_pending() == (10, 0)
+    assert relay.dispatch_pending() == (12, 0)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -149,17 +150,17 @@ def test_a_handler_timeout_is_not_a_broker_failure(broker, settings):
 def test_a_lost_transaction_still_counts_the_attempt(broker, monkeypatch):
     """The mark is written again when the row's own transaction fails."""
     rows = _rows("t", "t")
-    real = relay._mark
+    real = relay._mark_dispatched
     calls = []
 
-    def mark(row, failure):
-        real(row, failure)
+    def mark(row):
+        real(row)
         calls.append(row.pk)
         if len(calls) == 1:
             transaction.set_rollback(True)
             raise RuntimeError("the transaction is lost")
 
-    monkeypatch.setattr(relay, "_mark", mark)
+    monkeypatch.setattr(relay, "_mark_dispatched", mark)
     assert relay.dispatch_pending() == (1, 1)
     first = OutboxEvent.objects.get(pk=rows[0].pk)
     assert first.dispatched_at is None and first.attempts == 1
@@ -168,22 +169,90 @@ def test_a_lost_transaction_still_counts_the_attempt(broker, monkeypatch):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_an_after_commit_error_does_not_mark_a_sent_row_failed(broker, monkeypatch):
-    row, = _rows("t")
-    real = relay._mark
+def test_an_after_commit_error_fails_neither_its_row_nor_the_pass(
+    broker, monkeypatch, caplog
+):
+    rows = _rows("t", "t", "t")
+    real = broker.publish
 
     def boom():
         raise RuntimeError("callback")
 
-    def mark(marked, failure):
-        real(marked, failure)
-        transaction.on_commit(boom)
+    def publish(topic, event):
+        real(topic, event)
+        if broker.tried == 1:
+            transaction.on_commit(boom)
 
-    monkeypatch.setattr(relay, "_mark", mark)
-    with pytest.raises(RuntimeError, match="callback"):
-        relay.dispatch_pending()
+    monkeypatch.setattr(broker, "publish", publish)
+    assert relay.dispatch_pending() == (3, 0)
+    assert broker.sent == ["t"] * len(rows)
+    assert _attempts() == [0, 0, 0]
+    assert not OutboxEvent.objects.filter(dispatched_at=None).exists()
+    assert "after-commit callback failed" in caplog.text
+
+
+@pytest.fixture
+def numbered(broker, monkeypatch):
+    """Rows 0..7 of one key; the order in which the broker takes them."""
+    order = []
+    real = broker.publish
+
+    def publish(topic, event):
+        real(topic, event)
+        order.append(event.payload["n"])
+
+    monkeypatch.setattr(broker, "publish", publish)
+    return order
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("first_chance", [True, False])
+def test_one_relay_keeps_the_order_through_an_outage(broker, numbered, first_chance):
+    """Whether or not each event was tried once right after its commit."""
+    from datetime import timedelta
+
+    broker.down = True
+    for n in range(8):
+        row = OutboxEvent.objects.create(topic="t", event_json=Event(
+            event_type="t", service="s", payload={"n": n}, key="k").to_json())
+        if first_chance:
+            assert relay.dispatch_one(row.pk) is False
+    # The backoff of the first attempts is over; the outage is not.
+    OutboxEvent.objects.update(next_attempt_at=timezone.now() - timedelta(seconds=1))
+    for _ in range(4):
+        assert relay.dispatch_pending() == (0, 1)
+    broker.down = False
+    assert relay.dispatch_pending() == (8, 0)
+    assert numbered == list(range(8))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_row_that_stays_first_still_parks(broker):
+    from datetime import timedelta
+
+    broker.down = True
+    row, _ = _rows("t", "t")
+    OutboxEvent.objects.filter(pk=row.pk).update(
+        attempts=19, first_failed_at=timezone.now() - timedelta(days=7, minutes=1)
+    )
+    assert relay.dispatch_pending() == (0, 1)
     row.refresh_from_db()
-    assert row.dispatched_at is not None and row.attempts == 0
+    assert row.parked_at and row.attempts == 20
+    assert relay.dispatch_pending() == (0, 1)
+    assert _attempts() == [20, 1]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_dead_broker_costs_one_write_per_pass(broker):
+    from django.test.utils import CaptureQueriesContext
+
+    broker.down = True
+    _rows(*["t"] * 50)
+    relay.dispatch_pending()
+    with CaptureQueriesContext(connection) as queries:
+        relay.dispatch_pending()
+    writes = [q for q in queries if q["sql"].startswith("UPDATE")]
+    assert len(writes) == 1 and len(queries) < 12
 
 
 @pytest.mark.django_db(transaction=True)

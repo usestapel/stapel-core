@@ -469,6 +469,10 @@ class NatsJetStreamBus(BusBackend):
         # The limit is reached only while the client is disconnected.
         return is_transient(exc) or isinstance(exc, OutboundBufferLimitError)
 
+    def confirm(self, event_id: str, report, timeout: float) -> int:
+        """Always 0: ``publish()`` returned on the PubAck of this event."""
+        return 0
+
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Nothing is ever in flight here — but round-trip the connection.
 

@@ -481,13 +481,16 @@ event. What happens to them:
 - **A relay pass** (`dispatch_pending`) locks, publishes and marks each row in
   a transaction of its own. When a row fails because its broker cannot be
   reached (`BusBackend.broker_unavailable(exc)`), the other rows of that broker
-  stay untouched for the next pass; rows of other brokers and in-process rows
-  are still sent. During a long outage rows that no pass has reached yet count
+  stay untouched, and the next pass begins with the failed row again, so one
+  relay keeps the order through an outage; the attempt counts towards parking.
+  A message that the broker refuses backs off alone. Rows of other brokers and
+  in-process rows are still sent: a row waits only for the backend that carries
+  it (`BusBackend.confirm(event_id, report, timeout)`). During a long outage rows that no pass has reached yet count
   as due (`W004`, `checks.outbox`).
 - **Several relays at once.** Where the database has `SKIP LOCKED` (PostgreSQL,
   MySQL 8.0.1+, MariaDB 10.6+, Oracle) a relay passes over a row another relay
   is sending, so two relays never send the same row at the same time and share
-  the work. On older MySQL and MariaDB the second one waits for the row and then
+  the work. They can swap neighbouring events; order needs a single relay. On older MySQL and MariaDB the second one waits for the row and then
   finds it marked. SQLite has no row locks: two relays can send the same row, so
   run one. Nowhere is this "exactly once": the first attempt right after commit
   takes no lock, and a row whose confirmation was lost is sent again.
@@ -827,8 +830,9 @@ queue`), and that message is *lost*, not delayed. So:
   command started), a script calling `django.setup()`, a one-shot container
   entrypoint and a recycled gunicorn worker. One hook covers all of them,
   registered from the place that knows a producer now exists.
-- The outbox relay waits for it *before* marking a row `dispatched_at`, which
-  is the whole point — see the outbox section below.
+- The outbox relay waits for the event's own report (`confirm()`, which is
+  `flush()` unless a backend can wait for less) *before* marking a row
+  `dispatched_at`, which is the whole point — see the outbox section below.
 - **A drained queue is not a delivered message.** `flush()` returning 0 means
   every report is in, not that every report was good. A caller that marks a
   specific message as sent opens `with track_delivery() as report:` around

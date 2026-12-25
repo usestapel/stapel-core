@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import timedelta
 
 from django.core.exceptions import ImproperlyConfigured
@@ -14,6 +15,9 @@ from .models import OutboxEvent
 logger = logging.getLogger(__name__)
 
 MAX_BACKOFF_SECONDS = 300
+#: Once a backend has let a row wait the whole flush timeout in a pass, its
+#: later rows wait this share of it.
+LATER_WAIT = 0.1
 
 
 def _backoff(attempts: int) -> timedelta:
@@ -44,7 +48,8 @@ def _exhausted(row: OutboxEvent, now) -> bool:
     )
 
 
-def _mark_failed(row: OutboxEvent, exc: Exception) -> None:
+def _mark_failed(row: OutboxEvent, exc: Exception, *, stays_due: bool = False) -> None:
+    """Count the attempt; back off, or stay the first in line (*stays_due*)."""
     now = timezone.now()
     row.attempts += 1
     row.first_failed_at = row.first_failed_at or now
@@ -53,7 +58,7 @@ def _mark_failed(row: OutboxEvent, exc: Exception) -> None:
         row.parked_at = now
         row.next_attempt_at = None
     else:
-        row.next_attempt_at = now + _backoff(row.attempts)
+        row.next_attempt_at = now if stays_due else now + _backoff(row.attempts)
     row.save(update_fields=[
         "attempts", "first_failed_at", "last_error", "next_attempt_at", "parked_at",
     ])
@@ -90,10 +95,12 @@ def _mark_dispatched(row: OutboxEvent) -> None:
     row.save(update_fields=["dispatched_at", "last_error"])
 
 
-def _send(row: OutboxEvent) -> Exception | None:
-    """Publish the row's event and wait until the transport confirms it.
+def _send(row: OutboxEvent, timeout: float | None = None) -> Exception | None:
+    """Publish the row's event and wait until its transport confirms it.
 
     Returns what went wrong, ``None`` for a confirmed delivery. Marks nothing.
+    *timeout* bounds the wait for the confirmation (default: the bus flush
+    timeout).
     """
     from stapel_core.bus.delivery import track_delivery
     from stapel_core.bus.event import Event
@@ -105,10 +112,10 @@ def _send(row: OutboxEvent) -> Exception | None:
             deliver(event)
         except Exception as exc:
             return exc
-        return _unconfirmed(event.event_id, report)
+        return _unconfirmed(event, report, timeout)
 
 
-def _unconfirmed(event_id: str, report) -> Exception | None:
+def _unconfirmed(event, report, timeout: float | None) -> Exception | None:
     """Wait for the transport's delivery report before believing any of it.
 
     ``dispatched_at`` is the outbox's one claim about the outside world, and
@@ -118,23 +125,27 @@ def _unconfirmed(event_id: str, report) -> Exception | None:
     LOST rather than retried — the row says sent, so no later sweep touches
     it, and a process that exits before the queue drains takes it with it.
 
-    So the mark waits for ``bus.flush()``, which returns once the delivery
-    reports are in — and then reads the event's OWN report. A drained queue is
-    not a delivered one: a message whose delivery failed for good (message
-    timeout, broker refusal) leaves librdkafka's queue too, so ``flush()``
-    returns 0 for it. Only a report without error confirms a row; a failed
-    or missing report leaves it unsent, and the relay sends it again —
-    at-least-once with an idempotent subscriber is the contract everywhere
-    else in this file too.
+    So the mark waits for the backend that carries the event, and for no
+    other, and then reads the event's OWN report. A drained queue is not a
+    delivered one: a message whose delivery failed for good (message timeout,
+    broker refusal) leaves librdkafka's queue too. Only a report without error
+    confirms a row; a failed or missing report leaves it unsent, and the relay
+    sends it again — at-least-once with an idempotent subscriber is the
+    contract everywhere else in this file too.
     """
-    from stapel_core.bus import flush
     from stapel_core.bus.delivery import DELIVERED, FAILED, UNTRACKED
+    from stapel_core.bus.router import flush_timeout, get_bus
+    from stapel_core.comm.actions import goes_by_bus
 
+    if not goes_by_bus(event.event_type):  # the subscribers have run
+        return None
     try:
-        remaining = flush()
+        remaining = get_bus().backend_for(event.event_type).confirm(
+            event.event_id, report, flush_timeout() if timeout is None else timeout
+        )
     except Exception as exc:  # a transport that cannot even be asked
         return exc
-    state, error = report.outcome(event_id)
+    state, error = report.outcome(event.event_id)
     if state == DELIVERED or (state == UNTRACKED and not remaining):
         # UNTRACKED: a synchronous backend, whose publish() returning was
         # the acknowledgement.
@@ -148,13 +159,6 @@ def _unconfirmed(event_id: str, report) -> Exception | None:
     )
 
 
-def _mark(row: OutboxEvent, failure: Exception | None) -> None:
-    if failure is None:
-        _mark_dispatched(row)
-    else:
-        _mark_failed(row, failure)
-
-
 def dispatch_one(pk) -> bool:
     """Deliver a single row (first-chance path from emit's on_commit)."""
     row = OutboxEvent.objects.filter(
@@ -163,14 +167,17 @@ def dispatch_one(pk) -> bool:
     if row is None:
         return True
     failure = _send(row)
-    _mark(row, failure)
-    return failure is None
+    if failure is None:
+        _mark_dispatched(row)
+        return True
+    _mark_failed(row, failure)
+    return False
 
 
 def _due(now):
     return OutboxEvent.objects.filter(
         dispatched_at__isnull=True, parked_at__isnull=True, next_attempt_at__lte=now
-    ).order_by("created_at")
+    ).order_by("created_at", "pk")
 
 
 def _lock_due(pk, now) -> OutboxEvent | None:
@@ -182,31 +189,48 @@ def _lock_due(pk, now) -> OutboxEvent | None:
     ).first()
 
 
-def _dispatch_due(pk, now) -> tuple[bool, Exception | None]:
+@dataclass(frozen=True)
+class _Attempt:
+    failure: Exception | None = None
+    #: The backend whose broker cannot be reached, if that is the failure.
+    unreachable: object = None
+
+
+def _dispatch_due(pk, now, timeout: float | None = None) -> _Attempt | None:
     """Deliver one due row in a transaction of its own.
 
-    Returns ``(attempted, failure)``; not attempted means that another relay
-    has the row or has dealt with it.
+    ``None`` when another relay has the row or has dealt with it.
     """
-    failure = None
+    failure = unreachable = None
+    committed = []
     try:
         with transaction.atomic():
             row = _lock_due(pk, now)
             if row is None:
-                return False, None
-            failure = _send(row)
-            _mark(row, failure)
+                return None
+            # Registered first, so it runs before a subscriber's callbacks.
+            transaction.on_commit(lambda: committed.append(True))
+            failure = _send(row, timeout)
+            if failure is None:
+                _mark_dispatched(row)
+            else:
+                unreachable = _unreachable_carrier(row.topic, failure)
+                # The other rows of that broker are not tried in this pass.
+                # With a backoff this one would be sent after them.
+                _mark_failed(row, failure, stays_due=unreachable is not None)
     except Exception as exc:
+        if committed:
+            logger.exception("outbox row %s: an after-commit callback failed", pk)
+            return _Attempt(failure, unreachable)
         # The transaction took the mark with it (a handler can break it on
         # PostgreSQL). The attempt happened, so it is counted: otherwise the
         # row would be due at every pass and never park.
         failure = failure or exc
         with transaction.atomic():
             row = _lock_due(pk, now)
-            if row is None:  # marked already: an on_commit callback raised
-                raise
-            _mark_failed(row, failure)
-    return True, failure
+            if row is not None:
+                _mark_failed(row, failure, stays_due=unreachable is not None)
+    return _Attempt(failure, unreachable)
 
 
 def _carrier(topic: str):
@@ -239,25 +263,33 @@ def dispatch_pending(limit: int = 100) -> tuple[int, int]:
     Each row is locked, published and marked in its own transaction, so a slow
     broker holds one row and not the batch. When a row fails because its broker
     cannot be reached, the other rows of that broker are left untouched for the
-    next pass; rows carried by another broker, or in-process, are still sent.
+    next pass, which begins with the failed row again: the order is kept. Rows
+    carried by another broker, or in-process, are still sent.
     """
+    from stapel_core.bus.router import flush_timeout
+
     now = timezone.now()
     delivered = failed = 0
     left: set[str] = set()
+    waited: list = []  # backends that did not confirm a row in time
     while delivered + failed < limit:
         batch = _due(now).exclude(topic__in=left).values_list("pk", "topic")
         unreachable = None
         for pk, topic in list(batch[: limit - delivered - failed]):
-            attempted, failure = _dispatch_due(pk, now)
-            if not attempted:
+            carrier = _carrier(topic)
+            short = any(carrier is backend for backend in waited)
+            attempt = _dispatch_due(pk, now, flush_timeout() * LATER_WAIT if short else None)
+            if attempt is None:
                 continue
-            if failure is None:
+            if attempt.failure is None:
                 delivered += 1
                 continue
             failed += 1
-            unreachable = _unreachable_carrier(topic, failure)
+            unreachable = attempt.unreachable
             if unreachable is not None:
                 break
+            if isinstance(attempt.failure, DeliveryNotConfirmed) and not short:
+                waited.append(carrier)
         if unreachable is None:
             break
         topics = _due(now).order_by().values_list("topic", flat=True).distinct()
