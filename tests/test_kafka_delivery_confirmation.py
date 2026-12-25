@@ -423,6 +423,51 @@ def test_in_process_rows_cost_one_full_wait_per_pass(kafka_bus, publishing_handl
 
 
 @pytest.mark.django_db
+def test_a_handlers_message_is_queued_while_the_cluster_is_silent(
+    closed_kafka, publishing_handler, settings, monkeypatch
+):
+    """Only a second copy of a queued message is refused, not a new message."""
+    from stapel_core.bus import router
+    from stapel_core.bus.base import BrokerUnavailable
+
+    settings.STAPEL_BUS_FLUSH_TIMEOUT = 0.3
+    monkeypatch.setattr(router, "_bus", closed_kafka)
+    closed_kafka._cluster_silent = True
+    row = _row(_event("review.notify"))
+    assert relay.dispatch_pending() == (0, 1)
+    row.refresh_from_db()
+    assert row.dispatched_at is None
+    assert len(closed_kafka._producer) == 1
+
+    event = _event("review.own")
+    closed_kafka.publish("a.topic", event)
+    with pytest.raises(BrokerUnavailable):
+        closed_kafka.publish("a.topic", event)
+    closed_kafka.publish("b.topic", event)
+    assert len(closed_kafka._producer) == 3
+
+
+@pytest.mark.django_db
+def test_a_reported_message_is_no_longer_counted_as_queued(kafka_bus):
+    event = _event()
+    producer = kafka_bus._producer = FakeProducer({event.event_id: "hold"})
+    kafka_bus.publish("t", event)
+    kafka_bus.publish("t", event)
+    assert kafka_bus._queued == {("t", event.event_id): 2}
+    producer.script[event.event_id] = TIMED_OUT
+    kafka_bus.flush(0)
+    assert kafka_bus._queued == {}
+
+    def full(*args, **kwargs):
+        raise BufferError("queue full")
+
+    producer.produce = full
+    with pytest.raises(BufferError):
+        kafka_bus.publish("t", event)
+    assert kafka_bus._queued == {}
+
+
+@pytest.mark.django_db
 def test_a_row_of_an_in_process_backend_waits_for_its_handlers_message(
     kafka_bus, settings, monkeypatch
 ):

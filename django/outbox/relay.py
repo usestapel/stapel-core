@@ -47,14 +47,15 @@ class _Waits:
         short = self.bus_ran_out or any(carrier is backend for backend in self.silent)
         return flush_timeout() * (LATER_WAIT if short else 1)
 
-    def flush_bus(self) -> int:
-        from stapel_core.bus.router import flush, flush_timeout
+    def for_whole_bus(self) -> int:
+        """Wait; how many messages of any backend are still without an ack."""
+        from stapel_core.bus.router import flush_timeout, unacknowledged
 
         timeout = 0.0 if self.bus_ran_out or self.silent else flush_timeout()
         started = time.monotonic()
         remaining = 0
         try:
-            remaining = flush(timeout)
+            remaining = unacknowledged(timeout)
         finally:
             # A backend can use up the wait and still have nothing queued.
             if remaining or time.monotonic() - started >= timeout:
@@ -183,7 +184,7 @@ def _unconfirmed(event, report, waits: _Waits) -> Exception | None:
             carrier = get_bus().backend_for(event.event_type)
         ran_here = carrier is None or carrier.in_process
         if ran_here:
-            remaining = waits.flush_bus()
+            remaining = waits.for_whole_bus()
         else:
             remaining = carrier.confirm(
                 event.event_id, report, waits.for_backend(carrier)

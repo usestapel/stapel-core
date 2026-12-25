@@ -39,6 +39,10 @@ name. No migration, no new required setting.
 - `BusBackend.confirm(event_id, report, timeout)`: wait for the outcome of one
   event. The default calls `flush()`; Kafka returns on the report of that event,
   whatever else is queued, and NATS at once, because its publish waited already.
+- `BusBackend.unacknowledged(timeout)`: how many messages of this process are
+  still without an ack. The relay asks it after a row whose subscribers ran in its
+  own process. The default calls `flush()`; NATS answers 0 at once, and
+  `RoutingBus` adds up its backends. `flush()` itself is unchanged.
 
 ### Changed
 
@@ -80,8 +84,10 @@ name. No migration, no new required setting.
   pass has run out they do not wait, they only look whether the queues are empty.
 - On Kafka, a row that is not confirmed in time shortens the wait of the later
   rows of the pass to a tenth, also after an in-process row has waited in vain.
-  While the cluster does not answer at all, the
-  relay asks it before it queues another copy.
+  While the cluster does not answer at all, the relay asks it before it queues
+  another copy of an event that is still queued; other messages are queued as
+  before. A pass over a silent Kafka cluster costs one flush wait plus the 2 s
+  question to the cluster.
 - The hint of `stapel_outbox.W004` also names an unreachable broker.
 - `failed` in the relay's output counts the rows that were tried, not those left
   for the next pass.

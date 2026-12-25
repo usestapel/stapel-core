@@ -63,6 +63,9 @@ class KafkaBus(BusBackend):
         self._producer_lock = threading.Lock()
         #: Set by broker_unavailable(): ask the cluster before queueing more.
         self._cluster_silent = False
+        #: ``(topic, event_id)`` -> copies the producer still has to deliver.
+        self._queued: dict[tuple[str, str], int] = {}
+        self._queued_lock = threading.Lock()
         self._unknown_topics_seen: set[str] = set()
         #: Offsets the handler gave up on whose DLQ copy is not confirmed yet,
         #: with the number of failed parking attempts.
@@ -95,9 +98,11 @@ class KafkaBus(BusBackend):
 
     def publish(self, topic: str, event: Event) -> None:
         producer = self._get_producer()
-        if self._cluster_silent:
+        copy = (topic, event.event_id)
+        if self._cluster_silent and copy in self._queued:
             # The queue delivers what it holds once the cluster is back;
-            # another copy of an event would only be a duplicate.
+            # another copy of an event would only be a duplicate. Any other
+            # message is queued: a caller may not retry one that is refused.
             if not self._brokers_reachable(producer, PUBLISH_PROBE_TIMEOUT):
                 raise BrokerUnavailable("the Kafka cluster does not answer")
             self._cluster_silent = False
@@ -106,26 +111,34 @@ class KafkaBus(BusBackend):
         # callback below is the only place that knows whether THIS message
         # reached the broker (stapel_core.bus.delivery).
         resolve = expect_delivery(event.event_id)
+        with self._queued_lock:  # first: the report can come on another thread
+            self._queued[copy] = self._queued.get(copy, 0) + 1
         try:
             producer.produce(
                 topic,
                 key=key_bytes,
                 value=event.to_bytes(),
-                callback=self._callback_for(resolve),
+                callback=self._callback_for(copy, resolve),
             )
         except Exception as exc:
+            self._left_the_queue(copy)
             if resolve is not None:
                 resolve(repr(exc))
             raise
         producer.poll(0)
 
-    def _callback_for(self, resolve):
-        if resolve is None:
-            return self._delivery_callback
+    def _left_the_queue(self, copy: tuple[str, str]) -> None:
+        with self._queued_lock:
+            left = self._queued.pop(copy, 0) - 1
+            if left > 0:
+                self._queued[copy] = left
 
+    def _callback_for(self, copy, resolve):
         def callback(err, msg):
+            self._left_the_queue(copy)
             self._delivery_callback(err, msg)
-            resolve(str(err) if err else None)
+            if resolve is not None:
+                resolve(str(err) if err else None)
 
         return callback
 

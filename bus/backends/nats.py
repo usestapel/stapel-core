@@ -480,6 +480,10 @@ class NatsJetStreamBus(BusBackend):
         """Always 0: ``publish()`` returned on the PubAck of this event."""
         return 0
 
+    def unacknowledged(self, timeout: float) -> int:
+        """Always 0, for the same reason; no round trip as in ``flush()``."""
+        return 0
+
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Nothing is ever in flight here — but round-trip the connection.
 

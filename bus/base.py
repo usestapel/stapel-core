@@ -95,6 +95,16 @@ class BusBackend(ABC):
         """
         return self.flush(timeout)
 
+    def unacknowledged(self, timeout: float) -> int:
+        """How many messages are still without an ack after up to *timeout* s.
+
+        Asked by the outbox relay after a row whose subscribers ran in its own
+        process and may have published here themselves. The default is
+        :meth:`flush`; a backend whose ``publish()`` returns on the ack
+        overrides it if its ``flush()`` does more than answer 0.
+        """
+        return self.flush(timeout)
+
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Wait up to *timeout* seconds for queued messages to be delivered.
 

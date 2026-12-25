@@ -134,6 +134,12 @@ class RoutingBus(BusBackend):
             backends = list(self._backends.values())
         return sum(backend.flush(timeout) for backend in backends)
 
+    def unacknowledged(self, timeout: float) -> int:
+        """The sum over the backends this process opened, each asked itself."""
+        with self._lock:
+            backends = list(self._backends.values())
+        return sum(backend.unacknowledged(timeout) for backend in backends)
+
     def consume(
         self,
         topics: list[str],

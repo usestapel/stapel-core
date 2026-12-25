@@ -496,8 +496,8 @@ event. What happens to them:
   reads at most five times `--batch` rows). A row waits only for the backend that
   carries it (`BusBackend.confirm(event_id, report, timeout)`); a row whose
   subscribers run in the relay's process (in-process transport, `MemoryBus`) is
-  marked only when nothing at all is left queued on the bus, because they can
-  publish there themselves, and otherwise they run again. Together such rows cost
+  marked only when nothing at all is left queued on the bus
+  (`BusBackend.unacknowledged(timeout)`), because they can publish there themselves, and otherwise they run again. Together such rows cost
   a pass at most one full flush timeout. During a long outage rows that no pass has reached yet count
   as due (`W004`, `checks.outbox`).
 - **Several relays at once.** Where the database has `SKIP LOCKED` (PostgreSQL,
@@ -846,6 +846,9 @@ queue`), and that message is *lost*, not delayed. So:
 - The outbox relay waits for the event's own report (`confirm()`, which is
   `flush()` unless a backend can wait for less) *before* marking a row
   `dispatched_at`, which is the whole point — see the outbox section below.
+  After a row whose subscribers ran in its own process it asks for everything
+  this process has queued: `unacknowledged(timeout)`, also `flush()` by default;
+  NATS answers 0 without a round trip and `RoutingBus` sums its backends.
 - **A drained queue is not a delivered message.** `flush()` returning 0 means
   every report is in, not that every report was good. A caller that marks a
   specific message as sent opens `with track_delivery() as report:` around

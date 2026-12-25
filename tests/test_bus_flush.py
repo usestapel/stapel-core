@@ -114,6 +114,39 @@ def test_routing_bus_flush_sums_its_live_backends():
     assert bus.flush(1.0) == 3
 
 
+def test_unacknowledged_is_flush_unless_a_backend_knows_better():
+    from stapel_core.bus.backends.nats import NatsJetStreamBus
+    from stapel_core.bus.backends.routing import RoutingBus
+
+    import threading
+
+    custom, nats = _QueueingBus(remaining=2), NatsJetStreamBus()
+    nats.flush = None  # not asked: publish() returned on the ack
+    assert custom.unacknowledged(1.5) == 2 and custom.flushes == [1.5]
+    assert nats.unacknowledged(1.0) == 0
+
+    bus = RoutingBus.__new__(RoutingBus)
+    bus._lock = threading.Lock()
+    bus._backends = {"a": custom, "b": nats, "c": _QueueingBus(remaining=1)}
+    assert bus.unacknowledged(1.0) == 3
+
+
+@pytest.mark.django_db(transaction=True)
+def test_an_in_process_row_neither_flushes_nats_nor_creates_a_bus(settings, monkeypatch):
+    from stapel_core.bus import router
+    from stapel_core.bus.backends.nats import NatsJetStreamBus
+
+    settings.STAPEL_COMM = {"ACTION_TRANSPORT": "inprocess"}
+    event = Event(event_type="user.created", service="t", payload={})
+    nats = NatsJetStreamBus()
+    nats.flush = None
+    for bus in (nats, None):
+        monkeypatch.setattr(router, "_bus", bus)
+        OutboxEvent.objects.create(topic=event.event_type, event_json=event.to_json())
+        assert relay.dispatch_pending() == (1, 0)
+        assert router._bus is bus
+
+
 # ---------------------------------------------------------------------------
 # The public entry point
 # ---------------------------------------------------------------------------
