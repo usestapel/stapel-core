@@ -136,7 +136,8 @@ def check_outbox_rows(app_configs=None, **kwargs):
             f"{overdue.describe()}.",
             hint="Is the relay running? `manage.py dispatch_outbox` in a worker, "
                  "or `dispatch_outbox --once` from cron or beat, more often than "
-                 'STAPEL_COMM["OUTBOX_STALLED_MINUTES"].',
+                 'STAPEL_COMM["OUTBOX_STALLED_MINUTES"]. With a running relay: can '
+                 "it reach the broker? Its log names the backend that cannot.",
             id=W004_RELAY_BEHIND,
         ))
     if unmatched:

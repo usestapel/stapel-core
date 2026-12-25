@@ -4,13 +4,24 @@ Abstract bus backend.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from .event import Event
+
+if TYPE_CHECKING:
+    from .delivery import DeliveryReport
 
 #: Seconds ``flush()`` waits by default; ``STAPEL_BUS_FLUSH_TIMEOUT`` (env or
 #: Django setting) overrides it for the process-wide entry points.
 DEFAULT_FLUSH_TIMEOUT = 5.0
+
+
+class BrokerUnavailable(ConnectionError):
+    """There is no connection to the broker: this says nothing about the event."""
+
+
+class BrokerConnectTimeout(BrokerUnavailable, TimeoutError):
+    """The connection was not established in time."""
 
 
 class BusBackend(ABC):
@@ -53,6 +64,46 @@ class BusBackend(ABC):
         transport that actually carries it.
         """
         return self
+
+    def broker_unavailable(self, exc: BaseException) -> bool:
+        """Does *exc*, from a publish, mean the broker cannot be reached?
+
+        ``True`` for a refused or lost connection and a timeout, ``False`` for
+        a refusal of this one message. The outbox relay then leaves the other
+        events of this backend for its next pass instead of waiting for each.
+        The default, ``False``, makes the relay try every row.
+        """
+        return False
+
+    def certainly_unavailable(self, exc: BaseException) -> bool:
+        """Is that answer beyond doubt, or can it be about this event alone?
+
+        Asked only after :meth:`broker_unavailable` said ``True``. A timeout on
+        a working connection is in doubt, and the relay then tries one more
+        event of this backend before it believes in an outage.
+        """
+        return isinstance(exc, BrokerUnavailable)
+
+    def confirm(self, event_id: str, report: "DeliveryReport", timeout: float) -> int:
+        """Wait up to *timeout* seconds for what happened to one event.
+
+        The event was published inside ``track_delivery()``, whose *report*
+        holds the outcome afterwards. Returns what :meth:`flush` returns: a
+        backend that registers nothing in the report is believed when it is 0.
+        An asynchronous backend overrides this to stop waiting as soon as this
+        event is resolved, whatever else is still queued.
+        """
+        return self.flush(timeout)
+
+    def unacknowledged(self, timeout: float) -> int:
+        """How many messages are still without an ack after up to *timeout* s.
+
+        Asked by the outbox relay after a row whose subscribers ran in its own
+        process and may have published here themselves. The default is
+        :meth:`flush`; a backend whose ``publish()`` returns on the ack
+        overrides it if its ``flush()`` does more than answer 0.
+        """
+        return self.flush(timeout)
 
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Wait up to *timeout* seconds for queued messages to be delivered.

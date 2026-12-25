@@ -20,6 +20,14 @@ Delivery semantics mirror the Kafka backend:
 - ``Nats-Msg-Id: event_id`` enables JetStream's server-side duplicate
   suppression on publish
 
+A publish waits for a bounded time: ``STAPEL_BUS_CONNECT_TIMEOUT`` for the
+first connection, ``STAPEL_BUS_PUBLISH_TIMEOUT`` for the ack. After a failed
+connect, publishes fail at once for ``STAPEL_BUS_CONNECT_RETRY_SECONDS``; then
+one of them tries again. A publish that timed out may have reached the stream,
+so the caller sends the same event again and ``Nats-Msg-Id`` suppresses the
+copy within the stream's duplicate window. Consumers wait for the broker
+without a limit.
+
 A durable consumer outlives the process that created it, so its
 server-side config is reconciled against the declared one on every boot
 (see ``reconcile_durable``) — otherwise a service that gains a topic goes
@@ -38,8 +46,13 @@ import threading
 import time
 from typing import Callable
 
-from ..base import DEFAULT_FLUSH_TIMEOUT, BusBackend
-from ...net.nats_log import ConnectionLog
+from ..base import (
+    DEFAULT_FLUSH_TIMEOUT,
+    BrokerConnectTimeout,
+    BrokerUnavailable,
+    BusBackend,
+)
+from ...net.nats_log import ConnectionLog, is_transient
 from ..event import Event
 from ..liveness import ConsumerLiveness
 from ..new_group import LATEST, announce_new_group, new_group_start
@@ -48,6 +61,11 @@ logger = logging.getLogger(__name__)
 
 DLQ_SUFFIX = ".dlq"
 MAX_HANDLER_RETRIES = 3
+
+#: Added to a timeout around the whole call. nats-py applies the publish
+#: timeout to the reply only, not to writing the request, and a connect that
+#: is given up still has to close its socket.
+CALL_GRACE = 0.5
 
 
 def _durable_name(group: str) -> str:
@@ -313,12 +331,16 @@ class NatsJetStreamBus(BusBackend):
         self._nc = None
         self._js = None
         self._lock = threading.Lock()
+        #: Set while the last connect attempt is a failed one: when the next
+        #: is due (monotonic clock), and why it failed.
+        self._retry_at: float | None = None
+        self._connect_error = ""
 
     # ------------------------------------------------------------------
     # Sync bridge
     # ------------------------------------------------------------------
 
-    def _run(self, coro, timeout: float = 30.0):
+    def _run(self, coro, timeout: float):
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
             return future.result(timeout)
@@ -328,35 +350,90 @@ class NatsJetStreamBus(BusBackend):
             future.cancel()
             raise
 
+    def _is_open(self) -> bool:
+        return self._js is not None and not self._nc.is_closed
+
     def _ensure_connected(self):
-        if self._js is not None and not self._nc.is_closed:
+        if self._is_open():
             return
-        with self._lock:
-            if self._js is not None and not self._nc.is_closed:
+        # The first attempt of a process is worth waiting for. After a failed
+        # one nobody waits: neither for the next to be due nor for the thread
+        # that is making it.
+        if not self._lock.acquire(blocking=self._retry_at is None):
+            raise self._unavailable("a connect is in progress")
+        try:
+            if self._is_open():
                 return
-            from .._config import NatsBusConfig
+            if self._retry_at is not None:
+                left = self._retry_at - time.monotonic()
+                if left > 0:
+                    raise self._unavailable(f"next connect in {left:.1f}s")
+            self._connect()
+        finally:
+            self._lock.release()
 
-            if self._loop is None:
-                self._loop = asyncio.new_event_loop()
-                threading.Thread(
-                    target=self._loop.run_forever, name="stapel-bus-nats", daemon=True
-                ).start()
+    def _unavailable(self, why: str) -> BrokerUnavailable:
+        return BrokerUnavailable(
+            f"no NATS connection ({why}); the last connect failed: {self._connect_error}"
+        )
 
-            async def _connect():
-                import nats
+    def _connect(self) -> None:
+        import nats
 
-                nc = await nats.connect(
-                    NatsBusConfig.url(),
-                    max_reconnect_attempts=-1,
-                    reconnect_time_wait=1,
-                    **ConnectionLog("bus publisher").callbacks(),
+        from .._config import NatsBusConfig
+
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+            threading.Thread(
+                target=self._loop.run_forever, name="stapel-bus-nats", daemon=True
+            ).start()
+
+        nc = nats.NATS()
+        conn_log = ConnectionLog("bus publisher")
+        timeout = NatsBusConfig.connect_timeout()
+
+        async def _open():
+            try:
+                # Bounded here, on the loop: a connection made at the last
+                # moment is then either used or closed, never forgotten.
+                await asyncio.wait_for(
+                    nc.connect(
+                        NatsBusConfig.url(),
+                        max_reconnect_attempts=-1,
+                        reconnect_time_wait=1,
+                        **conn_log.callbacks(),
+                    ),
+                    timeout,
                 )
-                js = nc.jetstream()
-                await self._ensure_stream(js)
-                return nc, js
+            except BaseException:
+                conn_log.mark_closing()
+                await nc.close()
+                raise
 
-            self._nc, self._js = self._run(_connect())
-            logger.info("NatsJetStreamBus connected to %s", NatsBusConfig.url())
+        try:
+            try:
+                self._run(_open(), timeout + CALL_GRACE)
+            except TimeoutError as exc:
+                raise BrokerConnectTimeout(
+                    f"no NATS connection within {timeout:g}s"
+                ) from exc
+        except Exception as exc:
+            window = NatsBusConfig.connect_retry_seconds()
+            self._retry_at = time.monotonic() + window if window else None
+            self._connect_error = type(exc).__name__
+            raise
+
+        js = nc.jetstream()
+        try:
+            self._run(
+                self._ensure_stream(js), NatsBusConfig.publish_timeout() + CALL_GRACE
+            )
+        except TimeoutError:
+            # The publish that follows tells whether JetStream answers.
+            logger.debug("JetStream did not answer the stream request in time")
+        self._nc, self._js = nc, js
+        self._retry_at = None
+        logger.info("NatsJetStreamBus connected to %s", NatsBusConfig.url())
 
     @staticmethod
     async def _ensure_stream(js):
@@ -379,16 +456,33 @@ class NatsJetStreamBus(BusBackend):
 
         self._ensure_connected()
         subject = NatsBusConfig.subject_for(topic)
+        timeout = NatsBusConfig.publish_timeout()
 
         async def _publish():
             await self._js.publish(
                 subject,
                 event.to_bytes(),
+                timeout=timeout,
                 headers={"Nats-Msg-Id": event.event_id},
             )
 
-        self._run(_publish())
+        self._run(_publish(), timeout + CALL_GRACE)
         logger.debug("NatsJetStreamBus published subject=%s id=%s", subject, event.event_id)
+
+    def broker_unavailable(self, exc: BaseException) -> bool:
+        """A refused or lost connection, or no answer in time."""
+        from nats.errors import OutboundBufferLimitError
+
+        # The limit is reached only while the client is disconnected.
+        return is_transient(exc) or isinstance(exc, OutboundBufferLimitError)
+
+    def confirm(self, event_id: str, report, timeout: float) -> int:
+        """Always 0: ``publish()`` returned on the PubAck of this event."""
+        return 0
+
+    def unacknowledged(self, timeout: float) -> int:
+        """Always 0, for the same reason; no round trip as in ``flush()``."""
+        return 0
 
     def flush(self, timeout: float = DEFAULT_FLUSH_TIMEOUT) -> int:
         """Nothing is ever in flight here — but round-trip the connection.
