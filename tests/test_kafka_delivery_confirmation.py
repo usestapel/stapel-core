@@ -19,6 +19,7 @@ import time
 import types
 
 import pytest
+from django.utils import timezone
 
 from stapel_core.bus.base import BusBackend
 from stapel_core.bus.delivery import (
@@ -290,7 +291,7 @@ def test_rows_of_another_broker_do_not_wait_for_a_closed_kafka(
 
 
 @pytest.mark.django_db
-def test_in_process_rows_do_not_wait_for_a_closed_task_broker(
+def test_in_process_rows_behind_a_closed_task_broker_add_no_wait(
     closed_kafka, settings, monkeypatch
 ):
     from stapel_core.bus import router
@@ -302,8 +303,167 @@ def test_in_process_rows_do_not_wait_for_a_closed_task_broker(
     for _ in range(3):
         _row(_event("listing.saved"))
     started = time.monotonic()
-    assert relay.dispatch_pending() == (3, 1)
+    # The task is still queued, so none of them is marked.
+    assert relay.dispatch_pending() == (0, 4)
     assert time.monotonic() - started < 1 + 2 + 0.9
+
+
+class QueueingProducer(FakeProducer):
+    """While *down*, every message stays in the queue."""
+
+    down = True
+
+    def _error_for(self, key):
+        return "hold" if self.down else None
+
+
+@pytest.fixture
+def publishing_handler(kafka_bus, settings):
+    """An in-process subscriber that publishes on Kafka without the outbox."""
+    from stapel_core.bus import get_bus
+    from stapel_core.comm.registry import action_registry
+    from stapel_core.notifications import request_notification
+
+    settings.STAPEL_COMM = {"ACTION_TRANSPORT": "inprocess"}
+    kafka_bus._producer = QueueingProducer()
+    calls = []
+
+    def notify(event):
+        calls.append(event.event_id)
+        assert request_notification(notification_type="x", user_id="1") in (True, False)
+
+    def direct(event):
+        calls.append(event.event_id)
+        get_bus().publish("review.direct", _event("review.direct"))
+
+    def threaded(event):
+        thread = threading.Thread(target=direct, args=(event,))
+        thread.start()
+        thread.join()
+
+    action_registry.subscribe("review.threaded", threaded)
+    action_registry.subscribe("review.notify", notify)
+    action_registry.subscribe("review.direct", direct)
+    yield calls
+    for name in ("review.notify", "review.direct", "review.threaded"):
+        action_registry._subscribers.pop(name)
+
+
+def _due_again() -> None:
+    OutboxEvent.objects.update(next_attempt_at=timezone.now())
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("name", ["review.notify", "review.direct", "review.threaded"])
+@pytest.mark.parametrize("first_chance", [True, False])
+def test_an_in_process_row_waits_for_what_its_handler_published(
+    kafka_bus, publishing_handler, name, first_chance
+):
+    row = _row(_event(name))
+    if first_chance:
+        assert relay.dispatch_one(row.pk) is False
+    else:
+        assert relay.dispatch_pending() == (0, 1)
+    row.refresh_from_db()
+    assert row.dispatched_at is None and row.attempts == 1
+
+    _due_again()
+    kafka_bus._producer.down = False
+    assert relay.dispatch_pending() == (1, 0)
+    assert len(publishing_handler) == 2  # the handler ran, and published, again
+    assert relay.dispatch_pending() == (0, 0)
+    assert len(publishing_handler) == 2
+
+
+@pytest.mark.django_db
+def test_an_in_process_row_is_marked_once_its_handlers_message_is_confirmed(
+    kafka_bus, publishing_handler
+):
+    kafka_bus._producer.down = False
+    row = _row(_event("review.notify"))
+    assert relay.dispatch_pending() == (1, 0)
+    row.refresh_from_db()
+    assert row.dispatched_at is not None and row.attempts == 0
+    assert len(publishing_handler) == len(kafka_bus._producer.reports) == 1
+
+
+@pytest.mark.django_db
+def test_an_in_process_row_is_marked_only_when_nothing_is_queued(
+    kafka_bus, publishing_handler
+):
+    """Whoever published it: the relay cannot tell what a handler caused."""
+    kafka_bus.publish("review.other", _event("review.other"))
+    _row(_event("review.unheard"))
+    assert relay.dispatch_pending() == (0, 1)
+    _due_again()
+    kafka_bus._producer.down = False
+    assert relay.dispatch_pending() == (1, 0)
+
+
+@pytest.mark.django_db
+def test_in_process_rows_cost_one_full_wait_per_pass(kafka_bus, publishing_handler, settings):
+    settings.STAPEL_BUS_FLUSH_TIMEOUT = 0.5
+    waits = []
+    real = kafka_bus._producer.flush
+
+    def flush(timeout=None):
+        waits.append(timeout)
+        time.sleep(timeout)
+        return real(timeout)
+
+    kafka_bus._producer.flush = flush
+    for _ in range(20):
+        _row(_event("review.notify"))
+    for _ in range(2):
+        waits.clear()
+        assert relay.dispatch_pending() == (0, 20)
+        assert waits == [0.5] + [0] * 19
+        _due_again()
+    assert len(publishing_handler) == 40
+
+
+@pytest.mark.django_db
+def test_a_row_of_an_in_process_backend_waits_for_its_handlers_message(
+    kafka_bus, settings, monkeypatch
+):
+    from stapel_core.bus import publish, router
+    from stapel_core.bus.backends.memory import MemoryBus
+    from stapel_core.bus.backends.routing import RoutingBus
+
+    settings.STAPEL_BUS_ROUTES = {"task.": "x.Kafka", "": "x.Memory"}
+    bus, memory = RoutingBus(), MemoryBus()
+    bus._backends = {"x.Kafka": kafka_bus, "x.Memory": memory}
+    monkeypatch.setattr(router, "_bus", bus)
+    kafka_bus._producer = QueueingProducer()
+    memory.subscribe("review.saved", lambda event: publish("task.a", _event("task.a")))
+    _row(_event("review.saved"))
+    assert relay.dispatch_pending() == (0, 1)
+    _due_again()
+    kafka_bus._producer.down = False
+    assert relay.dispatch_pending() == (1, 0)
+
+
+@pytest.mark.django_db
+def test_a_backend_that_registers_nothing_is_flushed_for_its_handlers_message(
+    settings, monkeypatch
+):
+    """A backend written against the abstract methods and flush() only."""
+    from stapel_core.bus import router
+    from stapel_core.comm.registry import action_registry
+
+    class Queueing(_Accepting):
+        def flush(self, timeout=5.0):
+            return len(self.sent)
+
+    bus = Queueing()
+    monkeypatch.setattr(router, "_bus", bus)
+    settings.STAPEL_COMM = {"ACTION_TRANSPORT": "inprocess"}
+    action_registry.subscribe("review.saved", lambda event: bus.publish("t", _event("t")))
+    try:
+        _row(_event("review.saved"))
+        assert relay.dispatch_pending() == (0, 1)
+    finally:
+        action_registry._subscribers.pop("review.saved")
 
 
 @pytest.mark.django_db

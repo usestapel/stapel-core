@@ -46,12 +46,19 @@ name. No migration, no new required setting.
   Before, one transaction held every row of the batch until the last was sent.
 - After a failure that means the broker cannot be reached, the pass leaves the
   other rows of that broker untouched for the next pass. Rows that go to another
-  broker of a `RoutingBus`, or to in-process subscribers, are still sent. A
-  message the broker refuses fails alone, as before.
+  broker of a `RoutingBus`, or to in-process subscribers, are still tried, at any
+  `--batch`: the one or two rows that showed the broker to be unreachable do not
+  count towards it. Nor does a row another relay holds; a pass looks at no more
+  than five times `--batch` rows to find its own. A message the broker refuses
+  fails alone, as before.
 - The next pass begins with the row that failed: a row whose broker cannot be
   reached counts the attempt and stays due instead of backing off, so one relay
-  keeps the order through an outage. Parking is unchanged. A refused message
-  backs off as before.
+  sends the rows that waited through an outage in their order. Two events can
+  still be overtaken: one that timed out while no other row of its broker was
+  waiting backs off, and a later event can be sent first; and an event committed
+  after the broker is back is sent right after its commit, before the relay has
+  sent the waiting ones. Parking is unchanged. A refused message backs off as
+  before.
 - A timeout on a working NATS or Redis connection can be the broker's fault or
   the event's own. The pass then tries the next due row of the same broker: if
   that one is taken, the first backs off as before and the pass goes on; if it
@@ -63,11 +70,17 @@ name. No migration, no new required setting.
   one relay sends fewer rows per second, on a mock broker with a round trip of
   1 / 5 / 20 ms about 3300 / 3000 / 2100 before and 450 / 140 / 40 now, not
   counting the pause between passes (`--batch` 100, `--interval` 1 s).
-- A row waits for, and is judged by, the backend that carries it and no other; an
-  in-process row waits for no bus. Before, one silent broker of a `RoutingBus`
-  left the rows of all others unmarked, and they were sent again.
+- A row waits for, and is judged by, the backend that carries it, not the queues
+  of the others. Before, one silent broker of a `RoutingBus` left the rows of all
+  others unmarked, and they were sent again. A row whose subscribers run in the
+  relay's process (in-process transport, `MemoryBus`) is judged as before: it is
+  marked only when nothing at all is left queued on the bus, because they can
+  publish there themselves, and otherwise they run again. Such rows cost a pass
+  at most one full `STAPEL_BUS_FLUSH_TIMEOUT` together; after any wait of the
+  pass has run out they do not wait, they only look whether the queues are empty.
 - On Kafka, a row that is not confirmed in time shortens the wait of the later
-  rows of the pass to a tenth. While the cluster does not answer at all, the
+  rows of the pass to a tenth, also after an in-process row has waited in vain.
+  While the cluster does not answer at all, the
   relay asks it before it queues another copy.
 - The hint of `stapel_outbox.W004` also names an unreachable broker.
 - `failed` in the relay's output counts the rows that were tried, not those left
@@ -91,6 +104,9 @@ name. No migration, no new required setting.
 - Redis Streams and Kafka do not read the new settings. Kafka is bounded by
   `STAPEL_BUS_FLUSH_TIMEOUT`; for Redis put `socket_connect_timeout` and
   `socket_timeout` into the query of `STAPEL_REDIS_BUS_URL`.
+- A best-effort publish inside a subscriber (`request_notification()` returns
+  `False` when it fails) is not retried by the outbox. With the new NATS defaults
+  a slow ack fails sooner; a host with a slow broker link raises the timeouts.
 - NATS and Redis: two events next to each other that both keep timing out look
   like an outage and hold back the later events of that broker.
 - While a broker is away, a backlog can hold rows that no pass has reached yet;

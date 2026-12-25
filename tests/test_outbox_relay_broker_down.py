@@ -125,6 +125,45 @@ def test_the_other_brokers_rows_are_sent_even_behind_a_full_batch(routed):
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("limit", [1, 2, 3])
+@pytest.mark.parametrize("error,tried", [(BrokerUnavailable, 1), (TimeoutError, 2)])
+def test_rows_of_an_unreachable_broker_use_up_no_limit(routed, error, tried, limit):
+    away, healthy = routed._backends["x.A"], routed._backends["x.B"]
+    away.error = error
+    _rows(*["a.x"] * 3, *["b.x"] * 5)
+    left = 5
+    while left:
+        sent = min(limit, left)
+        assert relay.dispatch_pending(limit=limit) == (sent, tried)
+        left -= sent
+    assert healthy.sent == ["b.x"] * 5
+    passes = -(-5 // limit)
+    assert _attempts() == [passes] * tried + [0] * (8 - tried)  # once per pass
+
+    away.down = False
+    assert relay.dispatch_pending() == (3, 0)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_pass_looks_at_a_bounded_number_of_rows_held_elsewhere(broker, monkeypatch):
+    pks = [row.pk for row in _rows(*["t"] * 12)]
+    real, held, looked = relay._lock_due, set(pks[:4]), []
+
+    def lock(pk, now):
+        looked.append(pk)
+        return None if pk in held else real(pk, now)
+
+    monkeypatch.setattr(relay, "_lock_due", lock)
+    assert relay.dispatch_pending(limit=1) == (1, 0)
+    assert looked == pks[:5]
+
+    held.update(pks)
+    looked.clear()
+    assert relay.dispatch_pending(limit=1) == (0, 0)
+    assert len(looked) == relay.SCAN_FACTOR
+
+
+@pytest.mark.django_db(transaction=True)
 def test_in_process_rows_are_sent_while_the_task_broker_is_away(broker, settings):
     settings.STAPEL_COMM = {"ACTION_TRANSPORT": "inprocess", "TASK_DISPATCH": "bus"}
     broker.down = True

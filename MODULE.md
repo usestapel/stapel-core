@@ -482,13 +482,23 @@ event. What happens to them:
   a transaction of its own. When a row fails because its broker cannot be
   reached (`BusBackend.broker_unavailable(exc)`), the other rows of that broker
   stay untouched, and the next pass begins with the failed row again, so one
-  relay keeps the order through an outage; the attempt counts towards parking.
+  relay sends the rows that waited through an outage in their order; the attempt
+  counts towards parking. Two events can be overtaken: one that timed out while
+  no other row of its broker was waiting backs off, and a later event can be sent
+  first; and an event committed after the broker is back is sent right after its
+  commit, before the relay has sent the waiting ones.
   A message that the broker refuses backs off alone. A timeout on a working NATS
   or Redis connection is checked with the next row of that broker, at the cost of
   at most one more timeout per pass: if it is taken, the first row backs off
-  alone. Rows of other brokers and
-  in-process rows are still sent: a row waits only for the backend that carries
-  it (`BusBackend.confirm(event_id, report, timeout)`). During a long outage rows that no pass has reached yet count
+  alone. Rows of other brokers and in-process rows are still tried, at any
+  `--batch`: the rows that showed a broker to be unreachable do not count towards
+  it, nor do rows held by another relay, of which a pass looks past a few (it
+  reads at most five times `--batch` rows). A row waits only for the backend that
+  carries it (`BusBackend.confirm(event_id, report, timeout)`); a row whose
+  subscribers run in the relay's process (in-process transport, `MemoryBus`) is
+  marked only when nothing at all is left queued on the bus, because they can
+  publish there themselves, and otherwise they run again. Together such rows cost
+  a pass at most one full flush timeout. During a long outage rows that no pass has reached yet count
   as due (`W004`, `checks.outbox`).
 - **Several relays at once.** Where the database has `SKIP LOCKED` (PostgreSQL,
   MySQL 8.0.1+, MariaDB 10.6+, Oracle) a relay passes over a row another relay

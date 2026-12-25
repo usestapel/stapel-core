@@ -108,6 +108,22 @@ def test_a_second_relay_passes_over_the_row_and_takes_the_next(bus):
 
 @requires_postgres
 @pytest.mark.django_db(transaction=True)
+def test_a_held_row_does_not_use_up_the_limit_of_a_second_relay(bus):
+    _rows(2)
+    second = []
+
+    def on_publish(event):
+        if not second:
+            second.append(None)
+            second[0] = _in_thread(lambda: relay.dispatch_pending(limit=1))
+
+    bus.on_publish = on_publish
+    assert relay.dispatch_pending(limit=1) == (1, 0)
+    assert second == [(1, 0)]
+
+
+@requires_postgres
+@pytest.mark.django_db(transaction=True)
 def test_relays_in_parallel_send_every_row_once(bus):
     _rows(200)
     start = threading.Barrier(4)
