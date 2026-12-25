@@ -16,11 +16,7 @@ from rest_framework import serializers
 from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
-from .authentication import (
-    cookie_csrf_enforced,
-    cookie_csrf_proof_ok,
-    cookie_origin_proof_ok,
-)
+from .authentication import cookie_csrf_enforced, cookie_csrf_proof_ok
 from .provider import jwt_provider
 from .utils import (
     extract_jwt_from_request,
@@ -33,13 +29,13 @@ from .utils import (
 logger = logging.getLogger(__name__)
 
 
-def _origin_refusal(request, proof_ok):
+def _origin_refusal(request):
     """The 403 for a request whose refresh cookie these views may not use, else
-    ``None``: with ``STAPEL_JWT_COOKIE_CSRF`` on it needs the origin proof."""
+    ``None``: with ``STAPEL_JWT_COOKIE_CSRF`` on a write needs the origin proof."""
     if (
         not cookie_csrf_enforced()
         or not request.COOKIES.get(jwt_cookie_names()[1])
-        or proof_ok(request)
+        or cookie_csrf_proof_ok(request)
     ):
         return None
     withhold_token_cookies(request)
@@ -55,12 +51,12 @@ class JWTLogoutView(View):
 
     Blacklists the current access/refresh tokens (via the provider's blacklist,
     backed by Django's cache), clears the JWT cookies, and logs out the Django
-    session. The origin rule applies to every method: GET logs out too.
+    session.
     """
 
     def post(self, request):
         """Handle POST logout request."""
-        refusal = _origin_refusal(request, cookie_origin_proof_ok)
+        refusal = _origin_refusal(request)
         if refusal is not None:
             return refusal
 
@@ -130,7 +126,7 @@ class JWTRefreshView(View):
                     'message': 'No refresh token provided'
                 }, status=400)
 
-            refusal = _origin_refusal(request, cookie_csrf_proof_ok)
+            refusal = _origin_refusal(request)
             if refusal is not None:
                 return refusal
 

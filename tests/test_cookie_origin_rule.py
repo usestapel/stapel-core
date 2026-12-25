@@ -222,38 +222,34 @@ class TestTheRefreshAndLogoutViews:
         assert response.cookies[ACCESS].value
 
     @unproven
-    @pytest.mark.parametrize("path, method", LOGOUT)
-    def test_logout_without_a_proof_changes_nothing(self, user, path, method, proof):
+    @pytest.mark.parametrize("path", ["/api/logout/", "/admin/logout/"])
+    def test_a_logout_write_without_a_proof_changes_nothing(self, user, path, proof):
         refresh = tokens(user)[1]
-        response = send(path, method=method, refresh=refresh, **proof)
+        response = send(path, refresh=refresh, **proof)
         assert response.status_code == 403
         assert ACCESS not in response.cookies and REFRESH not in response.cookies
         assert not jwt_provider.is_blacklisted(refresh)
 
     @proven
-    @pytest.mark.parametrize("path, method", LOGOUT)
-    def test_logout_with_a_proof_signs_out(self, user, path, method, proof):
+    def test_a_logout_write_with_a_proof_signs_out(self, user, proof):
         refresh = tokens(user)[1]
-        response = send(path, method=method, refresh=refresh, **proof)
+        response = send("/api/logout/", refresh=refresh, **proof)
         assert response.status_code == 200
         assert response.cookies[REFRESH].value == ""
         assert jwt_provider.is_blacklisted(refresh)
 
     @unproven
-    def test_the_admin_logout_changes_nothing_either(self, user, proof):
+    @pytest.mark.parametrize("path, status", [
+        ("/api/logout/", 200), ("/page/end-session/", 200), ("/admin/logout/", 302)])
+    def test_logout_by_get_asks_for_no_proof(self, user, path, status, proof):
         refresh = tokens(user)[1]
-        response = send("/admin/logout/", method="get", refresh=refresh, **proof)
-        assert response.status_code == 403
-        assert REFRESH not in response.cookies
-        assert not jwt_provider.is_blacklisted(refresh)
-
-    @proven
-    def test_the_admin_logout_with_a_proof(self, user, proof):
-        refresh = tokens(user)[1]
-        response = send("/admin/logout/", method="get", refresh=refresh, **proof)
-        assert response.status_code == 302
+        response = send(path, method="get", refresh=refresh, **proof)
+        assert response.status_code == status
         assert response.cookies[REFRESH].value == ""
         assert jwt_provider.is_blacklisted(refresh)
+
+    def test_refresh_has_no_get_form(self, user):
+        assert send("/api/refresh/", method="get", refresh=tokens(user)[1]).status_code == 405
 
     def test_logout_by_a_bearer_alone_needs_no_proof(self, user):
         access = tokens(user)[0]

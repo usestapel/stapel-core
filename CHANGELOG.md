@@ -30,10 +30,10 @@ default) only points 1 and 4 concern you; every response stays the same.**
    TLS, the host's own `https` origin counts only when Django knows that the
    request is https (`SECURE_PROXY_SSL_HEADER`) or the origin is in
    `CSRF_TRUSTED_ORIGINS`. A refresh token sent in the body is not affected.
-   Core's own refresh and logout views (`JWTRefreshView`, `JWTLogoutView`
-   and the admin logout built on it) follow the same rule when the refresh token comes from the cookie: 403, and
-   nothing is issued or signed out. The logout view asks for the proof on `GET`
-   as well, because it signs out on `GET`.
+   Core's own refresh and logout views (`JWTRefreshView`, `JWTLogoutView` and
+   the admin logout built on it) follow the same rule when the refresh token
+   comes from the cookie: a write without the proof gets 403, and nothing is
+   issued or signed out.
 
    The existing rules for a request authenticated by the access cookie are
    unchanged in this release: on `/api/`, a request that carries an
@@ -74,6 +74,11 @@ default) only points 1 and 4 concern you; every response stays the same.**
 
 - An empty environment variable no longer fails `manage.py check` for a
   container-shaped setting (`stapel_core.conf.E002`).
+
+### Known limits
+
+- The `GET` form of core's logout view and of the admin logout is unchanged in
+  this release. `JWTRefreshView` still has no `GET` form.
 
 ## [0.109.2] - 2026-12-25
 
