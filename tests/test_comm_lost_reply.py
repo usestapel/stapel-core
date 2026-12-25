@@ -34,7 +34,7 @@ import pytest
 
 from stapel_core.bus import liveness as liveness_mod
 from stapel_core.bus.liveness import ConsumerLiveness
-from stapel_core.comm import overflow
+from stapel_core.comm import backoff, overflow
 from stapel_core.comm import tasks as task_primitive
 from stapel_core.comm.exceptions import FunctionCallError
 from stapel_core.comm.functions import call
@@ -162,8 +162,14 @@ def _caller_dies_before_reading(monkeypatch):
     The provider has answered and the frame is on the shelf; this process
     never gets to look, because it is being restarted. Blanking the read is
     how a test says "killed here" without killing the test runner.
+
+    A killed process makes no second attempt either. The retry delay is a
+    uniform draw that starts at zero, so an undecorated one can be over
+    before the re-announced task is claimed: the retry then runs inside this
+    window and, with the read blanked, calls the provider again.
     """
     monkeypatch.setattr(overflow, "take_durable_reply", lambda *a, **k: None)
+    monkeypatch.setattr(backoff, "full_jitter", lambda ceiling: ceiling)
     try:
         yield
     finally:
