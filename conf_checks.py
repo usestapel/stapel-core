@@ -102,6 +102,9 @@ def check_structured_env_vars(app_configs=None, **kwargs):
     is a misconfiguration that stayed silent because nothing asked at boot, so
     the walk happens at ``manage.py check`` time too.
 
+    An empty or whitespace-only value is not a value: ``_raw`` skips it, and it
+    is not reported.
+
     Error, not warning: unlike W001 the process is NOT running a safe value.
     It is running whatever ``"auth,profiles"`` iterates to — twelve owners
     named after single characters — and every downstream type check passes.

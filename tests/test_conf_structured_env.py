@@ -104,6 +104,45 @@ def test_an_unset_env_var_leaves_the_default_alone(owners, monkeypatch):
     assert owners.DATA_OWNERS == []
 
 
+def _reported():
+    return [
+        f for f in check_structured_env_vars()
+        if f.id == E002_STRUCTURED_ENV_VAR and "STAPEL_TESTGDPR" in f.msg
+    ]
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t\n"])
+def test_a_blank_env_value_is_unset_for_the_read_and_the_check(owners, monkeypatch, blank):
+    for name in ("DATA_OWNERS", "ROUTING", "TAGS"):
+        monkeypatch.setenv(name, blank)
+    assert (owners.DATA_OWNERS, owners.ROUTING, owners.TAGS) == ([], {}, ())
+    assert _reported() == []
+
+
+@pytest.mark.parametrize("value", ["auth,profiles", '["auth"]', "0"])
+def test_any_other_env_value_is_refused_by_both(owners, monkeypatch, value):
+    monkeypatch.setenv("DATA_OWNERS", value)
+    with pytest.raises(ImproperlyConfigured):
+        owners.DATA_OWNERS
+    assert len(_reported()) == 1
+
+
+@pytest.mark.parametrize("value, reports", [("", 0), ("auth,profiles", 1)])
+def test_an_explicit_setting_wins_over_either(owners, monkeypatch, value, reports):
+    monkeypatch.setenv("DATA_OWNERS", value)
+    with override_settings(STAPEL_TESTGDPR={"DATA_OWNERS": ["auth"]}):
+        owners.reload()
+        assert owners.DATA_OWNERS == ["auth"]
+        assert len(_reported()) == reports
+    owners.reload()
+
+
+def test_a_blank_text_key_is_still_the_empty_text(monkeypatch):
+    ns = AppSettings("STAPEL_TESTTEXT", defaults={"TESTTEXT_LABEL": "default"})
+    monkeypatch.setenv("TESTTEXT_LABEL", "")
+    assert ns.TESTTEXT_LABEL == ""
+
+
 def test_a_container_key_closed_to_the_environment_is_not_double_reported(monkeypatch):
     """``no_env`` already ignores the variable — W001's territory, not this
     rule's. Refusing a read that never consults the environment would be a

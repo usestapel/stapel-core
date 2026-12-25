@@ -88,6 +88,11 @@ _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 _BLANK = object()
 
 
+def _env_blank(raw: str | None) -> bool:
+    """Unset, empty or whitespace only."""
+    return raw is None or not raw.strip()
+
+
 def parse_bool_word(raw: str) -> Any:
     """``True``/``False`` for a recognised word, :data:`_BLANK` for a blank one.
 
@@ -584,6 +589,8 @@ class AppSettings:
     def structured_env_vars(self) -> list[tuple[str, str]]:
         """``(key, env var name)`` pairs that are SET on a container-shaped key.
 
+        A blank value is not set, here and in :meth:`_raw`.
+
         The boot-time half of the refusal in :meth:`_raw` — the process-wide
         walk a system check reports, so the misconfiguration is found at
         deploy rather than the first time some code path happens to read the
@@ -594,7 +601,7 @@ class AppSettings:
             for key in self.structured_keys()
             if self._env_allowed(key)
             for name in self.env_var_names(key)
-            if name in os.environ
+            if not _env_blank(os.environ.get(name))
         ]
 
     def rejected_env_enum_vars(self) -> list[tuple[str, str, str, tuple[str, ...]]]:
@@ -829,10 +836,11 @@ class AppSettings:
         if self._env_allowed(key):
             for name in self.env_var_names(key):
                 env = os.environ.get(name)
-                if env is not None and not env.strip() and self.scalar_type(key):
+                structured = isinstance(self.defaults.get(key), _STRUCTURED_TYPES)
+                if _env_blank(env) and (structured or self.scalar_type(key)):
                     continue
                 if env is not None:
-                    if isinstance(self.defaults.get(key), _STRUCTURED_TYPES):
+                    if structured:
                         self._refuse_structured_env(key, name, env)
                     if key in self.env_enum and env not in self.env_vocabulary(key):
                         self._refuse_env_enum(key, name, env)
