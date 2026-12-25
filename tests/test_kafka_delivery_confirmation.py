@@ -251,7 +251,15 @@ def closed_kafka(monkeypatch):
     monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", f"127.0.0.1:{free_port()}")
     from stapel_core.bus.backends.kafka import KafkaBus
 
-    return KafkaBus()
+    bus = KafkaBus()
+    yield bus
+    # A producer with a message queued is never released: it goes on connecting
+    # to its port, which a later test may be listening on.
+    if bus._producer is not None:
+        bus._producer.purge()
+        bus.flush(5)
+        assert bus._queued == {}
+        bus._producer = None
 
 
 class _Accepting(BusBackend):
