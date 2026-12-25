@@ -1,6 +1,8 @@
 # Changelog
 
-## [0.109.1] - 2026-12-25
+## [0.109.2] - 2026-12-25
+
+0.109.1 was tagged but never published; 0.109.2 is the same change.
 
 ### Upgrade
 
