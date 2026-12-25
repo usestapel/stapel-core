@@ -2614,7 +2614,7 @@ the rule by itself (0.109.3: to both cookies):
 
 | The request is authenticated by | Where the rule applies |
 |---|---|
-| the access cookie | `JWTCookieAuthentication`; in front of a Django view or `SessionAuthentication` it is Django's own CSRF check, which `X-Requested-With` satisfies under `/api/` |
+| the access cookie | `JWTCookieAuthentication`; in front of a Django view or `SessionAuthentication` it is Django's own CSRF check, which under `/api/` lets a request with `X-Requested-With`, `Authorization` or `X-API-Key` pass |
 | the refresh cookie (`JWT_REFRESH_ALLOWED`, no valid access token) | `JWTCookieAuthentication`; `CsrfExemptAPIMiddleware` exempts an `/api/` request with that cookie alone only when it proves its origin |
 | a cookie of a WebSocket handshake | the origin allowlist (`django/jwt/ws_origin.py`), whatever the switch says |
 | a bearer header | nowhere, unless an access cookie comes with it: the cookie is read first, so it is the credential |

@@ -25,9 +25,10 @@ default) only points 1 and 4 concern you; every response stays the same.**
    without a user where it is open to anonymous callers; it answers 403 now.
 3. With the check on, a client that sends both a bearer header and a JWT access
    cookie is authenticated by the cookie, also when the two name different
-   users, and without `Origin`, `Referer` or `X-Requested-With` its writes get
-   403. This is unchanged. Send one of the headers, or no cookie. A bearer
-   header alone, or a valid one next to only a refresh cookie, needs no proof.
+   users; without `Origin`, `Referer` or `X-Requested-With` its writes get 403
+   from every view whose first authenticator is `JWTCookieAuthentication`. This
+   is unchanged. Send one of the headers, or no cookie. A bearer header alone,
+   or a valid one next to only a refresh cookie, needs no proof.
 4. An empty or whitespace-only environment variable named like a list, tuple,
    set or dict setting (`DATA_OWNERS=`) counts as unset. Before, it was
    `stapel_core.conf.E002` and reading the key raised `ImproperlyConfigured`. A
