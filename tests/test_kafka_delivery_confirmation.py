@@ -437,14 +437,25 @@ def test_a_handlers_message_is_queued_while_the_cluster_is_silent(
     assert relay.dispatch_pending() == (0, 1)
     row.refresh_from_db()
     assert row.dispatched_at is None
-    assert len(closed_kafka._producer) == 1
+    # Not len(producer): that also counts the client's own error events.
+    assert list(closed_kafka._queued.values()) == [1]
 
     event = _event("review.own")
     closed_kafka.publish("a.topic", event)
     with pytest.raises(BrokerUnavailable):
         closed_kafka.publish("a.topic", event)
     closed_kafka.publish("b.topic", event)
-    assert len(closed_kafka._producer) == 3
+    assert list(closed_kafka._queued.values()) == [1, 1, 1]
+
+    # The client reports every message it held, once.
+    reports = []
+    monkeypatch.setattr(
+        closed_kafka, "_delivery_callback", lambda err, msg: reports.append(msg.topic())
+    )
+    closed_kafka._producer.purge()
+    closed_kafka.flush(5)
+    assert len(reports) == 3 and reports.count("a.topic") == reports.count("b.topic") == 1
+    assert closed_kafka._queued == {}
 
 
 @pytest.mark.django_db
