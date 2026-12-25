@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.109.1] - 2026-12-25
 
 ### Upgrade
 
@@ -70,7 +70,9 @@ name. No migration, no new required setting.
   one more timeout per broker and pass. `BusBackend.certainly_unavailable(exc)`
   tells a backend's certain answers (no connection; Kafka asks the cluster).
 - The relay waits for the confirmation of every row, not once per batch. NATS and
-  Redis Streams acknowledge inside the publish and pay nothing for it. On Kafka
+  Redis Streams acknowledge inside the publish and pay nothing for the
+  confirmation; the transaction per row costs under about 0.5 ms a row (300 rows
+  on NATS: 0.09 → 0.20 s). On Kafka
   one relay sends fewer rows per second, on a mock broker with a round trip of
   1 / 5 / 20 ms about 3300 / 3000 / 2100 before and 450 / 140 / 40 now, not
   counting the pause between passes (`--batch` 100, `--interval` 1 s).
