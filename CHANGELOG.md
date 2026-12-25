@@ -9,10 +9,15 @@ default) only points 1 and 4 concern you; every response stays the same.**
 
 1. New check `stapel_core.jwt.W005` (Warning): this service accepts JWT cookies
    and `STAPEL_JWT_COOKIE_CSRF` is off. Set it to `True` after reading points 2
-   and 3, or keep it off on purpose with
-   `SILENCED_SYSTEM_CHECKS = ["stapel_core.jwt.W005"]` and the reason written
-   next to it. It never stops a process; `manage.py check --fail-level WARNING`
-   does fail on it.
+   and 3, or keep it off on purpose: add `"stapel_core.jwt.W005"` to
+   `SILENCED_SYSTEM_CHECKS` with the reason in a comment next to it.
+   `STAPEL_SECURITY_CHECK_WAIVERS` is for security-critical ids and does not
+   silence this one. The check never stops a process, but
+   `manage.py check --fail-level WARNING` fails on it, and after silencing it
+   fails on `stapel_core.check_guard.W001`, which lists the silenced ids. To
+   keep such a build green with the setting off, silence both:
+   `SILENCED_SYSTEM_CHECKS = ["stapel_core.jwt.W005", "stapel_core.check_guard.W001"]`.
+   The second entry also ends the listing of any other id you silence.
 2. With the check on, a write that does not prove its origin is no longer signed
    in from the refresh cookie; it is handled as a request without that cookie
    (401 where a user is required). It gets no renewed access cookie either. A

@@ -2631,7 +2631,8 @@ A view whose answer must not carry a renewed cookie calls
 accepts JWT cookies while the switch is off: a cookie name is set, and
 `MIDDLEWARE` or DRF's default authentication classes contain core's JWT class or
 a subclass. To keep it off on purpose, list the id in `SILENCED_SYSTEM_CHECKS`
-with the reason written next to it.
+with the reason written next to it; under `check --fail-level WARNING` list
+`stapel_core.check_guard.W001` too, which otherwise reports the silenced id.
 
 **Minting from credentials happens in exactly one view.**
 `JWTCookieLoginView` (`django/jwt/login_views.py`) is the admin login form —

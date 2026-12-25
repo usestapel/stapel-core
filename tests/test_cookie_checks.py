@@ -1,8 +1,14 @@
 """``stapel_core.jwt.W005``: JWT sessions in cookies, the origin check off."""
+from contextlib import nullcontext
+from io import StringIO
+
 import pytest
 from django.core.checks import WARNING, registry
+from django.core.management import call_command
+from django.core.management.base import SystemCheckError
 from django.test import override_settings
 
+from stapel_core.django import check_guard  # noqa: F401  registers its check
 from stapel_core.django.jwt.authentication import JWTCookieAuthentication
 from stapel_core.django.jwt.cookie_checks import W005_COOKIE_CSRF_OFF, check_cookie_csrf
 from stapel_core.django.jwt.middleware import JWTAuthMiddleware
@@ -63,10 +69,19 @@ def test_not_raised_where_no_cookie_is_read(settings):
     assert found(**settings, STAPEL_JWT_COOKIE_CSRF=False) == []
 
 
-def test_the_ordinary_setting_silences_it():
-    (finding,) = found(MIDDLEWARE=MIDDLEWARE, STAPEL_JWT_COOKIE_CSRF=False)
-    with override_settings(SILENCED_SYSTEM_CHECKS=["stapel_core.jwt.W005"]):
-        assert finding.is_silenced()
+@pytest.mark.parametrize("silenced, green", [
+    ([], False),
+    (["stapel_core.jwt.W005"], False),
+    (["stapel_core.jwt.W005", "stapel_core.check_guard.W001"], True),
+], ids=["nothing", "this-id", "both-ids"])
+def test_what_keeps_a_build_that_fails_on_warnings_green(silenced, green):
+    outcome = nullcontext() if green else pytest.raises(SystemCheckError)
+    with override_settings(**NO_COOKIES), override_settings(
+        MIDDLEWARE=MIDDLEWARE, STAPEL_JWT_COOKIE_CSRF=False, SILENCED_SYSTEM_CHECKS=silenced
+    ), outcome:
+        call_command(
+            "check", tags=["stapel_jwt_cookie", "stapel_check_guard"],
+            fail_level="WARNING", stdout=StringIO(), stderr=StringIO())
 
 
 def test_it_is_registered():

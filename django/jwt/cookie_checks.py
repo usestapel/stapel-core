@@ -60,7 +60,9 @@ def check_cookie_csrf(app_configs=None, **kwargs):
             "with an unsafe method then needs X-Requested-With: XMLHttpRequest, "
             "or an Origin (or Referer) of this host or of CSRF_TRUSTED_ORIGINS. "
             f"To keep it off on purpose, add '{W005_COOKIE_CSRF_OFF}' to "
-            "SILENCED_SYSTEM_CHECKS with the reason written next to it."
+            "SILENCED_SYSTEM_CHECKS with the reason written next to it. "
+            "stapel_core.check_guard.W001 then lists the silenced id; a build "
+            "that runs check --fail-level WARNING silences that id as well."
         ),
         id=W005_COOKIE_CSRF_OFF,
     )]
