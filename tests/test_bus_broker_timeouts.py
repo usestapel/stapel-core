@@ -12,7 +12,6 @@ import socket
 import subprocess
 import threading
 import time
-from concurrent.futures import CancelledError
 
 import pytest
 
@@ -52,12 +51,26 @@ def bus(settings):
     yield bus
     # The backend has no public close; a client left open keeps reconnecting.
     if bus._nc is not None:
-        # close() of a client that is reconnecting can end in CancelledError.
-        with contextlib.suppress(CancelledError):
-            asyncio.run_coroutine_threadsafe(bus._nc.close(), bus._loop).result(5)
-        assert bus._nc.is_closed
+        asyncio.run_coroutine_threadsafe(_closed(bus._nc), bus._loop).result(10)
     if bus._loop is not None:
+        # Nothing can reconnect once the loop has stopped.
         bus._loop.call_soon_threadsafe(bus._loop.stop)
+        deadline = time.monotonic() + 5
+        while bus._loop.is_running() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not bus._loop.is_running()
+
+
+async def _closed(client) -> None:
+    """Close *client*, again if a reconnect in progress outlived the first try.
+
+    ``close()`` cancels the reconnect; ``asyncio.wait_for`` of Python 3.11 can
+    lose that cancellation, and ``close()`` itself can end in CancelledError or
+    in the error of the lost socket.
+    """
+    while not client.is_closed:
+        with contextlib.suppress(asyncio.CancelledError, OSError):
+            await client.close()
 
 
 def _event(**payload) -> Event:
