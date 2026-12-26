@@ -280,10 +280,11 @@ def test_an_event_that_alone_times_out_holds_nothing_back(broker, limit):
 
     broker.silent = {"bad"}
     bad, *_ = _rows("bad", *["good"] * 5)
+    began = timezone.now()
     delivered, failed = relay.dispatch_pending(limit=limit)
     assert (delivered, failed) == ((5, 1) if limit == 100 else (1, 1))
     bad.refresh_from_db()
-    assert bad.attempts == 1 and bad.next_attempt_at > timezone.now() + timedelta(seconds=1)
+    assert bad.attempts == 1 and bad.next_attempt_at >= began + timedelta(seconds=2)
     for _ in range(4):
         relay.dispatch_pending(limit=limit)
     assert broker.sent == ["good"] * 5

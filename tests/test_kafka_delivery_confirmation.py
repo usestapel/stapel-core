@@ -23,6 +23,10 @@ import types
 import pytest
 from django.utils import timezone
 
+from stapel_core.bus.backends.kafka import (
+    CONFIRM_SLICES,
+    PUBLISH_PROBE_TIMEOUT,
+)
 from stapel_core.bus.base import BusBackend
 from stapel_core.bus.delivery import (
     DELIVERED,
@@ -168,7 +172,8 @@ def test_failed_report_with_an_empty_queue_leaves_the_row_unsent(kafka_bus, erro
 @pytest.mark.django_db
 def test_real_producer_timeout_leaves_the_row_unsent(kafka_bus, settings):
     """librdkafka itself, against an address nothing listens on."""
-    settings.STAPEL_BUS_FLUSH_TIMEOUT = 5  # longer than the message timeout
+    # Far longer than the message timeout; the wait ends at the report.
+    settings.STAPEL_BUS_FLUSH_TIMEOUT = 60
     confluent_kafka = pytest.importorskip("confluent_kafka")
     kafka_bus._producer = confluent_kafka.Producer({
         "bootstrap.servers": "127.0.0.1:1",
@@ -199,29 +204,39 @@ def test_batch_confirms_only_the_delivered_event(kafka_bus):
 
 
 class WaitingProducer(FakeProducer):
-    """flush() takes its whole timeout while a message is held, as librdkafka's."""
+    """flush() takes its whole timeout while a message is held, as librdkafka's,
+    on a clock that only this wait moves."""
+
+    def __init__(self, script, clock):
+        super().__init__(script)
+        self.clock = clock
 
     def flush(self, timeout=None):
-        started = time.monotonic()
         held = super().flush(timeout)
         if held:
-            time.sleep(max(0, timeout - (time.monotonic() - started)))
+            self.clock[0] += timeout
         return held
 
 
 @pytest.mark.django_db
-def test_a_silent_partition_costs_one_wait_per_pass(kafka_bus, settings):
+def test_a_silent_partition_costs_one_wait_per_pass(kafka_bus, settings, monkeypatch):
+    from stapel_core.bus.backends import kafka as kafka_module
+
+    clock = [1000.0]
+    monkeypatch.setattr(
+        kafka_module, "time", types.SimpleNamespace(monotonic=lambda: clock[0])
+    )
     settings.STAPEL_BUS_FLUSH_TIMEOUT = 1
     stuck = [_event("review.stuck") for _ in range(3)]
     good = [_event("review.good") for _ in range(6)]
     for event in (stuck[0], *good[:3], stuck[1], *good[3:], stuck[2]):
         _row(event)
-    kafka_bus._producer = WaitingProducer({e.event_id: "hold" for e in stuck})
+    kafka_bus._producer = WaitingProducer({e.event_id: "hold" for e in stuck}, clock)
 
-    started = time.monotonic()
     assert relay.dispatch_pending() == (6, 3)
-    # One full wait, two of a tenth, and six rows that wait for nobody else.
-    assert time.monotonic() - started < 1.9
+    # One full wait, two of a tenth, and six rows that wait for nobody else:
+    # one slice each, the shortest flush() call there is while others are held.
+    assert clock[0] - 1000.0 == pytest.approx(1 + 0.1 + 0.1 + 6 * CONFIRM_SLICES[0])
     assert set(
         OutboxEvent.objects.filter(dispatched_at=None).values_list("topic", flat=True)
     ) == {"review.stuck"}
@@ -264,6 +279,30 @@ def closed_kafka(monkeypatch):
         bus._producer = None
 
 
+def _record_waits(bus, monkeypatch) -> dict:
+    """What a real bus is asked to wait for, and for how long at most."""
+    asked = {"confirm": [], "unacknowledged": [], "cluster": []}
+    confirm, unacknowledged = bus.confirm, bus.unacknowledged
+    reachable = bus._brokers_reachable
+
+    def record_confirm(event_id, report, timeout):
+        asked["confirm"].append(timeout)
+        return confirm(event_id, report, timeout)
+
+    def record_unacknowledged(timeout):
+        asked["unacknowledged"].append(timeout)
+        return unacknowledged(timeout)
+
+    def record_reachable(client, timeout):
+        asked["cluster"].append(timeout)
+        return reachable(client, timeout)
+
+    monkeypatch.setattr(bus, "confirm", record_confirm)
+    monkeypatch.setattr(bus, "unacknowledged", record_unacknowledged)
+    monkeypatch.setattr(bus, "_brokers_reachable", record_reachable)
+    return asked
+
+
 class _Accepting(BusBackend):
     def __init__(self):
         self.sent = []
@@ -292,10 +331,12 @@ def test_rows_of_another_broker_do_not_wait_for_a_closed_kafka(
     for _ in range(4):
         _row(_event("n.x"))
 
-    started = time.monotonic()
+    asked = _record_waits(closed_kafka, monkeypatch)
     assert relay.dispatch_pending() == (4, 1)
     # The wait for the report and the question to the cluster, once each.
-    assert time.monotonic() - started < 1 + 2 + 0.9
+    assert asked == {
+        "confirm": [1], "unacknowledged": [], "cluster": [PUBLISH_PROBE_TIMEOUT]
+    }
     assert other.sent == ["n.x"] * 4
     assert relay.dispatch_pending() == (0, 1)
 
@@ -312,10 +353,13 @@ def test_in_process_rows_behind_a_closed_task_broker_add_no_wait(
     _row(_event("task.a"))
     for _ in range(3):
         _row(_event("listing.saved"))
-    started = time.monotonic()
+    asked = _record_waits(closed_kafka, monkeypatch)
     # The task is still queued, so none of them is marked.
     assert relay.dispatch_pending() == (0, 4)
-    assert time.monotonic() - started < 1 + 2 + 0.9
+    assert asked == {
+        "confirm": [1], "unacknowledged": [0, 0, 0],
+        "cluster": [PUBLISH_PROBE_TIMEOUT],
+    }
 
 
 class QueueingProducer(FakeProducer):
