@@ -2630,8 +2630,9 @@ and the access cookie if there is one, hold a valid token of that user. When the
 bearer or one of these cookies is invalid, expired, revoked or of another user,
 the proof is needed. Django's own CSRF check is separate and unchanged. As
 before, on a service with `JWT_REFRESH_ALLOWED` the middleware removes the JWT
-cookies of a request that carries a revoked token, also when one of these views
-answers it 403; it skips paths that contain `/logout/`.
+cookies of a request that carries a revoked token or a token of a deactivated
+account, also when one of these views answers it 403; it skips paths that
+contain `/logout/`.
 
 A view whose answer must not carry a renewed cookie calls
 `withhold_token_cookies(request)`

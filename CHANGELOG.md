@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased] - 0.109.3
+## [0.109.3] - 2026-12-26
 
 ### Upgrade
 
@@ -35,11 +35,12 @@ default) only points 1 and 4 concern you; every response stays the same.**
    `CSRF_TRUSTED_ORIGINS`. A refresh token sent in the body is not affected.
    Core's own refresh and logout views (`JWTRefreshView`, `JWTLogoutView` and
    the admin logout built on it) follow the same rule when the refresh token
-   comes from the cookie: a write without the proof gets 403, and nothing is
-   issued or signed out. The one exception is in point 3. As before, on a
+   comes from the cookie: a write without the proof gets 403, and no token is
+   issued or revoked. The one exception is in point 3. As before, on a
    service with `JWT_REFRESH_ALLOWED` the middleware removes the JWT cookies of
-   a request that carries a revoked token, also when one of these views answers
-   it 403; it skips paths that contain `/logout/`.
+   a request that carries a revoked token or a token of a deactivated account,
+   also when one of these views answers it 403; it skips paths that contain
+   `/logout/`.
 
    The existing rules for a request authenticated by the access cookie are
    unchanged in this release: on `/api/`, a request that carries an
