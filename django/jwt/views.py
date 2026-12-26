@@ -29,13 +29,37 @@ from .utils import (
 logger = logging.getLogger(__name__)
 
 
+def _bearer_of_the_same_user(request) -> bool:
+    """Is the credential a valid bearer header of the refresh cookie's user?
+
+    The middleware skips ``/logout/`` paths, so nothing is established when
+    these views run. ``validate_token`` is what ``JWTCookieAuthentication``
+    asks about a bearer. An access cookie is read before the header, so next to
+    one the header is not the credential. A cookie token that is not valid
+    names nobody.
+    """
+    access_cookie, _ = jwt_cookie_names()
+    if request.COOKIES.get(access_cookie):
+        return False
+    bearer, refresh_token = extract_jwt_from_request(request)
+    if not bearer or not refresh_token:
+        return False
+    claims = jwt_provider.validate_token(bearer)
+    if not claims or not claims.get("user_id"):
+        return False
+    owner = jwt_provider.manager.validate_refresh_token(refresh_token)
+    return bool(owner) and str(owner.get("user_id")) == str(claims["user_id"])
+
+
 def _origin_refusal(request):
     """The 403 for a request whose refresh cookie these views may not use, else
-    ``None``: with ``STAPEL_JWT_COOKIE_CSRF`` on a write needs the origin proof."""
+    ``None``: with ``STAPEL_JWT_COOKIE_CSRF`` on a write needs the origin proof
+    or a valid bearer header of the same user."""
     if (
         not cookie_csrf_enforced()
         or not request.COOKIES.get(jwt_cookie_names()[1])
         or cookie_csrf_proof_ok(request)
+        or _bearer_of_the_same_user(request)
     ):
         return None
     withhold_token_cookies(request)

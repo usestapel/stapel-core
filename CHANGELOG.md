@@ -18,9 +18,12 @@ default) only points 1 and 4 concern you; every response stays the same.**
    keep such a build green with the setting off, silence both:
    `SILENCED_SYSTEM_CHECKS = ["stapel_core.jwt.W005", "stapel_core.check_guard.W001"]`.
    The second entry also ends the listing of any other id you silence.
-2. With the check on, a write that does not prove its origin is no longer signed
-   in from the refresh cookie; it is handled as a request without that cookie
-   (401 where a user is required). It gets no renewed access cookie either. A
+2. With the check on, a write that does not prove its origin is no longer
+   signed in from the refresh cookie; it is handled as a request without that
+   cookie. A view that requires a user and gets none answers 401 where its
+   first authenticator is `JWTCookieAuthentication` and no access cookie is
+   sent, and 403 where the first authenticator is `SessionAuthentication` or an
+   access cookie is sent too. The write gets no renewed access cookie either. A
    write is any method but GET, HEAD, OPTIONS and TRACE; the proof is
    `X-Requested-With: XMLHttpRequest`, or an `Origin` (absent one, a `Referer`)
    of this host or of `CSRF_TRUSTED_ORIGINS`. Browsers send `Origin` by
@@ -33,18 +36,28 @@ default) only points 1 and 4 concern you; every response stays the same.**
    Core's own refresh and logout views (`JWTRefreshView`, `JWTLogoutView` and
    the admin logout built on it) follow the same rule when the refresh token
    comes from the cookie: a write without the proof gets 403, and nothing is
-   issued or signed out.
+   issued or signed out. The one exception is in point 3.
 
    The existing rules for a request authenticated by the access cookie are
    unchanged in this release: on `/api/`, a request that carries an
    `Authorization` or `X-API-Key` header, or a valid Django CSRF token, is
-   handled as before. They are revisited in 0.110.0.
+   handled as before. They are revisited in 0.110.0. Core's own refresh, logout
+   and admin logout views are the exception: there a write that sends the
+   refresh cookie needs the proof whatever else it carries (an access cookie, an
+   `X-API-Key` header, a Django CSRF token), except a valid bearer header of the
+   same user.
 3. With the check on, a client that sends both a bearer header and a JWT access
    cookie is authenticated by the cookie, also when the two name different
    users; without `Origin`, `Referer` or `X-Requested-With` its writes get 403
    from every view whose first authenticator is `JWTCookieAuthentication`. This
    is unchanged. Send one of the headers, or no cookie. A bearer header alone,
-   or a valid one next to only a refresh cookie, needs no proof.
+   or a valid one next to only a refresh cookie, needs no proof. At core's own
+   refresh, logout and admin logout views the second case is a valid bearer
+   header of the same user: the refresh cookie holds a valid token of the user
+   the bearer names. An invalid, expired or revoked bearer, one of another user,
+   and one next to an access cookie do not count there. Django's own CSRF check
+   is separate and unchanged; it applies to the admin logout, which is not under
+   `/api/`.
 4. An empty or whitespace-only environment variable named like a list, tuple,
    set or dict setting (`DATA_OWNERS=`) counts as unset. Before, it was
    `stapel_core.conf.E002` and reading the key raised `ImproperlyConfigured`. A

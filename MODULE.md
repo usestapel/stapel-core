@@ -2615,14 +2615,19 @@ the rule by itself (0.109.3: to both cookies):
 | Cookie | What the rule does |
 |---|---|
 | the access cookie | `JWTCookieAuthentication` answers a write without the proof 403 |
-| the refresh cookie (`JWT_REFRESH_ALLOWED`) | a write without the proof is handled by `JWTAuthMiddleware` as a request without that cookie: nobody is signed in from it, no access token is minted or renewed. Nothing is refused on its account; a view that requires a user answers 401 |
+| the refresh cookie (`JWT_REFRESH_ALLOWED`) | a write without the proof is handled by `JWTAuthMiddleware` as a request without that cookie: nobody is signed in from it, no access token is minted or renewed. Nothing is refused on its account. A view that requires a user and gets none answers 401 where its first authenticator is `JWTCookieAuthentication` and no access cookie is sent, and 403 where the first authenticator is `SessionAuthentication` or an access cookie is sent too |
 | a cookie of a WebSocket handshake | the origin allowlist (`django/jwt/ws_origin.py`), whatever the switch says |
 
 A bearer header needs no proof, unless an access cookie comes with it: the
 cookie is read first, so it is the credential. A view that reads the refresh
 token itself, from the body or from the cookie, decides about it itself.
 Core's own `JWTRefreshView` and `JWTLogoutView` follow the rule when the refresh
-token comes from the cookie, and answer a write without the proof 403.
+token comes from the cookie, and answer a write without the proof 403. This
+includes the admin logout built on the latter. There a write that sends the
+refresh cookie needs the proof whatever else it carries, except a valid bearer
+header of the same user: no access cookie is sent, and the refresh cookie holds
+a valid token of the user the bearer names. An invalid, expired or revoked
+bearer does not count. Django's own CSRF check is separate and unchanged.
 
 A view whose answer must not carry a renewed cookie calls
 `withhold_token_cookies(request)`
