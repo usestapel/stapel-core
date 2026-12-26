@@ -2605,12 +2605,12 @@ cookie proves its origin with `X-Requested-With: XMLHttpRequest`, or with an
 | Function | Methods | Use |
 |---|---|---|
 | `enforce_cookie_csrf(request)` | all but GET, HEAD, OPTIONS, TRACE | raises DRF's `PermissionDenied`; for a host's own cookie authenticator |
-| `enforce_cookie_origin(request)` | every method | the same for an endpoint that changes state on `GET` (0.109.3) |
+| `enforce_cookie_origin(request)` | every method | the same for an endpoint that changes state on `GET` (0.109.4) |
 | `cookie_csrf_proof_ok(request)`, `cookie_origin_proof_ok(request)` | as above | the predicates; a plain Django view asks them and answers 403 itself |
 
 None of the four is gated by the switch, and none looks at the credential:
 call them for a request authenticated by a cookie. The switch makes core apply
-the rule by itself (0.109.3: to both cookies):
+the rule by itself (0.109.4: to both cookies):
 
 | Cookie | What the rule does |
 |---|---|

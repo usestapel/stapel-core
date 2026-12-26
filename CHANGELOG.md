@@ -1,6 +1,8 @@
 # Changelog
 
-## [0.109.3] - 2026-12-26
+## [0.109.4] - 2026-12-26
+
+0.109.3 was tagged but not published; this release carries its content unchanged. Upgrade from 0.109.2 directly to 0.109.4.
 
 ### Upgrade
 
@@ -99,6 +101,10 @@ default) only points 1 and 4 concern you; every response stays the same.**
 
 - The `GET` form of core's logout view and of the admin logout is unchanged in
   this release. `JWTRefreshView` still has no `GET` form.
+
+## [0.109.3] - 2026-12-26
+
+Tagged, not published — see 0.109.4.
 
 ## [0.109.2] - 2026-12-25
 
