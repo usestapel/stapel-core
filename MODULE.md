@@ -2625,9 +2625,13 @@ Core's own `JWTRefreshView` and `JWTLogoutView` follow the rule when the refresh
 token comes from the cookie, and answer a write without the proof 403. This
 includes the admin logout built on the latter. There a write that sends the
 refresh cookie needs the proof whatever else it carries, except a valid bearer
-header of the same user: no access cookie is sent, and the refresh cookie holds
-a valid token of the user the bearer names. An invalid, expired or revoked
-bearer does not count. Django's own CSRF check is separate and unchanged.
+header of the user whom all JWT cookies of the request name: the refresh cookie,
+and the access cookie if there is one, hold a valid token of that user. When the
+bearer or one of these cookies is invalid, expired, revoked or of another user,
+the proof is needed. Django's own CSRF check is separate and unchanged. As
+before, on a service with `JWT_REFRESH_ALLOWED` the middleware removes the JWT
+cookies of a request that carries a revoked token, also when one of these views
+answers it 403; it skips paths that contain `/logout/`.
 
 A view whose answer must not carry a renewed cookie calls
 `withhold_token_cookies(request)`

@@ -19,6 +19,7 @@ from rest_framework.views import APIView
 from .authentication import cookie_csrf_enforced, cookie_csrf_proof_ok
 from .provider import jwt_provider
 from .utils import (
+    _bearer_header_token,
     extract_jwt_from_request,
     jwt_cookie_names,
     load_user_by_uid,
@@ -30,25 +31,29 @@ logger = logging.getLogger(__name__)
 
 
 def _bearer_of_the_same_user(request) -> bool:
-    """Is the credential a valid bearer header of the refresh cookie's user?
+    """Do a valid bearer header and the JWT cookies all name one user?
+
+    The refresh cookie must hold a valid token of the bearer's user, and so
+    must the access cookie when there is one: these views read it before the
+    header, and with one user behind all three the order does not matter. A
+    token that is not valid names nobody.
 
     The middleware skips ``/logout/`` paths, so nothing is established when
     these views run. ``validate_token`` is what ``JWTCookieAuthentication``
-    asks about a bearer. An access cookie is read before the header, so next to
-    one the header is not the credential. A cookie token that is not valid
-    names nobody.
+    asks about a bearer and about the access cookie.
     """
-    access_cookie, _ = jwt_cookie_names()
-    if request.COOKIES.get(access_cookie):
+    access_cookie, refresh_cookie = (request.COOKIES.get(n) for n in jwt_cookie_names())
+    bearer = _bearer_header_token(request)
+    if not bearer or not refresh_cookie:
         return False
-    bearer, refresh_token = extract_jwt_from_request(request)
-    if not bearer or not refresh_token:
-        return False
-    claims = jwt_provider.validate_token(bearer)
-    if not claims or not claims.get("user_id"):
-        return False
-    owner = jwt_provider.manager.validate_refresh_token(refresh_token)
-    return bool(owner) and str(owner.get("user_id")) == str(claims["user_id"])
+    claims = [
+        jwt_provider.validate_token(bearer),
+        jwt_provider.manager.validate_refresh_token(refresh_cookie),
+    ]
+    if access_cookie:
+        claims.append(jwt_provider.validate_token(access_cookie))
+    users = {str((c or {}).get("user_id") or "") for c in claims}
+    return len(users) == 1 and "" not in users
 
 
 def _origin_refusal(request):

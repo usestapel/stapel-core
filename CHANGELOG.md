@@ -36,7 +36,10 @@ default) only points 1 and 4 concern you; every response stays the same.**
    Core's own refresh and logout views (`JWTRefreshView`, `JWTLogoutView` and
    the admin logout built on it) follow the same rule when the refresh token
    comes from the cookie: a write without the proof gets 403, and nothing is
-   issued or signed out. The one exception is in point 3.
+   issued or signed out. The one exception is in point 3. As before, on a
+   service with `JWT_REFRESH_ALLOWED` the middleware removes the JWT cookies of
+   a request that carries a revoked token, also when one of these views answers
+   it 403; it skips paths that contain `/logout/`.
 
    The existing rules for a request authenticated by the access cookie are
    unchanged in this release: on `/api/`, a request that carries an
@@ -45,19 +48,20 @@ default) only points 1 and 4 concern you; every response stays the same.**
    and admin logout views are the exception: there a write that sends the
    refresh cookie needs the proof whatever else it carries (an access cookie, an
    `X-API-Key` header, a Django CSRF token), except a valid bearer header of the
-   same user.
+   user whom all JWT cookies of the request name, see point 3.
 3. With the check on, a client that sends both a bearer header and a JWT access
    cookie is authenticated by the cookie, also when the two name different
    users; without `Origin`, `Referer` or `X-Requested-With` its writes get 403
    from every view whose first authenticator is `JWTCookieAuthentication`. This
    is unchanged. Send one of the headers, or no cookie. A bearer header alone,
    or a valid one next to only a refresh cookie, needs no proof. At core's own
-   refresh, logout and admin logout views the second case is a valid bearer
-   header of the same user: the refresh cookie holds a valid token of the user
-   the bearer names. An invalid, expired or revoked bearer, one of another user,
-   and one next to an access cookie do not count there. Django's own CSRF check
-   is separate and unchanged; it applies to the admin logout, which is not under
-   `/api/`.
+   refresh, logout and admin logout views a write that sends the refresh cookie
+   needs no proof when it carries a valid bearer header and every JWT cookie it
+   sends holds a valid token of the user the bearer names: the refresh cookie,
+   and the access cookie if there is one. When the bearer or one of these
+   cookies is invalid, expired, revoked or of another user, the proof is needed.
+   Django's own CSRF check is separate and unchanged; it applies to the admin
+   logout, which is not under `/api/`.
 4. An empty or whitespace-only environment variable named like a list, tuple,
    set or dict setting (`DATA_OWNERS=`) counts as unset. Before, it was
    `stapel_core.conf.E002` and reading the key raised `ImproperlyConfigured`. A

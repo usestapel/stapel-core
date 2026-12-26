@@ -301,8 +301,8 @@ def token_cookies(response):
 
 
 class TestABearerAtTheRefreshAndLogoutViews:
-    """Beside the refresh cookie, a valid bearer of the same user stands for the
-    proof; nothing else the request carries does."""
+    """A valid bearer stands for the proof when every JWT cookie of the request
+    holds a valid token of the same user; nothing else the request carries does."""
 
     @unproven_twice
     def test_logout_signs_out_both_tokens(self, user, proof):
@@ -392,15 +392,89 @@ class TestABearerAtTheRefreshAndLogoutViews:
         assert not jwt_provider.is_blacklisted(refresh)
 
     @pytest.mark.parametrize("path", ["/api/refresh/", "/api/logout/", "/admin/logout/"])
-    @pytest.mark.parametrize("extra", ["csrf-token", "bearer"])
+    @pytest.mark.parametrize("extra", [
+        CSRF, {**CSRF, **bearer("not-a-token")}, {**CSRF, "HTTP_X_API_KEY": "a-key"},
+    ], ids=["csrf-token", "junk-bearer", "api-key"])
     def test_beside_both_cookies_the_proof_is_asked(self, user, minted, path, extra):
         access, refresh = tokens(user)
-        headers = CSRF if extra == "csrf-token" else {**CSRF, **bearer(access)}
-        response = send(path, access=access, refresh=refresh, **headers)
+        response = send(path, access=access, refresh=refresh, **extra)
         assert response.status_code == 403
         assert token_cookies(response) == set()
         assert minted == []
         assert not jwt_provider.is_blacklisted(access)
+        assert not jwt_provider.is_blacklisted(refresh)
+
+    @unproven_twice
+    def test_logout_with_both_cookies_of_the_bearers_user(self, user, proof):
+        # The cookies are read first: their tokens are revoked, as with a proof.
+        for headers in (proof, OWN):
+            header = tokens(user)[0]
+            access, refresh = tokens(user)
+            response = send("/api/logout/", access=access, refresh=refresh,
+                            **bearer(header), **headers)
+            assert response.status_code == 200
+            assert response.cookies[ACCESS].value == response.cookies[REFRESH].value == ""
+            assert jwt_provider.is_blacklisted(access)
+            assert jwt_provider.is_blacklisted(refresh)
+            assert not jwt_provider.is_blacklisted(header)
+
+    @unproven_twice
+    def test_refresh_with_both_cookies_of_the_bearers_user(self, user, minted, proof):
+        access, refresh = tokens(user)
+        response = send("/api/refresh/", access=access, refresh=refresh,
+                        **bearer(access), **proof)
+        assert response.status_code == 200
+        assert minted == [response.json()["access_token"]] == [response.cookies[ACCESS].value]
+        assert jwt_provider.validate_token(minted[0])["user_id"] == str(user.pk)
+
+    def test_the_admin_logout_with_both_cookies_of_the_bearers_user(self, user):
+        access, refresh = tokens(user)
+        response = send("/admin/logout/", access=access, refresh=refresh,
+                        **bearer(access), **CSRF)
+        assert response.status_code == 302
+        assert jwt_provider.is_blacklisted(access)
+        assert jwt_provider.is_blacklisted(refresh)
+
+    @unproven_twice
+    @pytest.mark.parametrize("path", ["/api/refresh/", "/api/logout/", "/admin/logout/"])
+    @pytest.mark.parametrize("foreign", ["access", "refresh", "both", "bearer"])
+    def test_credentials_of_two_users_change_nothing(self, user, minted, path, foreign, proof):
+        header = tokens(user)[0]
+        access, refresh = tokens(user)
+        other_access, other_refresh = tokens(another_user())
+        if foreign in ("access", "both"):
+            access = other_access
+        if foreign in ("refresh", "both"):
+            refresh = other_refresh
+        if foreign == "bearer":
+            header = other_access
+        response = send(path, access=access, refresh=refresh,
+                        **bearer(header), **CSRF, **proof)
+        assert response.status_code == 403
+        assert token_cookies(response) == set()
+        assert minted == []
+        for token in (header, access):
+            assert send("/api/token", **bearer(token)).status_code == 200
+        assert send("/api/refresh/", refresh=refresh, **OWN).status_code == 200
+
+    @unproven_twice
+    @pytest.mark.parametrize("path, removed", [
+        ("/api/refresh/", {ACCESS, REFRESH}), ("/api/logout/", set())])
+    @pytest.mark.parametrize("state", ["junk", "expired", "refresh-token", "revoked"])
+    def test_an_access_cookie_that_is_not_valid(
+            self, user, minted, path, removed, state, proof):
+        header, refresh = tokens(user)
+        access = {"junk": lambda: "x.y.z", "expired": lambda: expired_access(user),
+                  "refresh-token": lambda: refresh,
+                  "revoked": lambda: tokens(user)[0]}[state]()
+        if state == "revoked":
+            jwt_provider.blacklist_token(access)
+        response = send(path, access=access, refresh=refresh, **bearer(header), **proof)
+        assert response.status_code == 403
+        # The middleware removes the cookies of a request with a revoked token.
+        assert token_cookies(response) == (removed if state == "revoked" else set())
+        assert minted == []
+        assert not jwt_provider.is_blacklisted(header)
         assert not jwt_provider.is_blacklisted(refresh)
 
     def test_an_account_that_may_not_act_is_issued_nothing(self, user, minted):

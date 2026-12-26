@@ -1367,6 +1367,12 @@ def _get_or_create_user_from_jwt(
         return None
 
 
+def _bearer_header_token(request) -> Optional[str]:
+    """The token of a ``Bearer`` Authorization header, or ``None``."""
+    auth_header = request.headers.get("authorization", "")
+    return auth_header[7:] if auth_header.startswith("Bearer ") else None
+
+
 def extract_jwt_from_request(request) -> tuple[Optional[str], Optional[str]]:
     """
     Extract JWT tokens from Django request.
@@ -1387,9 +1393,9 @@ def extract_jwt_from_request(request) -> tuple[Optional[str], Optional[str]]:
 
     # Fallback to Authorization header for access token
     if not access_token:
-        auth_header = request.headers.get("authorization", "")
-        if auth_header.startswith("Bearer "):
-            access_token = auth_header[7:]
+        bearer = _bearer_header_token(request)
+        if bearer is not None:
+            access_token = bearer
 
     return access_token, refresh_token
 
