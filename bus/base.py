@@ -17,7 +17,16 @@ DEFAULT_FLUSH_TIMEOUT = 5.0
 
 
 class BrokerUnavailable(ConnectionError):
-    """There is no connection to the broker: this says nothing about the event."""
+    """There is no connection to the broker: this says nothing about the event.
+
+    *retry_in* is the number of seconds until the backend tries to connect
+    again, ``None`` when it names no time. It is not part of the message: a
+    message that differs at every attempt is a new alert at every attempt.
+    """
+
+    def __init__(self, *args, retry_in: float | None = None) -> None:
+        super().__init__(*args)
+        self.retry_in = retry_in
 
 
 class BrokerConnectTimeout(BrokerUnavailable, TimeoutError):

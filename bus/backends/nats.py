@@ -332,9 +332,9 @@ class NatsJetStreamBus(BusBackend):
         self._js = None
         self._lock = threading.Lock()
         #: Set while the last connect attempt is a failed one: when the next
-        #: is due (monotonic clock), and why it failed.
+        #: is due (monotonic clock), and what a publish raises until then.
         self._retry_at: float | None = None
-        self._connect_error = ""
+        self._refusal: tuple[type[BrokerUnavailable], str] = (BrokerUnavailable, "")
 
     # ------------------------------------------------------------------
     # Sync bridge
@@ -360,22 +360,22 @@ class NatsJetStreamBus(BusBackend):
         # one nobody waits: neither for the next to be due nor for the thread
         # that is making it.
         if not self._lock.acquire(blocking=self._retry_at is None):
-            raise self._unavailable("a connect is in progress")
+            raise self._unavailable()
         try:
             if self._is_open():
                 return
             if self._retry_at is not None:
                 left = self._retry_at - time.monotonic()
                 if left > 0:
-                    raise self._unavailable(f"next connect in {left:.1f}s")
+                    raise self._unavailable(left)
             self._connect()
         finally:
             self._lock.release()
 
-    def _unavailable(self, why: str) -> BrokerUnavailable:
-        return BrokerUnavailable(
-            f"no NATS connection ({why}); the last connect failed: {self._connect_error}"
-        )
+    def _unavailable(self, retry_in: float | None = None) -> BrokerUnavailable:
+        """The failed connect again: one outage, one message."""
+        error, message = self._refusal
+        return error(message, retry_in=retry_in)
 
     def _connect(self) -> None:
         import nats
@@ -420,7 +420,14 @@ class NatsJetStreamBus(BusBackend):
         except Exception as exc:
             window = NatsBusConfig.connect_retry_seconds()
             self._retry_at = time.monotonic() + window if window else None
-            self._connect_error = type(exc).__name__
+            if isinstance(exc, BrokerConnectTimeout):
+                exc.retry_in = window or None
+                self._refusal = (type(exc), str(exc))
+            else:
+                self._refusal = (
+                    BrokerUnavailable,
+                    f"no NATS connection; the last connect failed: {type(exc).__name__}",
+                )
             raise
 
         js = nc.jetstream()

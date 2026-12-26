@@ -406,7 +406,7 @@ class KafkaBus(BusBackend):
         delay = min(2 ** failures, MAX_PARK_RETRY_DELAY)
         logger.error(
             "KafkaBus: offset %s[%s]@%s could not be parked in the DLQ "
-            "(attempt %s) — holding the partition at it, retrying in %ss",
+            "(attempt %s) — holding the partition at it, retrying in %s s",
             key[0], key[1], key[2], failures, delay,
         )
         time.sleep(delay)

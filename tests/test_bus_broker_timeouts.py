@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import re
 import shutil
 import socket
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -347,3 +350,86 @@ def test_the_listener_really_is_a_black_hole():
         c.settimeout(0.2)
         with pytest.raises(TimeoutError):
             c.recv(1)
+
+
+# -- what an outage reports -------------------------------------------------
+
+
+def _as_alert(record) -> str:
+    """The text an alert store groups a log record by.
+
+    Such a store files every WARNING+ record and takes whole numbers that stand
+    alone out of the text; "4.9s" or "8s" stay and make a new issue.
+    """
+    return re.sub(r"(?<![\w.])\d+(?![\w.])", "<int>", record.getMessage())
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The clock of the retry window, moved by hand."""
+    from stapel_core.bus.backends import nats as backend
+
+    now = [1000.0]
+    monkeypatch.setattr(backend, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    return now
+
+
+@pytest.mark.django_db(transaction=True)
+def test_one_outage_is_one_alert_per_topic(bus, clock, settings, monkeypatch, caplog):
+    from stapel_core.bus import router
+    from stapel_core.django.outbox import relay
+    from stapel_core.django.outbox.models import OutboxEvent
+
+    settings.STAPEL_COMM = {"ACTION_TRANSPORT": "bus"}
+    settings.STAPEL_BUS_CONNECT_TIMEOUT = 0.05
+    settings.STAPEL_BUS_CONNECT_RETRY_SECONDS = 5
+    settings.NATS_URL = f"nats://127.0.0.1:{free_port()}"
+    monkeypatch.setattr(router, "_bus", bus)
+    rows = [
+        OutboxEvent.objects.create(
+            topic=topic,
+            event_json=Event(event_type=topic, service="s", payload={}).to_json(),
+        )
+        for topic in ("first.topic", "second.topic")
+    ]
+
+    # 24 passes of one second each cross the 5 s window several times.
+    with caplog.at_level(logging.WARNING):
+        for _ in range(24):
+            for row in rows:  # the first chance of an event of each topic
+                assert relay.dispatch_one(row.pk) is False
+            assert relay.dispatch_pending()[0] == 0
+            clock[0] += 1.0
+
+    failures = [r for r in caplog.records if r.name == relay.logger.name]
+    assert len(failures) >= 48
+    for row in rows:
+        assert len({_as_alert(r) for r in failures if f"={row.topic} " in r.getMessage()}) == 1
+    # Operators still see when the next connection attempt is due.
+    assert {r.broker_retry_in for r in failures} >= {5.0, 4.0, 1.0}
+    assert len({_as_alert(r) for r in caplog.records}) <= 4  # and nothing else grows
+
+
+def test_a_refusal_inside_the_window_reports_the_failed_connect(bus, clock, settings):
+    settings.NATS_URL = f"nats://127.0.0.1:{free_port()}"
+    settings.STAPEL_BUS_CONNECT_TIMEOUT = 0.05
+    _, attempt = _publish(bus)
+    clock[0] += 0.25
+    _, refusal = _publish(bus)
+    assert (type(refusal), str(refusal)) == (type(attempt), str(attempt))
+    assert (attempt.retry_in, refusal.retry_in) == (RETRY, RETRY - 0.25)
+
+
+def test_a_connect_refused_for_another_reason_names_it_and_no_time(
+    bus, clock, monkeypatch
+):
+    async def refuse(self, *args, **kwargs):
+        raise ValueError("not this client")
+
+    monkeypatch.setattr(nats.aio.client.Client, "connect", refuse)
+    _publish(bus)
+    refusals = set()
+    for _ in range(3):
+        clock[0] += 0.25
+        refusals.add(str(_publish(bus)[1]))
+    assert refusals == {"no NATS connection; the last connect failed: ValueError"}

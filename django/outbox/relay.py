@@ -102,9 +102,12 @@ def _mark_failed(row: OutboxEvent, exc: Exception, *, stays_due: bool = False) -
         "attempts", "first_failed_at", "last_error", "next_attempt_at", "parked_at",
     ])
     if row.parked_at is None:
+        retry_in = getattr(exc, "retry_in", None)
         logger.warning(
             "outbox delivery failed topic=%s attempts=%s: %s",
             row.topic, row.attempts, row.last_error,
+            # Beside the message, which alert stores group by.
+            extra={} if retry_in is None else {"broker_retry_in": round(retry_in, 1)},
         )
         return
     logger.error(

@@ -13,6 +13,8 @@ fake producer whose delivery reports are scripted per message.
 """
 from __future__ import annotations
 
+import logging
+import re
 import sys
 import threading
 import time
@@ -777,3 +779,26 @@ def test_unavailable_dlq_holds_an_undecodable_offset(consume_loop):
 
     _assert_never_skipped(journal, 0)
     assert [e for e in journal if e[0] == "commit"] == [("commit", 0), ("commit", 1)]
+
+
+def test_the_parking_retry_delay_stays_out_of_the_grouped_text(monkeypatch, caplog):
+    """An alert store takes whole numbers out of the text; "8s" it would keep."""
+    from types import SimpleNamespace
+
+    from stapel_core.bus.backends import kafka
+
+    monkeypatch.setattr(kafka, "time", SimpleNamespace(sleep=lambda seconds: None))
+    bus = kafka.KafkaBus()
+    consumer = SimpleNamespace(seek=lambda partition: None)
+    message = SimpleNamespace(
+        topic=lambda: "t.parked", partition=lambda: 0, offset=lambda: 7
+    )
+    with caplog.at_level(logging.ERROR, logger=kafka.logger.name):
+        for _ in range(4):  # 2 s, 4 s, 8 s, 16 s
+            bus._settle(consumer, message, ok=False)
+    grouped = {
+        re.sub(r"(?<![\w.])\d+(?![\w.])", "<int>", r.getMessage())
+        for r in caplog.records
+        if "could not be parked" in r.getMessage()
+    }
+    assert len(grouped) == 1

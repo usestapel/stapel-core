@@ -74,6 +74,8 @@ default) only points 1 and 4 concern you; every response stays the same.**
 
 - An empty environment variable no longer fails `manage.py check` for a
   container-shaped setting (`stapel_core.conf.E002`).
+- A broker that stays unreachable is reported as one issue per topic; the time
+  until the next connection attempt is no longer part of the reported message.
 
 ### Known limits
 
