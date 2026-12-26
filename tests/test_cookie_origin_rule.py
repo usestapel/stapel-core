@@ -358,7 +358,7 @@ class TestABearerAtTheRefreshAndLogoutViews:
     @unproven_twice
     @pytest.mark.parametrize("path", ["/api/refresh/", "/api/logout/"])
     @pytest.mark.parametrize("credential", [
-        "junk", "expired", "refresh-token", "other-scheme", "api-key"])
+        "junk", "expired", "refresh-token", "delegated", "other-scheme", "api-key"])
     def test_what_is_not_a_valid_bearer_does_not_count(
             self, user, minted, path, credential, proof):
         access, refresh = tokens(user)
@@ -366,6 +366,8 @@ class TestABearerAtTheRefreshAndLogoutViews:
             "junk": lambda: bearer("not-a-token"),
             "expired": lambda: bearer(expired_access(user)),
             "refresh-token": lambda: bearer(refresh),
+            "delegated": lambda: bearer(jwt_provider.create_delegated_token(
+                user, scope="items.read", actor="client-1", session_id="sess-1")),
             "other-scheme": lambda: {"HTTP_AUTHORIZATION": f"Basic {access}"},
             "api-key": lambda: {"HTTP_X_API_KEY": "a-key"},
         }[credential]()
@@ -400,6 +402,14 @@ class TestABearerAtTheRefreshAndLogoutViews:
         assert minted == []
         assert not jwt_provider.is_blacklisted(access)
         assert not jwt_provider.is_blacklisted(refresh)
+
+    def test_an_account_that_may_not_act_is_issued_nothing(self, user, minted):
+        access, refresh = tokens(user)
+        User.objects.filter(pk=user.pk).update(is_active=False)
+        response = send("/api/refresh/", refresh=refresh, **bearer(access))
+        assert response.status_code == 401
+        assert minted == []
+        assert not response.cookies[ACCESS].value
 
     def test_a_bearer_alone(self, user):
         access = tokens(user)[0]

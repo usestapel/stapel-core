@@ -82,6 +82,9 @@ ENTRY_POINTS = {
     # Whether jwt/status calls a presented token valid. The user and profile it
     # reports are request.user, which the middleware resolved.
     ("django/jwt/views.py", "_usable"): GUARD,
+    # Compares the users two presented tokens name; the views resolve nobody by
+    # it, and a token is issued through JWTRefreshView.post's loader.
+    ("django/jwt/views.py", "_bearer_of_the_same_user"): NO_USER,
     # Reads the claims of the user the request already has.
     ("django/jwt/claims.py", "_verified_claims"): NO_USER,
 }

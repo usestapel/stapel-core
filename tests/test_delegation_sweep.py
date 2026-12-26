@@ -79,6 +79,8 @@ CLASSIFIED = {
     ("django/jwt/channels.py", "_signed_by_the_issuer", "decode_token"): (1, SIGNATURE),
     ("django/jwt/claims.py", "_verified_claims", "validate_token"): (1, ACCESS_ONLY),
     ("django/jwt/views.py", "_usable", "decode_token"): (1, TYPE_CHECKED),
+    ("django/jwt/views.py", "_bearer_of_the_same_user", "validate_token"): (1, ACCESS_ONLY),
+    ("django/jwt/views.py", "_bearer_of_the_same_user", "validate_refresh_token"): (1, REFRESH_ONLY),
 }
 
 
