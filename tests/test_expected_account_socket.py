@@ -23,6 +23,8 @@ from stapel_core.django.jwt.channels import JWTAuthMiddleware  # noqa: E402
 from stapel_core.django.jwt.provider import jwt_provider  # noqa: E402
 
 MINE, OTHER = str(uuid.uuid4()), str(uuid.uuid4())
+#: Only a hang guard, far above any busy machine.
+PATIENT = 60
 
 
 async def _consumer(scope, receive, send):
@@ -50,9 +52,9 @@ def outcome(query="", **options):
     async def run():
         async with serving(JWTAuthMiddleware(_consumer)) as url:
             try:
-                async with connect(url + query, open_timeout=5, **options) as ws:
+                async with connect(url + query, open_timeout=PATIENT, **options) as ws:
                     with pytest.raises(ConnectionClosed):
-                        await asyncio.wait_for(ws.recv(), 5)
+                        await asyncio.wait_for(ws.recv(), PATIENT)
                     return ws.protocol.close_code, ws.subprotocol
             except InvalidStatus as refused:
                 return refused.response.status_code, None
@@ -109,7 +111,17 @@ def test_a_peer_without_a_genuine_token_never_reaches_accept(shape, named):
 
 
 def test_unverified_peers_hold_no_connection():
-    """100 raw peers that never answer anything are all gone at once."""
+    """100 raw peers that never answer anything are each refused before accept,
+    so none is left for the server to wait for in a close handshake."""
+    sent_by_server = []
+    middleware = JWTAuthMiddleware(_consumer)
+
+    async def app(scope, receive, send):
+        async def record(message):
+            sent_by_server.append(message["type"])
+            await send(message)
+
+        await middleware(scope, receive, record)
 
     async def peer(port, credential, named):
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -125,14 +137,14 @@ def test_unverified_peers_hold_no_connection():
         return answer.split(b"\r\n", 1)[0]
 
     async def run():
-        async with serving(JWTAuthMiddleware(_consumer)) as url:
+        async with serving(app) as url:
             port = int(url.split(":")[2].split("/")[0])
             shapes = [(c, n) for c in unverified() for n in (OTHER, "x")]
             peers = [peer(port, *shapes[i % len(shapes)]) for i in range(100)]
-            # A held connection takes the server's close timeout, 10 s.
-            return await asyncio.wait_for(asyncio.gather(*peers), 5)
+            return await asyncio.wait_for(asyncio.gather(*peers), PATIENT)
 
     assert {line.split(b" ")[1] for line in asyncio.run(run())} == {b"403"}
+    assert sent_by_server == ["websocket.close"] * 100
 
 
 @pytest.mark.parametrize("value", ["", "not-an-id", f"{MINE}&expected_account={OTHER}"])
