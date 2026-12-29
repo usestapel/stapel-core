@@ -81,11 +81,14 @@ with 4401, whatever cookie it carries. Offered means any of:
   followed by ``.``, ``:``, ``=`` or whitespace;
 * a subprotocol that contains a JWT (``["<jwt>"]``, ``["auth", "<jwt>"]``);
 * a ``token`` query parameter, an empty one and one sent while channel 3 is
-  off included, or an ``access_token`` query parameter, which is never read.
+  off included;
+* an ``access_token`` query parameter, never read here, that is empty or
+  contains a JWT.
 
 Any other subprotocol is the application's own (``graphql-ws``), and any other
 ``Authorization`` header is another party's: ``Basic``, ``Digest`` or
-``Negotiate`` of a proxy in front, or an empty value a proxy left. Neither is a
+``Negotiate`` of a proxy in front, or an empty value a proxy left. So is an
+``access_token`` query parameter with another value. None of them is a
 credential here, and the cookie beside it is read as before.
 
 The origin gate — mandatory for the cookie, and only for the cookie
@@ -210,9 +213,6 @@ _SCHEME_OFFER = re.compile(
     rf"(?:{'|'.join(sorted(_SUBPROTOCOL_SCHEMES))})(?:[.:=\s]|$)", re.IGNORECASE
 )
 
-#: Query parameters that name a credential. Only the first is ever read.
-_CREDENTIAL_QUERY_PARAMS = ("token", "access_token")
-
 
 def _subprotocols_from_scope(scope) -> list:
     """Return the advertised WebSocket subprotocols as a list of strings.
@@ -256,8 +256,9 @@ def _token_from_subprotocols(protocols) -> str | None:
 def _holds_jwt(value: str) -> bool:
     """Does the value contain a JWT, alone or after a prefix?
 
-    Two neighbouring dotted segments, the first with ``eyJ`` in it: base64url
-    for ``{"``, which opens every JWT header.
+    Two neighbouring non-empty dotted segments, the first with ``eyJ`` in it:
+    base64url for ``{"``, which opens the header of the tokens minted here. A
+    JWT whose header JSON starts otherwise (with whitespace) is not recognized.
     """
     segments = value.split(".")
     return any(
@@ -284,7 +285,10 @@ def _credential_offered(scope) -> bool:
         return True
     query = (scope.get("query_string") or b"").decode("latin-1")
     params = parse_qs(query, keep_blank_values=True)
-    return any(name in params for name in _CREDENTIAL_QUERY_PARAMS)
+    return "token" in params or any(
+        not value.strip() or _holds_jwt(value)
+        for value in params.get("access_token", ())
+    )
 
 
 #: The setting that decides whether ``?token=`` is a credential channel at all.

@@ -23,11 +23,15 @@ A client sends one of these, and is answered exactly as in 0.109.4:
 Check these before you upgrade; each closes 4401 now, also with a valid cookie:
 
 1. A client that opens cookie sockets with `Authorization: Bearer` or
-   `["bearer"]` without a token, or with an empty `?token=`: send nothing
-   instead.
-2. A socket URL with a `token` parameter while the query channel is off, or with
-   an `access_token` parameter, whatever its value: send the token as a
-   subprotocol pair, and give a parameter of your own another name.
+   `["bearer"]` without a token, or with an empty `?token=` or
+   `?access_token=`: send nothing instead.
+2. A client that sends a JWT in a form that is not read and was signed in by the
+   cookie: `Authorization: Token <jwt>`, the subprotocols `["<jwt>"]` or
+   `["auth", "<jwt>"]`, `?access_token=<jwt>`. Send the token in one of the forms
+   above, or only the cookie.
+3. A socket URL with a `token` parameter while the query channel is off, whatever
+   its value: send the token as a subprotocol pair, and give a parameter of your
+   own another name.
 
 ### Changed
 
@@ -37,14 +41,16 @@ Check these before you upgrade; each closes 4401 now, also with a valid cookie:
   `Authorization` header with the `Bearer` scheme, or one that contains a JWT
   (`Token <jwt>`, a bare JWT); a subprotocol that is one of
   the schemes above, at any position, or starts with one followed by `.`, `:`,
-  `=` or a space; a subprotocol that contains a JWT; a `token` or `access_token`
-  query parameter. If another channel holds a readable token, that token is
+  `=` or a space; a subprotocol that contains a JWT; a `token` query
+  parameter; an `access_token` query parameter that is empty or contains a JWT.
+  If another channel holds a readable token, that token is
   used, as before.
 - Such a handshake that also names an account is refused with 4409, or 4400 for
   a malformed name, like any handshake without a verifiable credential.
 
 Unchanged next to a cookie: any other subprotocol (`graphql-ws`), any other
-`Authorization` header (`Basic`, `Digest`, `Negotiate`, an empty value). The
+`Authorization` header (`Basic`, `Digest`, `Negotiate`, an empty value), an
+`access_token` query parameter with another value. The
 origin check of the cookie (4403) and its renewal from the refresh cookie are
 unchanged too.
 

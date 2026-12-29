@@ -2561,7 +2561,7 @@ offer that cannot be read closes 4401 instead of continuing with the cookie:
 | `Authorization: Bearer` without a token; a JWT under another scheme or none (`Token <jwt>`) | 4401 |
 | a recognized scheme without a token after it: `["bearer"]`, `["<jwt>", "bearer"]`, `"bearer."` | 4401 |
 | a JWT without a recognized scheme: `["<jwt>"]`, `["auth", "<jwt>"]` | 4401 |
-| `?token=` empty, or with the query channel off; `?access_token=` | 4401 |
+| `?token=` empty, or with the query channel off; `?access_token=` empty or holding a JWT | 4401 |
 | any other `Authorization` header (`Basic`, `Digest`, `Negotiate`, empty), subprotocol (`["graphql-ws"]`) or query parameter | the cookie |
 
 A readable token in another channel is still used.

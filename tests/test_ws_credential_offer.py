@@ -149,6 +149,8 @@ NOT_OFFERED = {
     "application subprotocol, a longer word": offer("bearer-chat", "tokens", "jwt2"),
     "unlisted scheme, value not a JWT": offer("auth", "garbage"),
     "other query parameter": query("room=7"),
+    "query, access_token, not a JWT": query("access_token=room42"),
+    "query, access_token, dotted, not a JWT": query("access_token=v1.room.42"),
     "other query parameter holding a JWT": query("invite={t}"),
 }
 
@@ -185,7 +187,9 @@ UNREADABLE = {
     "query, empty": query("token="),
     "query, no value": query("token"),
     "query, access_token": query("access_token={t}"),
-    "query, access_token, not a JWT": query("access_token=garbage"),
+    "query, access_token, no value": query("access_token"),
+    "query, access_token, a JWT after another value":
+        query("access_token=room42&access_token={t}"),
     "query, access_token, empty": query("access_token="),
 }
 
