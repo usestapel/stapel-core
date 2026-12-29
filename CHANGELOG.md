@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.109.5] - 2026-12-29
+
+Patch: a WebSocket handshake that offers a credential is answered on that
+credential alone.
+
+### Upgrade
+
+**On stapel-realtime 0.3.2, install this release at once; until it is
+installed, web clients should not send the bearer token as a subprotocol.** No
+migration and no new setting. HTTP authentication is unchanged.
+
+A client sends one of these, and is answered exactly as in 0.109.4:
+
+- `Authorization: Bearer <jwt>`;
+- the subprotocol pair `["bearer", "<jwt>"]` (in place of `bearer` also
+  `authorization`, `access_token`, `jwt`, `token`), or the single value
+  `"bearer.<jwt>"`;
+- `?token=<jwt>`, where `STAPEL_WS_ALLOW_QUERY_TOKEN` or the posture allows it;
+- the JWT cookie from a listed origin, with none of the above.
+
+Check these before you upgrade; each closes 4401 now, also with a valid cookie:
+
+1. A proxy with HTTP Basic authentication in front of cookie sockets: remove the
+   `Authorization` header before passing the handshake on (nginx:
+   `proxy_set_header Authorization "";`).
+2. A client that opens cookie sockets with an empty `Authorization` header, an
+   empty `?token=`, or `["bearer"]` without a token: send nothing instead.
+3. A socket URL with a `token` parameter while the query channel is off, or with
+   an `access_token` parameter, whatever its value: send the token as a
+   subprotocol pair, and give a parameter of your own another name.
+
+### Changed
+
+- `channels.JWTAuthMiddleware` reads the JWT cookie only when the handshake
+  offers no other credential. If it offers one and no token can be read from
+  it, the handshake is refused with 4401 before accept. Offered means: an
+  `Authorization` header with any scheme or value; a subprotocol that is one of
+  the schemes above, at any position, or starts with one followed by `.`, `:`,
+  `=` or a space; a subprotocol that contains a JWT; a `token` or `access_token`
+  query parameter. If another channel holds a readable token, that token is
+  used, as before.
+- Such a handshake that also names an account is refused with 4409, or 4400 for
+  a malformed name, like any handshake without a verifiable credential.
+
+Unchanged: any other subprotocol (`graphql-ws`) next to a cookie, the origin
+check of the cookie (4403) and its renewal from the refresh cookie.
+
 ## [0.109.4] - 2026-12-26
 
 0.109.3 was tagged but not published; this release carries its content unchanged. Upgrade from 0.109.2 directly to 0.109.4.
