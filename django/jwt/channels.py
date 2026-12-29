@@ -45,8 +45,8 @@ Token transmission — four channels, tried in this order
    deployment declares a named posture** (``STAPEL_POSTURE``); a deployment
    with no posture keeps it, and ``STAPEL_WS_ALLOW_QUERY_TOKEN`` answers
    explicitly in either direction. See :func:`query_token_channel_enabled`.
-   When the channel is off the parameter is not read at all — the handshake
-   falls through to the cookie and, failing that, closes 4401.
+   When the channel is off the token is not read and the handshake that
+   carries the parameter closes 4401.
 4. The **JWT cookie** (0.44.1) — ``JWT_COOKIE_NAME``, and
    ``JWT_REFRESH_COOKIE_NAME`` where the deployment allows refresh. Names
    resolve through :func:`stapel_core.django.jwt.utils.jwt_cookie_names`, the
@@ -67,6 +67,23 @@ The cookie is **last**, not first: an explicit credential always wins. A client
 that deliberately hands over a subprotocol token gets that token honoured (and
 skips the origin gate below); only a browser with nothing but its cookie falls
 through to channel 4.
+
+A credential that was offered but cannot be read (0.109.5)
+----------------------------------------------------------
+The cookie is read only when the handshake offers no other credential. When it
+offers one and none of channels 1-3 yields a token, the handshake is refused
+with 4401, whatever cookie it carries. Offered means any of:
+
+* an ``Authorization`` header, whatever its scheme, an empty one included;
+* a subprotocol that is one of the recognized schemes, in any position (a
+  scheme as the last value has no token after it), or that starts with one
+  followed by ``.``, ``:``, ``=`` or whitespace;
+* a subprotocol that contains a JWT (``["<jwt>"]``, ``["auth", "<jwt>"]``);
+* a ``token`` query parameter, an empty one and one sent while channel 3 is
+  off included, or an ``access_token`` query parameter, which is never read.
+
+Any other subprotocol is the application's own (``graphql-ws``): it is not a
+credential, and the cookie beside it is read as before.
 
 The origin gate — mandatory for the cookie, and only for the cookie
 -------------------------------------------------------------------
@@ -133,6 +150,7 @@ reach the consumer (the socket is closed with 4401 during the handshake).
 """
 
 import logging
+import re
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs
 
@@ -182,6 +200,14 @@ _SUBPROTOCOL_SCHEMES = frozenset(
     {"authorization", "bearer", "access_token", "jwt", "token"}
 )
 
+# A subprotocol value that is a scheme alone, or a scheme and a separator.
+_SCHEME_OFFER = re.compile(
+    rf"(?:{'|'.join(sorted(_SUBPROTOCOL_SCHEMES))})(?:[.:=\s]|$)", re.IGNORECASE
+)
+
+#: Query parameters that name a credential. Only the first is ever read.
+_CREDENTIAL_QUERY_PARAMS = ("token", "access_token")
+
 
 def _subprotocols_from_scope(scope) -> list:
     """Return the advertised WebSocket subprotocols as a list of strings.
@@ -220,6 +246,37 @@ def _token_from_subprotocols(protocols) -> str | None:
             if following:
                 return following
     return None
+
+
+def _holds_jwt(value: str) -> bool:
+    """Does the value contain a JWT, alone or after a prefix?
+
+    Two neighbouring dotted segments, the first with ``eyJ`` in it: base64url
+    for ``{"``, which opens every JWT header.
+    """
+    segments = value.split(".")
+    return any(
+        "eyJ" in segment and following
+        for segment, following in zip(segments, segments[1:])
+    )
+
+
+def _credential_offered(scope) -> bool:
+    """Does the handshake carry a credential of its own, readable or not?
+
+    Asked when no explicit channel yielded a token, to decide whether the
+    cookie may be read. The accepted forms are listed in the module docstring.
+    """
+    if _header(scope, b"authorization") is not None:
+        return True
+    if any(
+        _SCHEME_OFFER.match(proto) or _holds_jwt(proto)
+        for proto in _subprotocols_from_scope(scope)
+    ):
+        return True
+    query = (scope.get("query_string") or b"").decode("latin-1")
+    params = parse_qs(query, keep_blank_values=True)
+    return any(name in params for name in _CREDENTIAL_QUERY_PARAMS)
 
 
 #: The setting that decides whether ``?token=`` is a credential channel at all.
@@ -316,7 +373,9 @@ def _extract_credential(scope) -> tuple[str | None, str | None, str | None]:
     """``(token, refresh_token, source)`` for this handshake.
 
     Precedence: Authorization header -> Sec-WebSocket-Protocol subprotocol ->
-    ?token= query parameter -> JWT cookie. ``source`` names the channel the
+    ?token= query parameter -> JWT cookie. The cookie is read only when the
+    handshake offers nothing else (:func:`_credential_offered`); an offer that
+    yields no token is ``(None, None, None)``. ``source`` names the channel the
     credential arrived on, because the caller must gate the ambient one
     (cookie) on ``Origin`` and must not gate the others. See the module
     docstring.
@@ -353,11 +412,15 @@ def _extract_credential(scope) -> tuple[str | None, str | None, str | None]:
                 )
                 return values[0], None, SOURCE_QUERY
             logger.info(
-                "Channels JWT: ignoring a ?token= credential — the query "
+                "Channels JWT: not reading a ?token= credential — the query "
                 "channel is off for this deployment (%s). Send the token as "
                 "a Sec-WebSocket-Protocol subprotocol instead.",
                 QUERY_TOKEN_SETTING,
             )
+
+    if _credential_offered(scope):
+        logger.debug("Channels JWT: the credential offered cannot be read")
+        return None, None, None
 
     # 4. The JWT cookie — the only channel a browser gets for free, and the
     #    only ambient one. A refresh cookie alone is still a credential: the

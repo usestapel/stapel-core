@@ -2552,6 +2552,21 @@ re-minted through `load_user_by_uid`; the fresh token lands in
 `scope["stapel_refreshed_access_token"]` because a handshake has no response
 to set a cookie on.
 
+**The cookie answers only a handshake that offers nothing else** (0.109.5). An
+offer that cannot be read closes 4401 instead of continuing with the cookie:
+
+| Handshake, with a valid cookie beside it | Answered on |
+|---|---|
+| `Authorization: Bearer <jwt>`, `["bearer", "<jwt>"]`, `"bearer.<jwt>"`, `?token=<jwt>` | the token; 4401 when it is invalid |
+| `Authorization` with another scheme, without a token, or empty | 4401 |
+| a recognized scheme without a token after it: `["bearer"]`, `["<jwt>", "bearer"]`, `"bearer."` | 4401 |
+| a JWT without a recognized scheme: `["<jwt>"]`, `["auth", "<jwt>"]` | 4401 |
+| `?token=` empty, or with the query channel off; `?access_token=` | 4401 |
+| any other subprotocol (`["graphql-ws"]`) or query parameter | the cookie |
+
+A readable token in another channel is still used. A proxy that authenticates
+with HTTP Basic in front of cookie sockets removes the `Authorization` header.
+
 **And a cookie on a socket is ambient authority, so it needs an origin
 allowlist** (`django/jwt/ws_origin.py`, 0.44.1). The browser attaches the
 cookie to a handshake started by *any* page, and WebSockets are protected by

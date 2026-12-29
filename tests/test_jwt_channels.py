@@ -732,9 +732,15 @@ class TestQueryTokenChannelSwitch:
         assert ch._extract_token(scope) is None
 
     @override_settings(STAPEL_POSTURE=_POSTURE)
-    def test_cookie_still_read_under_a_posture_when_the_query_is_refused(self):
-        scope = _browser_scope(extra=((b"x", b"y"),))
+    def test_cookie_not_read_beside_a_query_token_under_a_posture(self):
+        scope = _browser_scope()
         scope["query_string"] = b"token=aaa.bbb.ccc"
+        assert ch._extract_credential(scope) == (None, None, None)
+
+    @override_settings(STAPEL_POSTURE=_POSTURE)
+    def test_cookie_still_read_under_a_posture(self):
+        scope = _browser_scope()
+        scope["query_string"] = b"room=7"
         token, _refresh, source = ch._extract_credential(scope)
         assert source == ch.SOURCE_COOKIE
         assert token == "cookie.tok.en"
