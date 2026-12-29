@@ -74,7 +74,8 @@ The cookie is read only when the handshake offers no other credential. When it
 offers one and none of channels 1-3 yields a token, the handshake is refused
 with 4401, whatever cookie it carries. Offered means any of:
 
-* an ``Authorization`` header, whatever its scheme, an empty one included;
+* an ``Authorization`` header with the ``Bearer`` scheme, or one that contains
+  a JWT under any scheme or none (``Token <jwt>``);
 * a subprotocol that is one of the recognized schemes, in any position (a
   scheme as the last value has no token after it), or that starts with one
   followed by ``.``, ``:``, ``=`` or whitespace;
@@ -82,8 +83,10 @@ with 4401, whatever cookie it carries. Offered means any of:
 * a ``token`` query parameter, an empty one and one sent while channel 3 is
   off included, or an ``access_token`` query parameter, which is never read.
 
-Any other subprotocol is the application's own (``graphql-ws``): it is not a
-credential, and the cookie beside it is read as before.
+Any other subprotocol is the application's own (``graphql-ws``), and any other
+``Authorization`` header is another party's: ``Basic``, ``Digest`` or
+``Negotiate`` of a proxy in front, or an empty value a proxy left. Neither is a
+credential here, and the cookie beside it is read as before.
 
 The origin gate — mandatory for the cookie, and only for the cookie
 -------------------------------------------------------------------
@@ -200,6 +203,8 @@ _SUBPROTOCOL_SCHEMES = frozenset(
     {"authorization", "bearer", "access_token", "jwt", "token"}
 )
 
+# An Authorization value with the one scheme that channel reads.
+_BEARER_OFFER = re.compile(r"\s*bearer(?:[.:=\s]|$)", re.IGNORECASE)
 # A subprotocol value that is a scheme alone, or a scheme and a separator.
 _SCHEME_OFFER = re.compile(
     rf"(?:{'|'.join(sorted(_SUBPROTOCOL_SCHEMES))})(?:[.:=\s]|$)", re.IGNORECASE
@@ -267,8 +272,11 @@ def _credential_offered(scope) -> bool:
     Asked when no explicit channel yielded a token, to decide whether the
     cookie may be read. The accepted forms are listed in the module docstring.
     """
-    if _header(scope, b"authorization") is not None:
-        return True
+    for name, raw in scope.get("headers") or ():
+        if name == b"authorization":
+            value = raw.decode("latin-1")
+            if _BEARER_OFFER.match(value) or _holds_jwt(value):
+                return True
     if any(
         _SCHEME_OFFER.match(proto) or _holds_jwt(proto)
         for proto in _subprotocols_from_scope(scope)

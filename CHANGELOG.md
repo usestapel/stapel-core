@@ -22,12 +22,10 @@ A client sends one of these, and is answered exactly as in 0.109.4:
 
 Check these before you upgrade; each closes 4401 now, also with a valid cookie:
 
-1. A proxy with HTTP Basic authentication in front of cookie sockets: remove the
-   `Authorization` header before passing the handshake on (nginx:
-   `proxy_set_header Authorization "";`).
-2. A client that opens cookie sockets with an empty `Authorization` header, an
-   empty `?token=`, or `["bearer"]` without a token: send nothing instead.
-3. A socket URL with a `token` parameter while the query channel is off, or with
+1. A client that opens cookie sockets with `Authorization: Bearer` or
+   `["bearer"]` without a token, or with an empty `?token=`: send nothing
+   instead.
+2. A socket URL with a `token` parameter while the query channel is off, or with
    an `access_token` parameter, whatever its value: send the token as a
    subprotocol pair, and give a parameter of your own another name.
 
@@ -36,7 +34,8 @@ Check these before you upgrade; each closes 4401 now, also with a valid cookie:
 - `channels.JWTAuthMiddleware` reads the JWT cookie only when the handshake
   offers no other credential. If it offers one and no token can be read from
   it, the handshake is refused with 4401 before accept. Offered means: an
-  `Authorization` header with any scheme or value; a subprotocol that is one of
+  `Authorization` header with the `Bearer` scheme, or one that contains a JWT
+  (`Token <jwt>`, a bare JWT); a subprotocol that is one of
   the schemes above, at any position, or starts with one followed by `.`, `:`,
   `=` or a space; a subprotocol that contains a JWT; a `token` or `access_token`
   query parameter. If another channel holds a readable token, that token is
@@ -44,8 +43,10 @@ Check these before you upgrade; each closes 4401 now, also with a valid cookie:
 - Such a handshake that also names an account is refused with 4409, or 4400 for
   a malformed name, like any handshake without a verifiable credential.
 
-Unchanged: any other subprotocol (`graphql-ws`) next to a cookie, the origin
-check of the cookie (4403) and its renewal from the refresh cookie.
+Unchanged next to a cookie: any other subprotocol (`graphql-ws`), any other
+`Authorization` header (`Basic`, `Digest`, `Negotiate`, an empty value). The
+origin check of the cookie (4403) and its renewal from the refresh cookie are
+unchanged too.
 
 ## [0.109.4] - 2026-12-26
 

@@ -2558,14 +2558,13 @@ offer that cannot be read closes 4401 instead of continuing with the cookie:
 | Handshake, with a valid cookie beside it | Answered on |
 |---|---|
 | `Authorization: Bearer <jwt>`, `["bearer", "<jwt>"]`, `"bearer.<jwt>"`, `?token=<jwt>` | the token; 4401 when it is invalid |
-| `Authorization` with another scheme, without a token, or empty | 4401 |
+| `Authorization: Bearer` without a token; a JWT under another scheme or none (`Token <jwt>`) | 4401 |
 | a recognized scheme without a token after it: `["bearer"]`, `["<jwt>", "bearer"]`, `"bearer."` | 4401 |
 | a JWT without a recognized scheme: `["<jwt>"]`, `["auth", "<jwt>"]` | 4401 |
 | `?token=` empty, or with the query channel off; `?access_token=` | 4401 |
-| any other subprotocol (`["graphql-ws"]`) or query parameter | the cookie |
+| any other `Authorization` header (`Basic`, `Digest`, `Negotiate`, empty), subprotocol (`["graphql-ws"]`) or query parameter | the cookie |
 
-A readable token in another channel is still used. A proxy that authenticates
-with HTTP Basic in front of cookie sockets removes the `Authorization` header.
+A readable token in another channel is still used.
 
 **And a cookie on a socket is ambient authority, so it needs an origin
 allowlist** (`django/jwt/ws_origin.py`, 0.44.1). The browser attaches the

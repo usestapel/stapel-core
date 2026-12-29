@@ -133,6 +133,16 @@ READ = {
 #: Not a credential, before and now: the cookie answers.
 NOT_OFFERED = {
     "nothing": {},
+    "header, Basic scheme": header("Basic dTpw"),
+    "header, Digest scheme": header(
+        'Digest username="u", realm="r.example.com", nonce="bm9uY2U=", uri="/ws/", '
+        'response="6629fae49393a05397450978507c4ef1"'
+    ),
+    "header, Negotiate scheme": header("Negotiate YIIJvwYGKwYBBQUCoIIJszCCCa+gDTAL"),
+    "header, Token scheme, value not a JWT": header("Token 9944b09199c62bcf"),
+    "header, a scheme that starts like Bearer": header("BearerToken abc"),
+    "header, empty": header(""),
+    "Basic header + application subprotocol": {**header("Basic dTpw"), **offer("graphql-ws")},
     "application subprotocol": offer("graphql-ws"),
     "two application subprotocols": offer("graphql-transport-ws", "graphql-ws"),
     "application subprotocol with dots": offer("v1.chat.example"),
@@ -145,11 +155,14 @@ NOT_OFFERED = {
 #: Offered and not readable. Before: the cookie answered. Now: 4401.
 UNREADABLE = {
     "header, Token scheme": header("Token {t}"),
-    "header, Basic scheme": header("Basic dTpw"),
+    "header, Token scheme, lowercase": header("token {t}"),
+    "header, unlisted scheme holding a JWT": header("Custom key={t}"),
+    "Basic header, then Bearer without a token":
+        {"headers": [("authorization", "Basic dTpw"), ("authorization", "Bearer")]},
+    "Basic header + subprotocol scheme alone": {**header("Basic dTpw"), **offer("bearer")},
     "header, token without a scheme": header("{t}"),
     "header, scheme without a token": header("Bearer"),
     "header, scheme and a space": header("Bearer "),
-    "header, empty": header(""),
     "subprotocol scheme alone": offer("bearer"),
     "subprotocol scheme alone, uppercase": offer("BEARER"),
     "subprotocol scheme and an empty value": offer("bearer", ""),
@@ -373,11 +386,13 @@ PATIENT = 60
     (["bearer", "{t}"], {}, True, "A subprotocol"),
     (None, {}, True, "B cookie"),
     (["graphql-ws"], {}, True, "B cookie"),
+    (None, {"Authorization": "Basic dTpw"}, True, "B cookie"),
     (["bearer"], {}, True, 403),
     (["{t}", "bearer"], {}, True, 403),
     (["{t}"], {}, True, 403),
     (None, {"Authorization": "Token {t}"}, True, 403),
-], ids=["header", "pair", "cookie", "application subprotocol", "scheme alone",
+], ids=["header", "pair", "cookie", "application subprotocol", "Basic scheme",
+        "scheme alone",
         "scheme last", "bare JWT", "Token scheme"])
 def test_the_answer_a_client_receives(world, protocols, headers, cookie, expected):
     uvicorn = pytest.importorskip("uvicorn")
