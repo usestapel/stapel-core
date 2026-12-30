@@ -36,6 +36,7 @@ Where it is decided:
 from __future__ import annotations
 
 import re
+import uuid
 from functools import lru_cache
 from typing import Optional
 
@@ -263,14 +264,21 @@ def _reads_the_session(authenticator_class) -> bool:
     )
 
 
+def _later_classes(request, authenticator) -> list:
+    """The classes after *authenticator* on this DRF request."""
+    chain = list(getattr(request, "authenticators", None) or ())
+    if authenticator not in chain:
+        return []
+    return [type(other) for other in chain[chain.index(authenticator) + 1:]]
+
+
 def session_answers(request, authenticator, expected: str) -> bool:
     """Will an authenticator after *authenticator* on this DRF request admit
     *expected* by the Django session?"""
-    chain = list(getattr(request, "authenticators", None) or ())
-    later = chain[chain.index(authenticator) + 1:] if authenticator in chain else []
+    later = _later_classes(request, authenticator)
     user = getattr(getattr(request, "_request", request), "user", None)
     return (
-        any(_reads_the_session(type(other)) for other in later)
+        any(_reads_the_session(other) for other in later)
         and is_account(user, expected)
         and user.is_active
     )
@@ -288,50 +296,72 @@ def _class_compares(authenticator_class) -> bool:
     return False
 
 
-def _later_class_compares(request, authenticator) -> bool:
-    """Will a class after *authenticator* on this DRF request compare the
-    account, with nobody signed in by the Django session before it?"""
-    chain = list(getattr(request, "authenticators", None) or ())
-    later = chain[chain.index(authenticator) + 1:] if authenticator in chain else []
-    for other in later:
-        if _class_compares(type(other)):
-            return True
-        if _reads_the_session(type(other)):
+def _later_classes_compare(request, authenticator, *, host_decides: bool) -> bool:
+    """Is every user that a class after *authenticator* on this DRF request can
+    sign in compared? One class that does not compare is enough for a no, and
+    so is a Django session read before the first that does. With *host_decides*,
+    one of them is a class whose ``authenticate`` is not core's."""
+    from .authentication import JWTCookieAuthentication
+
+    compared = decides = False
+    for other in _later_classes(request, authenticator):
+        if _class_compares(other):
+            compared = True
+            if not host_decides or other.authenticate is not JWTCookieAuthentication.authenticate:
+                decides = True
+        elif not _reads_the_session(other):
+            return False
+        elif not compared:
             user = getattr(getattr(request, "_request", request), "user", None)
             if getattr(user, "is_authenticated", False):
                 return False
-    return False
+    return decides
 
 
-def settle_nobody(request, authenticator, expected: str) -> None:
+def settle_nobody(request, authenticator, expected: str, *, host_decides: bool = False) -> None:
     """*authenticator* recognised nobody in a request made for *expected*.
 
-    Returns when a later authenticator decides; otherwise raises, since an open
+    Returns when the later authenticators decide; otherwise raises, since an open
     view would run without a user: 409, or what a protected view raises when
-    the request does carry a credential of the account.
+    the request does carry a credential of the account. *host_decides* is set by
+    core's class: it leaves a request only to a class of the host's.
     """
     from rest_framework.exceptions import NotAuthenticated
 
-    if _later_class_compares(request, authenticator):
+    if _later_classes_compare(request, authenticator, host_decides=host_decides):
         return
     http = getattr(request, "_request", request)
     # Already decided where the JWT middleware is installed.
     if not is_confirmed(http, expected):
         is_current(http, expected)
-    if not session_answers(request, authenticator, expected):
+    # Core's class looks for the session alone, whatever stands beside it.
+    answered = session_answers(request, authenticator, expected) and (
+        host_decides or all(
+            _class_compares(other) or _reads_the_session(other)
+            for other in _later_classes(request, authenticator)
+        )
+    )
+    if not answered:
         raise NotAuthenticated()
 
 
-def _id_of(account) -> Optional[str]:
+def _id_of(account, expected: str) -> Optional[str]:
     """The id of a user, or a given id in any spelling the ORM looks up.
-    ``None`` for an object of another model or class: the same number may be
-    somebody else's there."""
+    ``None`` for anything else, whatever its ``pk`` or ``str()``: the same
+    number may be somebody else's there."""
     from django.contrib.auth import get_user_model
 
     model = get_user_model()
+    key = model._meta.pk
     if isinstance(account, model._meta.concrete_model):
-        account = getattr(account, model._meta.pk.attname)
-    elif hasattr(account, "pk") or hasattr(account, "is_authenticated"):
+        account = getattr(account, key.attname)
+    if isinstance(account, bool) or not (
+        isinstance(account, (str, int, uuid.UUID))
+        or type(account) is type(key.to_python(expected))
+    ):
+        return None
+    # The space around a header value is not part of the id; in a key it is.
+    if str(account) != str(account).strip():
         return None
     return _account_id(account, any_spelling=True)
 
@@ -355,10 +385,10 @@ def enforce_expected_account(request, account, authenticator=None) -> None:
 
     Call it on every path, before anything is written: the id first, the row
     after. *account* is the id, or an instance of the user model, or ``None``
-    for nobody; any other object names no account. *authenticator* is the calling class instance: with it, a request
-    in which it recognised nobody is left to a later class that compares, or to
-    the Django session of the named account; without it such a request is
-    refused at once.
+    for nobody; any other object names no account. *authenticator* is the
+    calling class instance: with it, a request in which it recognised nobody is
+    left to the later classes when each of them compares or reads the Django
+    session; without it such a request is refused at once.
 
     Raises :class:`ExpectedAccountRefused` (409, or 400 for a value that is not
     an account id), or ``NotAuthenticated`` when nobody is recognised and the
@@ -382,7 +412,7 @@ def enforce_expected_account(request, account, authenticator=None) -> None:
             raise account_mismatch()
         settle_nobody(request, authenticator, expected)
         return
-    if _id_of(account) != expected:
+    if _id_of(account, expected) != expected:
         raise account_mismatch()
 
 

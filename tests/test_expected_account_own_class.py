@@ -1,8 +1,10 @@
 """``X-Stapel-Expected-Account`` at a host with authentication classes of its
 own: the call they make, the capability flag, the system check."""
+import inspect
 import os
 import subprocess
 import sys
+import textwrap
 import uuid
 from io import StringIO
 from pathlib import Path
@@ -13,6 +15,7 @@ from asgiref.sync import async_to_sync
 from django.contrib.auth.models import AnonymousUser
 from django.core.checks import INFO
 from django.core.management import call_command
+from django.db import models
 from django.test import Client, override_settings
 from django.test.utils import isolate_apps
 from django.urls import include, path
@@ -506,16 +509,20 @@ REPO = Path(rule.__file__).resolve().parents[2]
 
 
 def printed(where):
-    text = rule.enforce_expected_account.__doc__ if where == "docstring" else (
-        REPO / where).read_text()
-    lines = text.split("class HostAuthentication(", 1)[1].splitlines()
-    margin = " " * 8 if where == "docstring" else ""
-    body = ["class HostAuthentication(" + lines[0]]
-    for line in lines[1:]:
-        if line.strip() and not line.startswith(margin + "    "):
+    if where == "docstring":
+        # Compiled docstrings keep their indentation before Python 3.13 only.
+        text = inspect.cleandoc(rule.enforce_expected_account.__doc__)
+    else:
+        text = (REPO / where).read_text()
+    lines = text.splitlines()
+    first = next(n for n, line in enumerate(lines) if "class HostAuthentication(" in line)
+    margin = len(lines[first]) - len(lines[first].lstrip())
+    body = [lines[first]]
+    for line in lines[first + 1:]:
+        if line.strip() and not line.startswith(" " * (margin + 4)):
             break
-        body.append(line[len(margin):])
-    return "\n".join(body)
+        body.append(line)
+    return textwrap.dedent("\n".join(body))
 
 
 @pytest.mark.parametrize("where", ["MODULE.md", "CHANGELOG.md", "docstring"])
@@ -586,10 +593,41 @@ class TestAnotherModelsRow:
 
         partner = host.Partner()
         partner.pk = 7
-        for given in (partner, Group(pk=7), type("Pk", (), {"pk": 7})(), {"pk": 7}, True):
+        spelt = type("Principal", (), {"id": 7, "__str__": lambda self: "7"})()
+        for given in (partner, Group(pk=7), type("Pk", (), {"pk": 7})(), {"pk": 7}, True, spelt,
+                      7.0, b"7", (7,)):
             with pytest.raises(rule.ExpectedAccountRefused) as caught:
                 self.ask(rf, given)
             assert caught.value.http_status == 409
+
+
+class TestATextKey:
+    @pytest.fixture(autouse=True)
+    def text_ids(self, service):
+        with isolate_apps():
+            class Named(models.Model):
+                login = models.CharField(primary_key=True, max_length=20)
+                is_authenticated = True
+
+                class Meta:
+                    app_label = "named"
+        self.model = Named
+        with patch("django.contrib.auth.get_user_model", return_value=Named):
+            yield
+
+    @pytest.mark.parametrize("named, given, same", [
+        ("Al", "Al", True), ("Al", "al", False), ("Al", " Al", False), ("Al", "Al ", False),
+        ("None", None, False), ("None", "None", True), ("True", True, False),
+    ])
+    def test_the_id_as_it_is(self, rf, named, given, same):
+        request = rf.get("/", HTTP_X_STAPEL_EXPECTED_ACCOUNT=named)
+        given_forms = [self.model(login=given)] + ([given] if given is not None else [])
+        for form in given_forms:
+            if same:
+                rule.enforce_expected_account(request, form)
+            else:
+                with pytest.raises(rule.ExpectedAccountRefused):
+                    rule.enforce_expected_account(request, form)
 
 
 # ---------------------------------------------------------------------------

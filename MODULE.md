@@ -3194,13 +3194,17 @@ STAPEL_EXPECTED_ACCOUNT_CHECKED = True   # default False; with the shared settin
 - Call it on every path and before anything is written: the id first, the row
   after. Pass `None` for nobody: an open view would otherwise run without a
   user.
-- Pass the id, or an instance of the user model (a proxy, a subclass and a lazy
-  user are one). Any other object, such as the row of an API client, names no
-  account whatever its `pk`: with the header it answers 409. A class whose user
+- Pass the id (a string, an integer, a UUID, or the type of the user key), or an
+  instance of the user model (a proxy, a subclass and a lazy user are one).
+  Anything else, such as the row of an API client, names no account whatever
+  its `pk` or `str()`: with the header it answers 409. A class whose user
   is not a row of the user model passes the id.
-- With `self`, a request in which the class recognised nobody is left to a
-  later class of the view that compares, or to `SessionAuthentication` when the
-  session is the named account's. Without `self` it is refused at once.
+- With `self`, a request in which the class recognised nobody is left to the
+  later classes of the view when each of them compares or is
+  `SessionAuthentication`, which admits only the named account's session. With
+  one later class that does not compare it is refused. By the same
+  rule `JWTCookieAuthentication` leaves a request to a later class of the
+  host's own. Without `self` it is refused at once.
 - It raises 409 or 400 as below, or `NotAuthenticated` when the class
   recognised nobody and the request carries a JWT of the named account.
 - An API key or service token class in the same chain makes the same call: a
@@ -3214,14 +3218,17 @@ STAPEL_EXPECTED_ACCOUNT_CHECKED = True   # default False; with the shared settin
   with the user the class signs in.
 - A WebSocket middleware of the host's own calls
   `enforce_expected_account(scope, user)` and closes with `close_code` (4409 or
-  4400) of the `ExpectedAccountRefused` it raises.
+  4400) of the `ExpectedAccountRefused` it raises. A client reads the code only
+  when the socket was accepted first; a close before accept is HTTP 403.
 
 **What the flag says.** `true` says that the service understands the header, not
 that every address compares. With `JWTAuthMiddleware` a request is compared with
 the account the middleware resolves from the JWT or the session; with the
 setting it is the host's own statement. The checks cannot judge a view that chooses its
 authenticators itself, a plain Django view that identifies the caller itself,
-another URLconf (`request.urlconf`), or sockets. A host keeps its own protection
+a view with
+`authentication_classes = []` that does the same, another URLconf
+(`request.urlconf`), or sockets. A host keeps its own protection
 for every address it has not tested with another account's id, and in any case
 while a check names a class.
 
@@ -3234,7 +3241,7 @@ and logout too. Not on sign-in, token refresh or "who am I" calls.
 | `409 error.409.account_mismatch` | the credential or the resolved user is another account's (a guest is an account of its own), or there is no verifiable identity: no token, a bad signature, an unreadable token, a service key alone, a session alone whose account is banned or deactivated. One status and body for every reason |
 | Same account by a verifiable token that is expired, revoked or refused | no view runs, one open to anonymous callers included; the answer is what a view that requires authentication gives without the header (401 `error.401.unauthorized`, the usual cookie cleanup), without an `Allow` header and in the standard renderer; at the issuer the usual exchange of the refresh token comes first |
 | `400 error.400.expected_account_invalid` | empty, over 255 characters, more than one value, or not an id of the user model (a UUID without dashes, a leading zero) |
-| Caching | both refusals carry `Cache-Control: no-store` (in a DRF view through `stapel_exception_handler`) |
+| Caching | both refusals carry `Cache-Control: no-store` (in a DRF view when `REST_FRAMEWORK["EXCEPTION_HANDLER"]` is, or calls, `stapel_exception_handler`) |
 | WebSocket | the header or the `expected_account` query parameter; close `4409` where HTTP answers 409, `4400` where it answers 400, `4401` for a refused token of the same account; after the origin gate (`4403`). A client that presented a token this fleet signed (an expired one counts) is accepted and then closed, so it receives `4409` or `4400`. Without such a token, and for `4401` and `4403`, the refusal precedes accept: HTTP 403, in a browser a failed connection without a code. After a failed open without a code a client re-checks who is signed in. A client that offers subprotocols offers `bearer` and the token as two values: to `bearer.<token>` alone no subprotocol can be answered, and a browser then drops the connection before the code |
 | Capability | `capabilities.expected_account` in `GET <prefix>api/version/`, per service: `true` when `JWTAuthMiddleware` is installed, or when the host states it with `STAPEL_EXPECTED_ACCOUNT_CHECKED = True`; otherwise `false`. In code: `expected_account_enforced()` |
 | System check (`stapel_expected_account`) | Info only; decides nothing, never raises. `stapel_core.jwt.I006`, without the middleware: the setting is off, or it is on and something does not compare. `stapel_core.jwt.I007`, beside the middleware: an authentication class does not compare. Both name what they see: classes, plain Django views under `api` (I006), and what is not possible to tell |

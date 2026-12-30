@@ -47,7 +47,9 @@ compares. With `JWTAuthMiddleware` a request is compared with the account the
 middleware resolves from the JWT or the session; with the setting it is the
 host's own statement. The checks cannot judge a view that chooses its
 authenticators itself, a plain Django view that identifies the caller itself,
-another URLconf (`request.urlconf`), or sockets. A host keeps its own protection
+a view with
+`authentication_classes = []` that does the same, another URLconf
+(`request.urlconf`), or sockets. A host keeps its own protection
 for every address it has not tested with another account's id, and in any case
 while a check names a class.
 
@@ -56,9 +58,10 @@ while a check names a class.
 - `enforce_expected_account(request, account, authenticator=None)` in
   `stapel_core.django.jwt.expected_account`: the comparison and the answers of
   core's own class, for an authentication class of the host's. *account* is an
-  id, an instance of the user model or `None`; any other object names no
-  account and answers 409. A WebSocket middleware of the host's own passes its
-  ASGI scope and closes with `close_code` of the exception.
+  id (a string, an integer, a UUID, or the type of the user key), an instance
+  of the user model, or `None`; anything else names no account and answers 409. A WebSocket middleware of the host's own passes its
+  ASGI scope and closes with `close_code` of the exception; a client reads the
+  code only after accept, a close before it is HTTP 403.
 - `checks_expected_account = True` on an authentication class states that its
   `authenticate` makes the call. The system checks read it.
 - `STAPEL_EXPECTED_ACCOUNT_CHECKED`, default `False`: a service without
@@ -73,7 +76,9 @@ while a check names a class.
 ### Changed
 
 - 409 `error.409.account_mismatch` and 400
-  `error.400.expected_account_invalid` carry `Cache-Control: no-store`.
+  `error.400.expected_account_invalid` carry `Cache-Control: no-store`; in a
+  DRF view when `REST_FRAMEWORK["EXCEPTION_HANDLER"]` is, or calls,
+  `stapel_exception_handler`.
 
 ### For client authors
 

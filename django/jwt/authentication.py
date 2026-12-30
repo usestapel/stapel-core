@@ -374,7 +374,7 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
             if not rule.is_account(result[0], expected):
                 raise rule.account_mismatch()
             return result
-        rule.settle_nobody(request, self, expected)
+        rule.settle_nobody(request, self, expected, host_decides=True)
         return None
 
     def _authenticate(self, request):

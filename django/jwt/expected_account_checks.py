@@ -12,12 +12,8 @@ from typing import NamedTuple
 
 from django.core import checks
 
-from .expected_account import (
-    STATED_SETTING,
-    _class_compares,
-    _reads_the_session,
-    middleware_installed,
-)
+# Imported while apps start: `.expected_account` and DRF only inside functions,
+# because DRF binds its defaults when its views are imported.
 
 I006_NOT_CHECKED = "stapel_core.jwt.I006"
 I007_CLASS_BESIDE_MIDDLEWARE = "stapel_core.jwt.I007"
@@ -55,6 +51,8 @@ def _name(found) -> str:
 def _chain_compares(classes) -> bool:
     """Is every user that *classes* admit compared? The Django session may
     follow a class that compares: that one has judged the session's user."""
+    from .expected_account import _class_compares, _reads_the_session
+
     compared = False
     for entry in classes:
         if _class_compares(entry):
@@ -91,6 +89,8 @@ def survey() -> Survey:
 
     from stapel_core.django import urlsurvey
     from stapel_core.django.contract_checks import API_SEGMENT, is_drf_view
+
+    from .expected_account import _class_compares, _reads_the_session
 
     silent, beside, plain, unknown = set(), set(), set(), set()
     comparing = False
@@ -144,6 +144,8 @@ def check_expected_account(app_configs=None, **kwargs):
     beside the middleware, an authentication class does not compare.
     """
     from django.conf import settings
+
+    from .expected_account import STATED_SETTING, middleware_installed
 
     found = survey()
     unknown = _listed("Not possible to tell", found.unknown)
