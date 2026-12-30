@@ -30,6 +30,8 @@ Where it is decided:
   without the middleware it also compares the account.
 * :class:`~stapel_core.django.jwt.channels.JWTAuthMiddleware`, for a WebSocket
   handshake (the header, or the ``expected_account`` query parameter).
+* An authentication class, or a WebSocket middleware, of the host's own: only
+  when it calls :func:`enforce_expected_account`.
 """
 from __future__ import annotations
 
@@ -55,6 +57,13 @@ EXPECTED_ACCOUNT_QUERY_PARAM = "expected_account"
 #: Name of the flag in the ``capabilities`` block of ``api/version/``.
 EXPECTED_ACCOUNT_CAPABILITY = "expected_account"
 
+#: The setting by which a host without the JWT middleware states that the
+#: service checks the header.
+STATED_SETTING = "STAPEL_EXPECTED_ACCOUNT_CHECKED"
+
+#: The attribute by which an authentication class states that it compares.
+DECLARATION = "checks_expected_account"
+
 #: Set on the Django request once the middleware has let it through.
 _CONFIRMED_ATTR = "_stapel_expected_account"
 
@@ -69,18 +78,27 @@ class ExpectedAccountRefused(StapelServiceError, APIException):
     """The request is refused. Raised by the authenticator, rendered by the
     middleware; both answer with the same body."""
 
+    #: Added to the answer by the exception handler.
+    response_headers = {"Cache-Control": "no-store"}
+
     def __init__(self, http_status: int, error_key: str):
         super().__init__(http_status, error_key)
         self.status_code = http_status
+
+    @property
+    def close_code(self) -> int:
+        """The WebSocket close code of the same answer: 4409 or 4400."""
+        return 4000 + self.http_status
 
 
 def account_mismatch() -> ExpectedAccountRefused:
     return ExpectedAccountRefused(409, ERR_409_ACCOUNT_MISMATCH)
 
 
-def _account_id(value) -> Optional[str]:
+def _account_id(value, *, any_spelling: bool = False) -> Optional[str]:
     """*value* as the user model spells its primary key, ``None`` when it is
-    not one or differs from that spelling by more than letter case."""
+    not one or, without *any_spelling*, differs from that spelling by more than
+    letter case."""
     from django.contrib.auth import get_user_model
     from django.core.exceptions import ValidationError
 
@@ -91,7 +109,7 @@ def _account_id(value) -> Optional[str]:
         account = str(get_user_model()._meta.pk.to_python(text))
     except (ValidationError, ValueError, TypeError, OverflowError):
         return None
-    return account if account.lower() == text.lower() else None
+    return account if any_spelling or account.lower() == text.lower() else None
 
 
 def parse_expected_account(raw: str) -> str:
@@ -258,6 +276,116 @@ def session_answers(request, authenticator, expected: str) -> bool:
     )
 
 
+def _class_compares(authenticator_class) -> bool:
+    """Does the ``authenticate`` this class runs compare the account? Its
+    author says so with ``checks_expected_account = True``. The statement is
+    about the ``authenticate`` beside it: a subclass with its own repeats it."""
+    for base in getattr(authenticator_class, "__mro__", ()):
+        if DECLARATION in vars(base):
+            return vars(base)[DECLARATION] is True
+        if "authenticate" in vars(base):
+            return False
+    return False
+
+
+def _later_class_compares(request, authenticator) -> bool:
+    """Will a class after *authenticator* on this DRF request compare the
+    account, with nobody signed in by the Django session before it?"""
+    chain = list(getattr(request, "authenticators", None) or ())
+    later = chain[chain.index(authenticator) + 1:] if authenticator in chain else []
+    for other in later:
+        if _class_compares(type(other)):
+            return True
+        if _reads_the_session(type(other)):
+            user = getattr(getattr(request, "_request", request), "user", None)
+            if getattr(user, "is_authenticated", False):
+                return False
+    return False
+
+
+def settle_nobody(request, authenticator, expected: str) -> None:
+    """*authenticator* recognised nobody in a request made for *expected*.
+
+    Returns when a later authenticator decides; otherwise raises, since an open
+    view would run without a user: 409, or what a protected view raises when
+    the request does carry a credential of the account.
+    """
+    from rest_framework.exceptions import NotAuthenticated
+
+    if _later_class_compares(request, authenticator):
+        return
+    http = getattr(request, "_request", request)
+    # Already decided where the JWT middleware is installed.
+    if not is_confirmed(http, expected):
+        is_current(http, expected)
+    if not session_answers(request, authenticator, expected):
+        raise NotAuthenticated()
+
+
+def _id_of(account) -> Optional[str]:
+    """The id of a user, or a given id in any spelling the ORM looks up.
+    ``None`` for an object of another model or class: the same number may be
+    somebody else's there."""
+    from django.contrib.auth import get_user_model
+
+    model = get_user_model()
+    if isinstance(account, model._meta.concrete_model):
+        account = getattr(account, model._meta.pk.attname)
+    elif hasattr(account, "pk") or hasattr(account, "is_authenticated"):
+        return None
+    return _account_id(account, any_spelling=True)
+
+
+def enforce_expected_account(request, account, authenticator=None) -> None:
+    """Refuse *request* when it names another account than *account*.
+
+    The one line of an authentication class that does not go through
+    :class:`~stapel_core.django.jwt.authentication.JWTCookieAuthentication`::
+
+        class HostAuthentication(BaseAuthentication):
+            checks_expected_account = True          # what the system checks read
+
+            def authenticate(self, request):
+                user_id = read_credential(request)  # yours; None when it names nobody
+                enforce_expected_account(request, user_id, self)
+                if user_id is None:
+                    return None
+                user, _ = get_user_model().objects.get_or_create(pk=user_id)
+                return user, None
+
+    Call it on every path, before anything is written: the id first, the row
+    after. *account* is the id, or an instance of the user model, or ``None``
+    for nobody; any other object names no account. *authenticator* is the calling class instance: with it, a request
+    in which it recognised nobody is left to a later class that compares, or to
+    the Django session of the named account; without it such a request is
+    refused at once.
+
+    Raises :class:`ExpectedAccountRefused` (409, or 400 for a value that is not
+    an account id), or ``NotAuthenticated`` when nobody is recognised and the
+    request carries a credential of the named account. Without the header it
+    does nothing.
+
+    A WebSocket middleware of the host's own passes its ASGI *scope* as
+    *request* and closes with ``close_code`` of the exception.
+    """
+    socket = isinstance(request, dict)
+    if socket:
+        from .channels import _expected_account
+
+        expected = _expected_account(request)
+    else:
+        expected = read_expected_account(request)
+    if expected is None:
+        return
+    if not getattr(account, "is_authenticated", account is not None):
+        if socket:
+            raise account_mismatch()
+        settle_nobody(request, authenticator, expected)
+        return
+    if _id_of(account) != expected:
+        raise account_mismatch()
+
+
 def authenticator_answers(view_func) -> bool:
     """Does *view_func* declare ``JWTCookieAuthentication`` as the class that
     authenticates it first? A view that answers from its own ``dispatch`` or
@@ -352,12 +480,11 @@ def refusal_response(refused: ExpectedAccountRefused):
         JSONRenderer().render(body),
         status=refused.http_status,
         content_type="application/json",
+        headers=refused.response_headers,
     )
 
 
-def expected_account_enforced() -> bool:
-    """Does this service check the header on every request, that is, is the
-    JWT middleware installed? What the capability flag reports."""
+def middleware_installed() -> bool:
     from django.conf import settings
     from django.utils.module_loading import import_string
 
@@ -373,11 +500,25 @@ def expected_account_enforced() -> bool:
     return False
 
 
+def expected_account_enforced() -> bool:
+    """Does this service understand the header? What the capability flag
+    reports: the JWT middleware is installed, or the host states it with
+    ``STAPEL_EXPECTED_ACCOUNT_CHECKED = True`` (default off).
+
+    It does not say that every address compares: see
+    :mod:`~stapel_core.django.jwt.expected_account_checks` for what is named.
+    """
+    from django.conf import settings
+
+    return middleware_installed() or getattr(settings, STATED_SETTING, False) is True
+
+
 __all__ = [
     "EXPECTED_ACCOUNT_CAPABILITY",
     "EXPECTED_ACCOUNT_HEADER",
     "EXPECTED_ACCOUNT_QUERY_PARAM",
     "ExpectedAccountRefused",
+    "enforce_expected_account",
     "expected_account_enforced",
     "parse_expected_account",
     "read_expected_account",

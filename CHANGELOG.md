@@ -1,5 +1,86 @@
 # Changelog
 
+## [0.109.6] - 2026-12-30
+
+Patch: a host with an authentication class of its own can take part in
+`X-Stapel-Expected-Account`.
+
+### Upgrade
+
+No migration. A host that changes nothing gets the same answers as from
+0.109.5, `capabilities.expected_account` included.
+
+**A host with an authentication class of its own** (one that is not
+`JWTCookieAuthentication` or a subclass that keeps its `authenticate`) does
+three things:
+
+1. It makes one call in `authenticate`: the id first, the row after. `None`
+   when the class recognises nobody.
+2. It sets `checks_expected_account = True` on the class.
+3. Without `JWTAuthMiddleware`, it sets `STAPEL_EXPECTED_ACCOUNT_CHECKED = True`
+   (or the environment variable, with the shared settings).
+
+```python
+from django.contrib.auth import get_user_model
+from stapel_core.django.jwt.expected_account import enforce_expected_account
+
+class HostAuthentication(BaseAuthentication):
+    checks_expected_account = True          # what the system checks read
+
+    def authenticate(self, request):
+        user_id = read_credential(request)  # yours; None when it names nobody
+        enforce_expected_account(request, user_id, self)
+        if user_id is None:
+            return None
+        user, _ = get_user_model().objects.get_or_create(pk=user_id)
+        return user, None
+```
+
+`manage.py check` names the classes that do not compare. The third step makes
+`capabilities.expected_account` in `GET <prefix>api/version/` `true`: clients
+that read it then send the header, and across origins
+`x-stapel-expected-account` belongs in `CORS_ALLOW_HEADERS`, as with the
+middleware.
+
+`true` says that the service understands the header, not that every address
+compares. With `JWTAuthMiddleware` a request is compared with the account the
+middleware resolves from the JWT or the session; with the setting it is the
+host's own statement. The checks cannot judge a view that chooses its
+authenticators itself, a plain Django view that identifies the caller itself,
+another URLconf (`request.urlconf`), or sockets. A host keeps its own protection
+for every address it has not tested with another account's id, and in any case
+while a check names a class.
+
+### Added
+
+- `enforce_expected_account(request, account, authenticator=None)` in
+  `stapel_core.django.jwt.expected_account`: the comparison and the answers of
+  core's own class, for an authentication class of the host's. *account* is an
+  id, an instance of the user model or `None`; any other object names no
+  account and answers 409. A WebSocket middleware of the host's own passes its
+  ASGI scope and closes with `close_code` of the exception.
+- `checks_expected_account = True` on an authentication class states that its
+  `authenticate` makes the call. The system checks read it.
+- `STAPEL_EXPECTED_ACCOUNT_CHECKED`, default `False`: a service without
+  `JWTAuthMiddleware` states that it checks the header.
+- System checks, level Info (`check --fail-level WARNING` is unchanged):
+  `stapel_core.jwt.I006` for a service without `JWTAuthMiddleware` that does not
+  state it, or states it while something does not compare;
+  `stapel_core.jwt.I007` for authentication classes beside the middleware that
+  do not make the call.
+- `StapelServiceError.response_headers`: headers a subclass adds to its answer.
+
+### Changed
+
+- 409 `error.409.account_mismatch` and 400
+  `error.400.expected_account_invalid` carry `Cache-Control: no-store`.
+
+### For client authors
+
+- Send the header on every request made for a signed-in person, reads and
+  logout too, not only on queued writes. Not on sign-in, token refresh or "who
+  am I" calls.
+
 ## [0.109.5] - 2026-12-29
 
 Patch: a WebSocket handshake that offers a credential is answered on that

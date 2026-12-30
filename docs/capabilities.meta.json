@@ -403,7 +403,7 @@
       "kind": "factory"
     },
     "service_capabilities": {
-      "intent": "The capabilities block of the version endpoint: what a client may rely on THIS service to do, by name. expected_account: X-Stapel-Expected-Account is checked.",
+      "intent": "The capabilities block of the version endpoint: what a client may rely on THIS service to do, by name. expected_account: the service understands X-Stapel-Expected-Account (JWTAuthMiddleware, or STAPEL_EXPECTED_ACCOUNT_CHECKED).",
       "kind": "factory"
     },
     "build_info": {

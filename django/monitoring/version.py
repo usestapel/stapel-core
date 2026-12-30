@@ -164,9 +164,9 @@ def service_capabilities():
     """What a client may rely on this service to do, by name.
 
     Per service, because each one runs its own release: a client asks the
-    service it is about to call. ``expected_account``: the service checks
+    service it is about to call. ``expected_account``: the service understands
     ``X-Stapel-Expected-Account``
-    (:mod:`stapel_core.django.jwt.expected_account`).
+    (:func:`stapel_core.django.jwt.expected_account.expected_account_enforced`).
     """
     from stapel_core.django.jwt.expected_account import (
         EXPECTED_ACCOUNT_CAPABILITY,

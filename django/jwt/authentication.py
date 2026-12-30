@@ -330,6 +330,9 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
         }
     """
 
+    #: See :func:`~stapel_core.django.jwt.expected_account.enforce_expected_account`.
+    checks_expected_account = True
+
     def authenticate(self, request):
         """
         Authenticate the request using JWT from cookies.
@@ -352,7 +355,7 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
         return self._authenticate_expected(request, expected)
 
     def _authenticate_expected(self, request, expected: str):
-        from rest_framework.exceptions import AuthenticationFailed, NotAuthenticated
+        from rest_framework.exceptions import AuthenticationFailed
 
         from . import expected_account as rule
 
@@ -371,13 +374,8 @@ class JWTCookieAuthentication(authentication.BaseAuthentication):
             if not rule.is_account(result[0], expected):
                 raise rule.account_mismatch()
             return result
-        if not confirmed:
-            rule.is_current(http, expected)
-        if rule.session_answers(request, self, expected):
-            return None
-        # What the permission of a protected view raises; an open view would
-        # run without a user.
-        raise NotAuthenticated()
+        rule.settle_nobody(request, self, expected)
+        return None
 
     def _authenticate(self, request):
         """

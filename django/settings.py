@@ -80,6 +80,7 @@ __all__ = [
     "STAPEL_WS_ALLOWED_ORIGINS",
     "STAPEL_WS_ALLOW_QUERY_TOKEN",
     "STAPEL_JWT_COOKIE_CSRF",
+    "STAPEL_EXPECTED_ACCOUNT_CHECKED",
     # Service API
     "SERVICE_API_KEY",
     "SERVICE_API_KEYS",
@@ -277,6 +278,10 @@ JWT_REFRESH_ALLOWED = env_bool('JWT_REFRESH_ALLOWED', False)
 # change to what every existing client must send. See
 # stapel_core.django.jwt.authentication.cookie_csrf_enforced.
 STAPEL_JWT_COOKIE_CSRF = env_bool('STAPEL_JWT_COOKIE_CSRF', False)
+# A service without JWTAuthMiddleware states here that its authentication
+# classes check X-Stapel-Expected-Account; api/version/ then reports
+# capabilities.expected_account = true. With the middleware it is true anyway.
+STAPEL_EXPECTED_ACCOUNT_CHECKED = env_bool('STAPEL_EXPECTED_ACCOUNT_CHECKED', False)
 
 # CORS Configuration for all services
 # For production, set CORS_ALLOWED_ORIGINS environment variable with comma-separated origins

@@ -867,6 +867,9 @@ class StapelServiceError(Exception):
         raise StapelServiceError(422, ERR_422_BLOCKED, params={'retry_after_minutes': 5})
     """
 
+    #: Headers of the answer; a subclass sets them.
+    response_headers: Dict[str, str] = {}
+
     def __init__(
         self, http_status: int, error_key: str, params: Optional[Dict[str, Any]] = None
     ):
@@ -1166,7 +1169,10 @@ def stapel_exception_handler(exc, context):
 
     # Tier 0: StapelServiceError — any HTTP status, raised from service layer
     if isinstance(exc, StapelServiceError):
-        return StapelErrorResponse(exc.http_status, exc.error_key, exc.error_params)
+        response = StapelErrorResponse(exc.http_status, exc.error_key, exc.error_params)
+        for name, value in exc.response_headers.items():
+            response[name] = value
+        return response
 
     # Tier 1: StapelValidationError — specific business error key
     if isinstance(exc, StapelValidationError):

@@ -170,6 +170,10 @@ class CommonDjangoConfig(AppConfig):
         from stapel_core.django.jwt import ws_origin as _ws_origin_checks  # noqa: F401
         # Cookie-carried JWT sessions with STAPEL_JWT_COOKIE_CSRF off: W-level.
         from stapel_core.django.jwt import cookie_checks as _cookie_checks  # noqa: F401
+        # X-Stapel-Expected-Account not checked by every authentication class: I-level.
+        from stapel_core.django.jwt import (  # noqa: F401
+            expected_account_checks as _expected_account_checks,
+        )
         # Revocation escape-hatch check (stapel_core.django.blacklist_checks):
         # W-level when STAPEL_BLACKLIST_FAIL_OPEN is on — both blacklists fail
         # closed by default, and the one setting that reopens them is

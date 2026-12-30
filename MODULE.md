@@ -3166,14 +3166,78 @@ another account's, or verifiably nobody's, is refused before any view code. A
 view runs only for a currently valid identity of the named account. Always on,
 no setting.
 
+**Hosts with an authentication class of their own.** The header acts where
+requests pass `JWTAuthMiddleware` or `JWTCookieAuthentication`. A class that
+does not go through either takes part by one call and one statement; a service
+without the middleware then says so in one setting:
+
+```python
+from django.contrib.auth import get_user_model
+from stapel_core.django.jwt.expected_account import enforce_expected_account
+
+class HostAuthentication(BaseAuthentication):
+    checks_expected_account = True          # what the system checks read
+
+    def authenticate(self, request):
+        user_id = read_credential(request)  # yours; None when it names nobody
+        enforce_expected_account(request, user_id, self)
+        if user_id is None:
+            return None
+        user, _ = get_user_model().objects.get_or_create(pk=user_id)
+        return user, None
+```
+
+```python
+STAPEL_EXPECTED_ACCOUNT_CHECKED = True   # default False; with the shared settings also from the environment
+```
+
+- Call it on every path and before anything is written: the id first, the row
+  after. Pass `None` for nobody: an open view would otherwise run without a
+  user.
+- Pass the id, or an instance of the user model (a proxy, a subclass and a lazy
+  user are one). Any other object, such as the row of an API client, names no
+  account whatever its `pk`: with the header it answers 409. A class whose user
+  is not a row of the user model passes the id.
+- With `self`, a request in which the class recognised nobody is left to a
+  later class of the view that compares, or to `SessionAuthentication` when the
+  session is the named account's. Without `self` it is refused at once.
+- It raises 409 or 400 as below, or `NotAuthenticated` when the class
+  recognised nobody and the request carries a JWT of the named account.
+- An API key or service token class in the same chain makes the same call: a
+  key names no account, so with the header it answers 409.
+- `checks_expected_account` is a statement about the `authenticate` of the same
+  class. A subclass with an `authenticate` of its own repeats it; a subclass of
+  `JWTCookieAuthentication` that keeps `authenticate` needs nothing.
+- With `JWTAuthMiddleware` installed the middleware compares first, with the
+  account it resolves from the JWT or the session: a request signed in only by
+  a credential of the host's own is 409 there. The call adds the comparison
+  with the user the class signs in.
+- A WebSocket middleware of the host's own calls
+  `enforce_expected_account(scope, user)` and closes with `close_code` (4409 or
+  4400) of the `ExpectedAccountRefused` it raises.
+
+**What the flag says.** `true` says that the service understands the header, not
+that every address compares. With `JWTAuthMiddleware` a request is compared with
+the account the middleware resolves from the JWT or the session; with the
+setting it is the host's own statement. The checks cannot judge a view that chooses its
+authenticators itself, a plain Django view that identifies the caller itself,
+another URLconf (`request.urlconf`), or sockets. A host keeps its own protection
+for every address it has not tested with another account's id, and in any case
+while a check names a class.
+
+**When a client sends it:** on every request made for a signed-in person, reads
+and logout too. Not on sign-in, token refresh or "who am I" calls.
+
 | | |
 |---|---|
 | Value | the `user_id` as the server gave it (the token's claim, `str(pk)` at the issuer). Comparison ignores case and surrounding space; a user model whose key is case-sensitive text keeps its case. A copy is looked up by that claim, so its primary key is the same id in every service |
 | `409 error.409.account_mismatch` | the credential or the resolved user is another account's (a guest is an account of its own), or there is no verifiable identity: no token, a bad signature, an unreadable token, a service key alone, a session alone whose account is banned or deactivated. One status and body for every reason |
 | Same account by a verifiable token that is expired, revoked or refused | no view runs, one open to anonymous callers included; the answer is what a view that requires authentication gives without the header (401 `error.401.unauthorized`, the usual cookie cleanup), without an `Allow` header and in the standard renderer; at the issuer the usual exchange of the refresh token comes first |
 | `400 error.400.expected_account_invalid` | empty, over 255 characters, more than one value, or not an id of the user model (a UUID without dashes, a leading zero) |
+| Caching | both refusals carry `Cache-Control: no-store` (in a DRF view through `stapel_exception_handler`) |
 | WebSocket | the header or the `expected_account` query parameter; close `4409` where HTTP answers 409, `4400` where it answers 400, `4401` for a refused token of the same account; after the origin gate (`4403`). A client that presented a token this fleet signed (an expired one counts) is accepted and then closed, so it receives `4409` or `4400`. Without such a token, and for `4401` and `4403`, the refusal precedes accept: HTTP 403, in a browser a failed connection without a code. After a failed open without a code a client re-checks who is signed in. A client that offers subprotocols offers `bearer` and the token as two values: to `bearer.<token>` alone no subprotocol can be answered, and a browser then drops the connection before the code |
-| Capability | `capabilities.expected_account` in `GET <prefix>api/version/`, per service: `true` when `JWTAuthMiddleware` is installed. In code: `expected_account_enforced()` |
+| Capability | `capabilities.expected_account` in `GET <prefix>api/version/`, per service: `true` when `JWTAuthMiddleware` is installed, or when the host states it with `STAPEL_EXPECTED_ACCOUNT_CHECKED = True`; otherwise `false`. In code: `expected_account_enforced()` |
+| System check (`stapel_expected_account`) | Info only; decides nothing, never raises. `stapel_core.jwt.I006`, without the middleware: the setting is off, or it is on and something does not compare. `stapel_core.jwt.I007`, beside the middleware: an authentication class does not compare. Both name what they see: classes, plain Django views under `api` (I006), and what is not possible to tell |
 | CORS | `CORS_ALLOW_HEADERS` in `django/settings.py` carries the header (`security.cors.STAPEL_REQUEST_HEADERS`); a host with its own list adds it |
 
 `JWTAuthMiddleware` decides, for DRF views, plain Django views and
@@ -3195,15 +3259,15 @@ applies the same rule on a host without the middleware.
 Not covered: a request answered by a middleware placed before
 `JWTAuthMiddleware`, or, when a token of the named account is not valid, by a
 later one that answers in its request step (a site-wide cache), since the 401
-is made in `process_view`; a request whose user a view or a host's own authenticator
-decides by itself (a signed link, a webhook signature: the header is compared
+is made in `process_view`; a request whose user a view, or a host's own authenticator that does not call
+`enforce_expected_account`, decides by itself (a signed link, a webhook signature: the header is compared
 with the cookie, bearer or session account); a plain Django view on a path the
 middleware skips (`/login/`, `/docs/`, …) when a valid token of one account and
 a session of another are both present (the token is compared); what a
 view does before it authenticates (its own `dispatch`, an `initial` that does
 not call the base one, a decorator), for a valid delegated token of the named
 account: it runs without a user; sockets not
-behind `channels.JWTAuthMiddleware`, and a socket after its handshake. Neither
+behind `channels.JWTAuthMiddleware` or a middleware that makes the call, and a socket after its handshake. Neither
 the header nor its two answers are in the OpenAPI schema: there is no seam that
 declares a header on every operation.
 
