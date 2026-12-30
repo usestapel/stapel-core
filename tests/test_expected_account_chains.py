@@ -1,8 +1,11 @@
 """Chains of up to four authentication classes and a request that names an
 account: whatever 0.109.5 refused is not served as somebody else, and a chain
-without a statement of the host's gets exactly the answer it had."""
+without a statement of the host's gets exactly the answer it had.
+
+The answers of 0.109.5 are data, ``expected_account_chains_0_109_5.txt``, made
+by ``pin_expected_account_chains.py`` with the code of that release."""
 import itertools
-from unittest.mock import patch
+from pathlib import Path
 
 import pytest
 from django.contrib.auth.middleware import AuthenticationMiddleware
@@ -69,6 +72,10 @@ class Raises(BaseAuthentication):
 
 
 KINDS = [JWTCookieAuthentication, Core, Host, Silent, Nobody, Raises]
+#: One letter for a class, and one for an answer, in the pinned file.
+LETTERS = dict(zip([*KINDS, SessionAuthentication], "JCHSNRD"))
+ANSWERS = {"A": "A", "B": "B", "nobody": "-", 401: "1", 403: "3", 409: "9"}
+PINNED = Path(__file__).with_name("expected_account_chains_0_109_5.txt")
 #: What the request carries, by the account it is: A is the one it names.
 CARRIED = [
     {}, {"HTTP_X_SILENT": "B"}, {"HTTP_X_OWN": "A"}, {"HTTP_X_OWN": "A", "HTTP_X_SILENT": "B"},
@@ -123,16 +130,35 @@ def outcome(http, chain):
         http.user = before
 
 
-def as_0_109_5():
-    """Core's class decides at once, and a host's class makes no call."""
-    return (patch.object(rule, "_later_classes_compare", lambda *a, **k: False),
-            patch.object(rule, "enforce_expected_account", lambda *a, **k: None))
+def name(chain):
+    return "".join(LETTERS[kind] for kind in chain)
 
 
-def compare(http, chain):
-    later, call = as_0_109_5()
-    with later, call:
-        old = outcome(http, chain)
+def up_to_three():
+    for length in (1, 2, 3):
+        yield from itertools.product([*KINDS, SessionAuthentication], repeat=length)
+
+
+def of_four():
+    return itertools.product(KINDS, repeat=4)
+
+
+def pinned():
+    """``{chain: its answers, one letter for a request}``."""
+    answers, found = None, {}
+    for line in PINNED.read_text().splitlines():
+        if line.startswith("="):
+            answers = line[1:].strip()
+        elif not line.startswith("#"):
+            found.update(dict.fromkeys(line.split(), answers))
+    return found
+
+
+OLD = pinned() if PINNED.exists() else {}
+
+
+def compare(http, chain, column):
+    old = {letter: answer for answer, letter in ANSWERS.items()}[OLD[name(chain)][column]]
     new = outcome(http, chain)
     if isinstance(old, int):
         assert new == "A" or isinstance(new, int), (chain, old, new)
@@ -143,6 +169,10 @@ def compare(http, chain):
         assert not all(rule._class_compares(kind) for kind in chain), chain
 
 
+def test_every_chain_is_pinned():
+    assert set(OLD) == {name(chain) for chain in [*up_to_three(), *of_four()]}
+
+
 @pytest.mark.parametrize("middleware", [False, True])
 @pytest.mark.parametrize("carried", CARRIED, ids=str)
 def test_up_to_three(carried, middleware):
@@ -150,9 +180,9 @@ def test_up_to_three(carried, middleware):
     if answer is not None:
         assert answer.status_code == 409
         return
-    for length in (1, 2, 3):
-        for chain in itertools.product([*KINDS, SessionAuthentication], repeat=length):
-            compare(http, chain)
+    column = CARRIED.index(carried) + len(CARRIED) * middleware
+    for chain in up_to_three():
+        compare(http, chain, column)
 
 
 @pytest.mark.parametrize("carried", LONG, ids=str)
@@ -160,8 +190,8 @@ def test_four(carried):
     """With the middleware these requests are 409 before any chain."""
     http, _ = request_with(carried, False)
     assert request_with(carried, True)[1].status_code == 409
-    for chain in itertools.product(KINDS, repeat=4):
-        compare(http, chain)
+    for chain in of_four():
+        compare(http, chain, LONG.index(carried))
 
 
 @pytest.mark.parametrize("chain, carried, expected", [
@@ -169,6 +199,9 @@ def test_four(carried):
     ([JWTCookieAuthentication, Host], {"HTTP_X_OWN": "A"}, "A"),
     ([JWTCookieAuthentication, Host, Silent], {"HTTP_X_OWN": "A"}, 409),
     ([JWTCookieAuthentication, Host, SessionAuthentication], {"HTTP_X_OWN": "A"}, "A"),
+    ([JWTCookieAuthentication, Host, SessionAuthentication],
+     {"session": "B", "HTTP_X_OWN": "A"}, "A"),
+    ([JWTCookieAuthentication, Silent, SessionAuthentication], {"session": "A"}, "A"),
     ([Host, JWTCookieAuthentication], {"jwt": "A"}, "A"),
     ([Host, Host], {}, 409),
     ([Host, SessionAuthentication], {"session": "A"}, "A"),

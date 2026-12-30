@@ -324,7 +324,8 @@ def settle_nobody(request, authenticator, expected: str, *, host_decides: bool =
     Returns when the later authenticators decide; otherwise raises, since an open
     view would run without a user: 409, or what a protected view raises when
     the request does carry a credential of the account. *host_decides* is set by
-    core's class: it leaves a request only to a class of the host's.
+    core's class: it leaves a request to a class of the host's that compares, or
+    to the Django session of the account.
     """
     from rest_framework.exceptions import NotAuthenticated
 
@@ -346,9 +347,9 @@ def settle_nobody(request, authenticator, expected: str, *, host_decides: bool =
 
 
 def _id_of(account, expected: str) -> Optional[str]:
-    """The id of a user, or a given id in any spelling the ORM looks up.
-    ``None`` for anything else, whatever its ``pk`` or ``str()``: the same
-    number may be somebody else's there."""
+    """The id of a user, or a given id in any spelling the ORM looks up, except
+    with space around it. ``None`` for anything else, whatever its ``pk`` or
+    ``str()``: the same number may be somebody else's there."""
     from django.contrib.auth import get_user_model
 
     model = get_user_model()

@@ -3206,7 +3206,8 @@ STAPEL_EXPECTED_ACCOUNT_CHECKED = True   # default False; with the shared settin
   rule `JWTCookieAuthentication` leaves a request to a later class of the
   host's own. Without `self` it is refused at once.
 - It raises 409 or 400 as below, or `NotAuthenticated` when the class
-  recognised nobody and the request carries a JWT of the named account.
+  recognised nobody and the request carries a JWT or a Django session of the
+  named account.
 - An API key or service token class in the same chain makes the same call: a
   key names no account, so with the header it answers 409.
 - `checks_expected_account` is a statement about the `authenticate` of the same

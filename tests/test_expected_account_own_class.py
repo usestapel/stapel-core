@@ -6,6 +6,7 @@ import subprocess
 import sys
 import textwrap
 import uuid
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -628,6 +629,41 @@ class TestATextKey:
             else:
                 with pytest.raises(rule.ExpectedAccountRefused):
                     rule.enforce_expected_account(request, form)
+
+
+class Code:
+    """A key type of a host's own: no str, int or UUID."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        return self.text
+
+
+class CodeField(models.CharField):
+    def to_python(self, value):
+        return value if isinstance(value, Code) else Code(str(value))
+
+
+class TestAKeyOfAnotherType:
+    @pytest.mark.parametrize("field, key", [
+        (models.DecimalField(primary_key=True, max_digits=9, decimal_places=0), Decimal),
+        (CodeField(primary_key=True, max_length=20), Code),
+    ], ids=["decimal", "own"])
+    def test_the_row_and_the_id(self, rf, field, key):
+        with isolate_apps():
+            keyed = type("Keyed", (models.Model,), {
+                "__module__": __name__, "number": field, "is_authenticated": True,
+                "Meta": type("Meta", (), {"app_label": "keyed"})})
+        request = rf.get("/", HTTP_X_STAPEL_EXPECTED_ACCOUNT="7")
+        with patch("django.contrib.auth.get_user_model", return_value=keyed):
+            for given in (key("7"), keyed(number=key("7"))):
+                rule.enforce_expected_account(request, given)
+            for given in (key("8"), keyed(number=key("8"))):
+                with pytest.raises(rule.ExpectedAccountRefused) as caught:
+                    rule.enforce_expected_account(request, given)
+                assert caught.value.http_status == 409
 
 
 # ---------------------------------------------------------------------------

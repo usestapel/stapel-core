@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.109.6] - 2026-12-30
+## [0.109.6] - 2026-12-31
 
 Patch: a host with an authentication class of its own can take part in
 `X-Stapel-Expected-Account`.
