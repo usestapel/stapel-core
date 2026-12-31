@@ -3191,6 +3191,10 @@ class HostAuthentication(BaseAuthentication):
 STAPEL_EXPECTED_ACCOUNT_CHECKED = True   # default False; with the shared settings also from the environment
 ```
 
+- The import stands at the top of the module, also when the class is in
+  `DEFAULT_AUTHENTICATION_CLASSES`. A class that DRF loads by name imports
+  modules made of views (`tests/test_host_class_imports.py` lists them) inside a
+  method.
 - Call it on every path and before anything is written: the id first, the row
   after. Pass `None` for nobody: an open view would otherwise run without a
   user.
@@ -3235,6 +3239,11 @@ while a check names a class.
 
 **When a client sends it:** on every request made for a signed-in person, reads
 and logout too. Not on sign-in, token refresh or "who am I" calls.
+
+**Logout with an expired access credential** answers 401 when it carries the
+header. The client renews once, without the header, and repeats the logout with
+it; when the renewal is refused as well, the session is over. The client does
+not drop the header to get the logout through.
 
 | | |
 |---|---|

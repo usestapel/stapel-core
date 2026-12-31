@@ -3,11 +3,14 @@
 Explicit re-exports (rather than ``import *``) so the shim is robust against
 partial-module circular imports: a wildcard captures only the names that exist
 in ``api.errors`` at the moment the shim is first imported, which can be a
-partially-populated module during app loading.
+partially-populated module during app loading. ``ErrorKeysView`` is loaded at
+first use, as in ``api.errors``.
 """
+from typing import TYPE_CHECKING
+
+from stapel_core.django.api import errors as _errors
 from stapel_core.django.api.errors import (  # noqa: F401
     COMMON_ERRORS,
-    ErrorKeysView,
     # Error key constants
     ERR_400_BAD_REQUEST,
     ERR_400_EXPECTED_ACCOUNT_INVALID,
@@ -61,3 +64,19 @@ from stapel_core.django.api.errors import (  # noqa: F401
     register_service_errors,
     stapel_exception_handler,
 )
+
+if TYPE_CHECKING:
+    from stapel_core.django.api.errors import ErrorKeysView  # noqa: F401
+
+
+def __getattr__(name):
+    if name != "ErrorKeysView":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _errors.ErrorKeysView
+
+
+def __dir__():
+    return sorted({*globals(), "ErrorKeysView"})
+
+
+__all__ = [name for name in __dir__() if not name.startswith("_") and name != "TYPE_CHECKING"]

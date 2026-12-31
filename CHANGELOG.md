@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.109.7] - 2026-12-31
+
+Patch: an authentication class of the host's own can import
+`enforce_expected_account` at the top of its module.
+
+### Upgrade
+
+No migration, no new setting; the answers are those of 0.109.6. A host that
+moved the import into `authenticate` can leave it there or move it back.
+
+### Fixed
+
+- A process did not start when a class in
+  `REST_FRAMEWORK["DEFAULT_AUTHENTICATION_CLASSES"]` imported
+  `stapel_core.django.jwt.expected_account` at the top of its module, as the
+  example of 0.109.6 does. The same held for permission, throttle, renderer and
+  parser classes, and for `stapel_core.django.api.errors`,
+  `stapel_core.django.errors`, `stapel_core.django.captcha`,
+  `stapel_core.django.jwt.delegation`, `stapel_core.django.jwt.delegation_access`,
+  `stapel_core.verification.errors` and `stapel_core.gateway`. These modules no
+  longer import the views of DRF. `ErrorKeysView`, `GatewayInvokeView` and
+  `get_gateway_urls` are loaded at first use and are imported from where they
+  were.
+
+  Modules made of views still belong in a method of such a class:
+  `stapel_core.comm.http`, `stapel_core.gateway.http`,
+  `stapel_core.django.api.revision`, `.api.routers`, `.api.views`,
+  `stapel_core.django.jwt.views`, `stapel_core.django.openapi.schemas`,
+  `stapel_core.django.sites.urls` and `.sites.views`.
+
+### For client authors
+
+- A logout with `X-Stapel-Expected-Account` and an expired access credential
+  answers 401. The client renews once, without the header, and repeats the
+  logout with it. When the renewal is refused as well, the session is over. The
+  client does not drop the header to get the logout through.
+
 ## [0.109.6] - 2026-12-31
 
 Patch: a host with an authentication class of its own can take part in

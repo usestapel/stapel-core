@@ -34,6 +34,8 @@ Quick tour::
     # Control-plane door: comm call("gateway.invoke", {...}).
     # Direct: gateway.invoke("send_email", {...}, caller=CallerContext(...))
 """
+from typing import TYPE_CHECKING
+
 from .base import CallerContext, PendingConfirmation, VerbDeclaration, VerbPolicy
 from .exceptions import (
     ArgsInvalid,
@@ -48,7 +50,6 @@ from .exceptions import (
     TokenInvalid,
     VerbNotDeclared,
 )
-from .http import GatewayInvokeView, get_gateway_urls
 from .policy import DefaultPolicyEngine, PolicyEngine
 from .ratelimit import CacheRateLimiter, RateLimiter
 from .registry import register_verb, verb, verb_registry
@@ -61,6 +62,9 @@ from .tokens import (
     rotate_token,
     verify_token,
 )
+
+if TYPE_CHECKING:
+    from .http import GatewayInvokeView, get_gateway_urls
 
 __all__ = [
     "ArgsInvalid",
@@ -96,3 +100,18 @@ __all__ = [
     "verb_registry",
     "verify_token",
 ]
+
+
+def __getattr__(name):
+    # The view is loaded at first use: an authentication class or a throttle
+    # that DRF loads by name can import this package at the top of its module.
+    if name not in ("GatewayInvokeView", "get_gateway_urls"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from . import http
+
+    value = globals()[name] = getattr(http, name)
+    return value
+
+
+def __dir__():
+    return sorted({*globals(), *__all__})

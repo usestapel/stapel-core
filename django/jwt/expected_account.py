@@ -15,6 +15,11 @@ is read as the primary key type reads it, so the case of a UUID does not
 matter; a key that is case-sensitive text stays so. An empty value, more than
 one, or one that is not an id is 400 ``error.400.expected_account_invalid``.
 
+A logout that carries the header and an expired access credential is answered
+401 like any other request. The client renews once, without the header, and
+repeats the logout with it; when the renewal is refused as well, the session is
+over.
+
 Where it is decided:
 
 * :class:`~stapel_core.django.jwt.middleware.JWTAuthMiddleware`, for every

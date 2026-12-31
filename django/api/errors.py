@@ -10,16 +10,18 @@ Provides:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from rest_framework.exceptions import ErrorDetail as DRFErrorDetail
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
-from rest_framework.views import APIView
 
 from stapel_core.conf import AppSettings
-from stapel_core.django.api.permissions import IsServiceRequest, IsStaffUser
+from stapel_core.django.api.permissions import IsServiceRequest, IsStaffUser  # noqa: F401
 from stapel_core.django.api.serializers import StapelDataclassSerializer
+
+if TYPE_CHECKING:
+    from .error_keys_view import ErrorKeysView  # noqa: F401
 
 # =============================================================================
 # Standard Error Key Constants
@@ -1229,20 +1231,19 @@ def stapel_exception_handler(exc, context):
 # =============================================================================
 
 
-class ErrorKeysView(APIView):
-    """
-    GET /{prefix}/api/error-keys/
+def __getattr__(name):
+    # Loaded at first use: a module that DRF imports while it builds APIView
+    # imports this one.
+    if name != "ErrorKeysView":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from .error_keys_view import ErrorKeysView
 
-    Returns the full dict of error keys and their English templates.
-    Services subclass this and override get_service_errors() to add custom keys.
-    """
+    globals()[name] = ErrorKeysView
+    return ErrorKeysView
 
-    permission_classes = [IsServiceRequest | IsStaffUser]
 
-    def get_service_errors(self):
-        return {}
+def __dir__():
+    return sorted({*globals(), "ErrorKeysView"})
 
-    schema = None  # Exclude from OpenAPI schema
 
-    def get(self, request):
-        return Response(_GLOBAL_REGISTRY)
+__all__ = [name for name in __dir__() if not name.startswith("_") and name != "TYPE_CHECKING"]
