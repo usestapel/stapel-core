@@ -19,9 +19,6 @@ class ErrorKeysView(APIView):
     Services subclass this and override get_service_errors() to add custom keys.
     """
 
-    #: The public path, also for pickling.
-    __module__ = "stapel_core.django.api.errors"
-
     permission_classes = [IsServiceRequest | IsStaffUser]
 
     def get_service_errors(self):

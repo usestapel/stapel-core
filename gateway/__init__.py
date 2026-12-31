@@ -34,6 +34,7 @@ Quick tour::
     # Control-plane door: comm call("gateway.invoke", {...}).
     # Direct: gateway.invoke("send_email", {...}, caller=CallerContext(...))
 """
+import importlib
 from typing import TYPE_CHECKING
 
 from .base import CallerContext, PendingConfirmation, VerbDeclaration, VerbPolicy
@@ -105,13 +106,15 @@ __all__ = [
 def __getattr__(name):
     # The view is loaded at first use: an authentication class or a throttle
     # that DRF loads by name can import this package at the top of its module.
+    # ``http`` and ``network`` stay attributes of the package.
+    if name in ("http", "network"):
+        return importlib.import_module(f".{name}", __name__)
     if name not in ("GatewayInvokeView", "get_gateway_urls"):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    from . import http
 
-    value = globals()[name] = getattr(http, name)
+    value = globals()[name] = getattr(importlib.import_module(".http", __name__), name)
     return value
 
 
 def __dir__():
-    return sorted({*globals(), *__all__})
+    return sorted({*globals(), *__all__, "http", "network"})

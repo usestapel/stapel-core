@@ -199,6 +199,7 @@ def test_the_list_of_view_modules_is_exact(tmp_path, module):
 
 
 def test_the_error_keys_view_is_one_class_under_every_path():
+    import inspect
     import pickle
 
     from rest_framework.views import APIView
@@ -209,9 +210,11 @@ def test_the_error_keys_view_is_one_class_under_every_path():
 
     assert errors.ErrorKeysView is shim.ErrorKeysView is ErrorKeysView
     assert issubclass(ErrorKeysView, APIView)
-    assert (ErrorKeysView.__module__, ErrorKeysView.__qualname__) == (
-        "stapel_core.django.api.errors", "ErrorKeysView")
+    assert "class ErrorKeysView(APIView):" in inspect.getsource(ErrorKeysView)
     assert pickle.loads(pickle.dumps(ErrorKeysView)) is ErrorKeysView
+    # A pickle made by 0.109.6, which defined the class in the error module.
+    old = b"cstapel_core.django.api.errors\nErrorKeysView\n."
+    assert pickle.loads(old) is ErrorKeysView
     for module in (errors, shim):
         star = {}
         exec(f"from {module.__name__} import *", star)
@@ -220,6 +223,72 @@ def test_the_error_keys_view_is_one_class_under_every_path():
         assert "ErrorKeysView" in dir(module)
         with pytest.raises(AttributeError):
             module.no_such_name
+
+
+#: What ``import *`` gave in 0.109.6, without ``APIView``.
+API_ERRORS_STAR = """
+    Any AppSettings COMMON_ERRORS CORE_OWNER CORE_TEMPLATE_LANGUAGE DRFErrorDetail
+    DRFValidationError Dict ERR_400_BAD_REQUEST ERR_400_EXPECTED_ACCOUNT_INVALID
+    ERR_400_EXPECTED_LIST ERR_400_INVALID_AD_ID ERR_400_TOO_MANY_IDS
+    ERR_400_VALIDATION_ERROR ERR_401_UNAUTHORIZED ERR_402_PAYMENT_REQUIRED
+    ERR_403_DELEGATION_SCOPE ERR_403_FORBIDDEN ERR_404_AD_NOT_FOUND ERR_404_NOT_FOUND
+    ERR_405_METHOD_NOT_ALLOWED ERR_406_NOT_ACCEPTABLE ERR_408_REQUEST_TIMEOUT
+    ERR_409_ACCOUNT_MISMATCH ERR_409_CONFLICT ERR_410_GONE ERR_413_PAYLOAD_TOO_LARGE
+    ERR_415_UNSUPPORTED_MEDIA_TYPE ERR_422_UNPROCESSABLE_ENTITY ERR_423_LOCKED
+    ERR_429_RATE_LIMIT ERR_429_TOO_MANY_REQUESTS ERR_500_INTERNAL
+    ERR_503_MANDATE_UNAVAILABLE ErrorKeysView IsServiceRequest IsStaffUser Optional
+    PARAM_TYPES REMEDIATION_VOCAB RETRY_PARAM_TYPES Response StapelDataclassSerializer
+    StapelError StapelErrorResponse StapelErrorSerializer StapelResponse
+    StapelServiceError StapelValidationError build_error_registry core_error_settings
+    dataclass default_remediation error_400_bad_request error_401_unauthorized
+    error_402_payment_required error_403_forbidden error_404_not_found
+    error_405_method_not_allowed error_408_request_timeout error_409_conflict
+    error_410_gone error_413_payload_too_large error_422_unprocessable_entity
+    error_423_locked error_429_rate_limit error_429_too_many_requests error_500_internal
+    error_languages error_owner error_owners error_param_types error_text_overrides
+    field format_duration plain_json register_service_errors registry_language
+    stapel_exception_handler
+""".split()
+
+#: The same for ``stapel_core.django.errors``.
+SHIM_STAR = """
+    COMMON_ERRORS ERR_400_BAD_REQUEST ERR_400_EXPECTED_ACCOUNT_INVALID
+    ERR_400_EXPECTED_LIST ERR_400_INVALID_AD_ID ERR_400_TOO_MANY_IDS
+    ERR_400_VALIDATION_ERROR ERR_401_UNAUTHORIZED ERR_402_PAYMENT_REQUIRED
+    ERR_403_DELEGATION_SCOPE ERR_403_FORBIDDEN ERR_404_AD_NOT_FOUND ERR_404_NOT_FOUND
+    ERR_405_METHOD_NOT_ALLOWED ERR_406_NOT_ACCEPTABLE ERR_408_REQUEST_TIMEOUT
+    ERR_409_ACCOUNT_MISMATCH ERR_409_CONFLICT ERR_410_GONE ERR_413_PAYLOAD_TOO_LARGE
+    ERR_415_UNSUPPORTED_MEDIA_TYPE ERR_422_UNPROCESSABLE_ENTITY ERR_423_LOCKED
+    ERR_429_RATE_LIMIT ERR_429_TOO_MANY_REQUESTS ERR_500_INTERNAL ErrorKeysView
+    StapelError StapelErrorResponse StapelErrorSerializer StapelResponse
+    StapelServiceError StapelValidationError error_400_bad_request
+    error_401_unauthorized error_402_payment_required error_403_forbidden
+    error_404_not_found error_405_method_not_allowed error_408_request_timeout
+    error_409_conflict error_410_gone error_413_payload_too_large
+    error_422_unprocessable_entity error_423_locked error_429_rate_limit
+    error_429_too_many_requests error_500_internal format_duration
+    register_service_errors stapel_exception_handler
+""".split()
+
+
+@pytest.mark.parametrize("module, names", [
+    ("stapel_core.django.api.errors", API_ERRORS_STAR),
+    ("stapel_core.django.errors", SHIM_STAR),
+])
+def test_star_import_gives_the_names_it_gave(module, names):
+    star = {}
+    exec(f"from {module} import *", star)
+    del star["__builtins__"]
+    assert sorted(star) == sorted(names)
+
+
+@pytest.mark.parametrize("name", ["http", "network"])
+def test_a_gateway_submodule_is_an_attribute_of_the_package(tmp_path, name):
+    run = _project(tmp_path, "AUTHENTICATION", OWN_CLASS)
+    out = run("-c", "import django; django.setup(); import stapel_core.gateway as g; "
+              f"assert g.{name}.__name__ == 'stapel_core.gateway.{name}'; "
+              f"assert '{name}' in dir(g)")
+    assert out.returncode == 0, out.stderr[-1500:]
 
 
 def test_the_gateway_exports_its_view_at_first_use():

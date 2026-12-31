@@ -23,6 +23,11 @@ moved the import into `authenticate` can leave it there or move it back.
   longer import the views of DRF. `ErrorKeysView`, `GatewayInvokeView` and
   `get_gateway_urls` are loaded at first use and are imported from where they
   were.
+- ``APIView`` can no longer be imported from
+  ``stapel_core.django.api.errors``: import it from ``rest_framework.views``.
+  ``ErrorKeysView.__module__`` is now
+  ``stapel_core.django.api.error_keys_view``; the public import path and pickles
+  of 0.109.6 work as before.
 
   Modules made of views still belong in a method of such a class:
   `stapel_core.comm.http`, `stapel_core.gateway.http`,
